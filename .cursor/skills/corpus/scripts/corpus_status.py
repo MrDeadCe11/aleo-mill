@@ -7,8 +7,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from safety_rag.config import ROOT
-from safety_rag.ingest import corpus_coverage
+from aleo_mill.config import ROOT
+from aleo_mill.ingest import corpus_coverage
 
 
 def project_path(key: str, default: str) -> Path:

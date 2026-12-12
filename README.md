@@ -1,42 +1,41 @@
-# safety-rag (learn-by-building)
+# Aleo Mill
 
-Local air-gappable RAG over workplace safety docs. **Implementation is yours.**
+Local corpus digester for the **Aleo** private local AI family. Point it at grain on disk; grind an index; answer with citations or refuse. Chat is one client — the same `ask` / `retrieve` surface is meant for background tools (Binder, Proof, …).
 
-This repo is a **plan + stubs + corpus**. Fill in `src/safety_rag/` following [docs/PLAN.md](docs/PLAN.md).  
-Snippets & gotchas: [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md). Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Corpus: [docs/CORPUS.md](docs/CORPUS.md). Embeddings: [docs/EMBEDDINGS.md](docs/EMBEDDINGS.md).
+Product map: [docs/ALEO.md](docs/ALEO.md). Workshop: [docs/PLAN.md](docs/PLAN.md), [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md). Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Corpus: [docs/CORPUS.md](docs/CORPUS.md). Embeddings: [docs/EMBEDDINGS.md](docs/EMBEDDINGS.md).
 
-## What’s already here
+Safety procedures under `data/raw/` are the first proof grain, not the product ceiling.
+
+## What’s here
 
 - `data/raw/osha` + `data/raw/niosh` — public-domain seed PDFs
 - `data/raw/custom/` — drop site-shaped manuals here
 - `evals/questions.jsonl` — grounded + must-refuse prompts
 - `scripts/fetch_seed_docs.py` — re-download seed pubs if needed
-- Stub modules under `src/safety_rag/`
+- Package `aleo_mill` under `src/aleo_mill/`
 
-## Target runtime (when you wire it)
+## Runtime
 
-- Chat: Qwen one-click OpenAI API → `http://127.0.0.1:8888/v1`
+- Chat: local OpenAI-compatible API (e.g. Qwen one-click → `http://127.0.0.1:8888/v1`)
 - Embeddings: local (on-box)
-- Store: your choice under `data/processed/`
+- Store: Chroma under `data/processed/chroma` by default
 
 ```bash
 cp .env.example .env
-# then implement, then e.g.:
-# uv sync
-# uv run safety-rag doctor
-# uv run safety-rag ingest
-# uv run safety-rag ask "What is lockout/tagout?"
+uv sync
+# uv run aleo-mill doctor
+# uv run aleo-mill ingest
+# uv run aleo-mill ask "What is lockout/tagout?"
 ```
 
 ## Chat window
 
 ```bash
-uv run safety-rag gui
-uv run python -m safety_rag
+uv run aleo-mill gui
+uv run python -m aleo_mill
 uv run python gui.py
 ```
 
-## Build order
+## Layout
 
-See [docs/PLAN.md](docs/PLAN.md) + [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).  
-Short version: config → LLM ping → embeddings → ingest → retrieve → ask → CLI → evals → custom docs.
+Lives at `~/Projects/ai-projects/aleo/mill` (sibling repos under `aleo/`, not a monorepo). See [docs/ALEO.md](docs/ALEO.md).

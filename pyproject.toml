@@ -1,7 +1,7 @@
 [project]
-name = "safety-rag"
+name = "aleo-mill"
 version = "0.1.0"
-description = "Learn-by-building local safety-docs RAG (stubs — you implement)"
+description = "Aleo Mill — local corpus digester (point at grain, cited flour on-box)"
 readme = "README.md"
 requires-python = ">=3.12"
 # Add packages as you implement each layer, e.g.:
@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
     "chromadb>=1.5.9",
     "httpx>=0.27.0",
+    "langgraph>=1.3.2",
     "openai>=3.61.0",
     "pypdf>=7.2.0",
     "python-dotenv>=1.0.0",
@@ -19,7 +20,7 @@ dependencies = [
 ]
 
 [project.scripts]
-safety-rag = "safety_rag.cli:app"
+aleo-mill = "aleo_mill.cli:app"
 
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14.0"]

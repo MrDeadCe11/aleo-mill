@@ -1,7 +1,7 @@
 """Local embeddings — vectors must not leave the machine.
 
 The model id is `Settings.embedding_model`. Prove with a tiny similarity
-check (docs/PLAN.md step 3): `uv run python -m safety_rag.embeddings`.
+check (docs/PLAN.md step 3): `uv run python -m aleo_mill.embeddings`.
 """
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import os
 import numpy as np
 from sentence_transformers import SentenceTransformer
 
-from safety_rag.config import Settings, load_settings
+from aleo_mill.config import Settings, load_settings
 
 
 def _hub_offline(offline: bool) -> None:

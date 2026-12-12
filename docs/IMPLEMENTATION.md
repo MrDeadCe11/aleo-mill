@@ -4,16 +4,63 @@ Follow [PLAN.md](PLAN.md) one slice at a time. **Start with a question, two fixt
 
 ## Baseline: start from what works
 
-1. **Config.** [config.py](../src/safety_rag/config.py) resolves the local endpoint, model, and collection. Use the same settings on both sides of the comparison. For diagnostics, record model ID and counts, not the settings object (it contains the API key).
-2. **Chat.** [llm.py](../src/safety_rag/llm.py) sends system and user messages plus a completion limit and optional thinking budget. For graph decisions, expose the final message content **and finish reason** separately. The current `visible_reply()` can return reasoning when content is empty; never parse that fallback as a decision.
-3. **Embeddings.** The three-string lockout/tagout vs. bloodborne-pathogens cosine check is already implemented: `uv run python -m safety_rag.embeddings`. It checks ranking, not chat context length. Use the cached model used to build the collection; see [EMBEDDINGS.md](EMBEDDINGS.md).
-4. **Ingest.** [ingest.py](../src/safety_rag/ingest.py) assigns source, **one-based physical PDF page**, and a page-local chunk ordinal. It already calls Tesseract for pages without text. Do not rebuild the collection for this workshop.
-5. **Retrieve.** [query.py](../src/safety_rag/query.py) exposes `retrieve(settings, question)`. It returns `{id, text, metadata, distance, ...}` hits, merging vector neighbors with exact identifier matches. A search can return more than `top_k`.
-6. **Compare.** Use `uv run safety-rag gui` for interactive baseline answers. For repeatable numbers, iterate [questions.jsonl](../evals/questions.jsonl); record whether `expected_source_substr` occurs in the retrieved sources and whether the two `refuse-*` questions actually refuse the site-specific request. Don't treat the presence of a filename as proof the answer is right.
+1. **Config.** [config.py](../src/aleo_mill/config.py) resolves the local endpoint, model, and collection. Use the same settings on both sides of the comparison. For diagnostics, record model ID and counts, not the settings object (it contains the API key).
+2. **Chat.** [llm.py](../src/aleo_mill/llm.py) sends system and user messages plus a completion limit and optional thinking budget. For graph decisions, expose the final message content **and finish reason** separately. The current `visible_reply()` can return reasoning when content is empty; never parse that fallback as a decision.
+3. **Embeddings.** The three-string lockout/tagout vs. bloodborne-pathogens cosine check is already implemented: `uv run python -m aleo_mill.embeddings`. It checks ranking, not chat context length. Use the cached model used to build the collection; see [EMBEDDINGS.md](EMBEDDINGS.md).
+4. **Ingest.** [ingest.py](../src/aleo_mill/ingest.py) assigns source, **one-based physical PDF page**, and a page-local chunk ordinal. It already calls Tesseract for pages without text. Do not rebuild the collection for this workshop.
+5. **Retrieve.** [query.py](../src/aleo_mill/query.py) exposes `retrieve(settings, question)`. It returns `{id, text, metadata, distance, ...}` hits, merging vector neighbors with exact identifier matches. A search can return more than `top_k`.
+6. **Compare.** Use `uv run aleo-mill gui` for interactive baseline answers. For repeatable numbers, iterate [questions.jsonl](../evals/questions.jsonl); record whether `expected_source_substr` occurs in the retrieved sources and whether the two `refuse-*` questions actually refuse the site-specific request. Don't treat the presence of a filename as proof the answer is right. Prefer writing those outcomes as run records (next section) so Slice A comparisons are replayable.
+
+## Exhaust, traces, and growing evals
+
+Wire capture in the `ask()` façade (and GUI worker) from the first graph slice—not after “evals are done.” The safety assistant answers questions; a separate local scorer / optional data-scientist agent only reads logs, grades them, and proposes new eval rows. Runs stay under `data/runs/` (gitignored). Never phone home. Fine-tuning remains out of scope; labeled rows are **eval and packing gold**.
+
+### Run record (one JSON object per turn)
+
+Append one line per completed turn to e.g. `data/runs/YYYYMMDD.jsonl`. Omit API keys and full settings objects.
+
+```python
+# Shape only — field names are yours. Persist after render/clarify/abort.
+{
+    "id": "uuid",
+    "ts": "ISO-8601",
+    "question": "...",
+    "intent": "qa",
+    "eval_id": null,              # set when replaying questions.jsonl
+    "trace": ["search", "pack", "assess", "retry", "search", "pack", "assess", "render"],
+    "queries_run": ["...", "..."],
+    "retrievals": [{"query": "...", "hit_ids": ["..."], "distances": [0.2]}],
+    "offered": ["E1", "E2"],
+    "kept": ["E2"],
+    "decision_path": [
+        {"decision": "need_evidence", "gap": "...", "next_query": "..."},
+        {"decision": "ready", "gap": "", "next_query": ""},
+    ],
+    "answer": "...",
+    "citations": [{"source": "osha3186", "page": 4}],
+    "outcome": "ready",           # ready | refuse | partial | clarify | invalid | error
+    "prompt_tokens": [1200, 1450],
+    "completion_tokens": [80, 60],
+    "retrieval_count": 2,
+    "label": null,                # pass | fail | unset — filled by scorer or GUI thumb
+    "fail_stage": null,           # retrieved | offered | selected | rendered | refuse
+}
+```
+
+Trace = ordered node names actually visited plus assess payloads. Exhaust = everything needed to replay the failure mode without re-asking the model. Keep diagnostics out of the model context; the record is for you and the scorer.
+
+### Offline scorer → promote into evals
+
+1. **Replay seed file.** For each row in [questions.jsonl](../evals/questions.jsonl), call `ask()`, write a run with `eval_id` set, then set `label` from automatic checks (`expected_source_substr` in citations/sources; `expected_contains` in answer for refuse cases). Filename presence alone is not a pass.
+2. **Mine GUI exhaust.** Ungraded runs with `outcome` in `{ready, refuse, partial}` and no `eval_id` are candidates. Flag: refuse prompts that answered; grounded prompts that missed the source; `need_evidence` retries that added zero new `kept` IDs; answers that cited a real but inapplicable span.
+3. **Promote explicitly.** Copy a confirmed hard case into `evals/questions.jsonl` with a new `id` and notes pointing at the run `id`. Do not auto-append from the chat path.
+4. **Optional agent.** A local “data scientist” loop can run steps 1–3 on a schedule, print a short report (pass rate, fail_stage histogram, promotion candidates), and stop. It must not ingest docs, change prompts, or call external APIs unless you later gate that the same way as weather.
+
+**Checkpoint:** one forced fail (e.g. Site B refuse answered, or wrong PDF cited) appears in `data/runs/` with `fail_stage` set; after promotion, replaying the new eval row fails until you fix packing/refusal—then passes.
 
 ## A1. Separate graph state from evidence
 
-When implementing, run `uv add langgraph`. Keep the existing local OpenAI client; LangGraph doesn't require switching the model backend, enabling remote tracing, or using a message-history agent. Suggested split: `graph.py` for edges, `evidence.py` for retrieval/packing, `budget.py` for model profiles. Keep `query.ask()` as the façade for [gui.py](../src/safety_rag/gui.py).
+When implementing, run `uv add langgraph`. Keep the existing local OpenAI client; LangGraph doesn't require switching the model backend, enabling remote tracing, or using a message-history agent. Suggested split: `graph.py` for edges, `evidence.py` for retrieval/packing, `budget.py` for model profiles, `runs.py` (or similar) for append-only exhaust. Keep `query.ask()` as the façade for [gui.py](../src/aleo_mill/gui.py)—that façade owns writing the run record.
 
 Start with two objects. The **turn state** travels through the graph. The **evidence store** is a local snapshot for this turn: `{chunk_id: original_hit}` plus `{short_id: span}`. Never reuse `E1` from another turn. Pass the store, settings, and status callback to node functions via injected dependencies, not via a system prompt.
 
@@ -53,7 +100,7 @@ In the router, keep explicit ingest/status commands outside the model. Route a f
 3. Give each span a short handle such as `E1`. Persist source text **outside** the graph prompt. Do not derive page numbers from the handle or from a filename the model supplies.
 
 ```python
-from safety_rag.query import passage_label
+from aleo_mill.query import passage_label
 
 def resolve_span(span, chunks):
     hit = chunks[span.chunk_id]
@@ -67,7 +114,7 @@ def resolve_span(span, chunks):
 
 ## A3. Budget the actual request
 
-Add a context profile per **deployed** model/server in [config.py](../src/safety_rag/config.py). Use the server's configured window, not the model family's advertised maximum. Build `count_request(messages)` using the server tokenizer or the same local tokenizer **and chat template**, including system instructions, schema text, role wrappers, and assistant generation prefix. MiniLM token counts and character counts are not substitutes.
+Add a context profile per **deployed** model/server in [config.py](../src/aleo_mill/config.py). Use the server's configured window, not the model family's advertised maximum. Build `count_request(messages)` using the server tokenizer or the same local tokenizer **and chat template**, including system instructions, schema text, role wrappers, and assistant generation prefix. MiniLM token counts and character counts are not substitutes.
 
 Set `completion_reserve` from the cap actually sent to the server. If reasoning consumes that same completion allowance, count it once. Account separately for any backend-specific overhead not already counted. Count the very same request you will send.
 
@@ -147,7 +194,7 @@ def build_core(search, pack_node, assess, retry, clarify, render):
     return g.compile()
 ```
 
-In `ask()`, after direct commands and intent routing, invoke the compiled core with `question`, the initial `query`, `intent`, and empty ID/history lists. Convert its result back to the existing `Answer(question, answer, contexts)` shape. Keep retrieved context available for callers/debugging; compute displayed references separately from validated selections. Keep progress callbacks outside all prompts.
+In `ask()`, after direct commands and intent routing, invoke the compiled core with `question`, the initial `query`, `intent`, and empty ID/history lists. Convert its result back to the existing `Answer(question, answer, contexts)` shape. Keep retrieved context available for callers/debugging; compute displayed references separately from validated selections. Keep progress callbacks outside all prompts. Before returning, append the run record (trace + exhaust); failures and clarifies count—skipped writes hide the cases you need for eval growth.
 
 `clarify` returns a concrete question and locally retains just enough to resume the pending task (task, site/row key, kept evidence handles and their store). “Which machine?” is appropriate when no machine was named. If the machine was already identified but its procedure isn't in the corpus, report that gap instead. A user's reply is a lookup key, not documentary authority. For multirow review, allow an initial lookup per row but share the document turn's follow-up allowance; don't silently restart a retry loop for each field.
 
@@ -167,11 +214,11 @@ def cited_bullet(sid, spans, chunks):
 - **JSA:** use the named task as a label. Group supported facts as hazards and controls without requiring the source to say “JSA.” An unsupported field reads “not found in the retrieved passages.” A training requirement about PPE is not itself a hazard or a prescription for a particular item of PPE.
 - **Procedure/rule/limit:** require applicable source wording with its scope, sequence, units, and exceptions. For an exact site procedure, require a matching site/equipment document; a real generic OSHA citation does not suffice. Show a supported excerpt as an excerpt, not as the whole procedure. Unresolved applicability means partial answer or abstention.
 
-**Checkpoint:** run the blood-cleanup, checklist, Site B, and Bay 4 cases in [PLAN.md](PLAN.md). Add a negative fixture with a relevant-sounding quote about chemical contact for a question about blood. A citation validator can prove text came from a page, **not** that it applies. Check that judgment in the eval.
+**Checkpoint:** run the blood-cleanup, checklist, Site B, and Bay 4 cases in [PLAN.md](PLAN.md). Prefer cases promoted from run exhaust when you have them; otherwise add a negative fixture with a relevant-sounding quote about chemical contact for a question about blood. A citation validator can prove text came from a page, **not** that it applies. Check that judgment in the eval and leave `fail_stage=rendered` (or `selected`) on the run when applicability is wrong.
 
 ## C1. Import a blank site JSA and fill a copy
 
-Add local file actions in [gui.py](../src/safety_rag/gui.py). Keep uploads and generated documents **outside `data/raw/`**; they are work material, not authorities. A site may use its own blank, or the blank in [OSHA's example worksheet](https://www.osha.gov/sites/default/files/Job_Hazard_Analysis_Worksheet.pdf). Treat sample entries and labels as layout, not site rules.
+Add local file actions in [gui.py](../src/aleo_mill/gui.py). Keep uploads and generated documents **outside `data/raw/`**; they are work material, not authorities. A site may use its own blank, or the blank in [OSHA's example worksheet](https://www.osha.gov/sites/default/files/Job_Hazard_Analysis_Worksheet.pdf). Treat sample entries and labels as layout, not site rules.
 
 1. Define a shared document adapter before adding file types. A field needs its original label, stable row/field key, location, value, and extraction state. Preserve repeated header context, custom fields, and checkboxes. Keep immutable originals and key saved maps to a template version so a revised layout doesn't silently reuse old positions.
 
@@ -263,6 +310,8 @@ For mixed questions, join two independently rendered sections. Weather failure c
 
 ## Verify each slice before the next
 
-Put fixture tests under `tests/`. Use `unittest` or your chosen runner; with `unittest`, run `uv run python -m unittest discover -s tests` after creating `TestCase` methods. Use synthetic passages/decisions and a fake provider first. Then run the same questions in the GUI against a real local model. Record per-call prompt tokens vs. window, retrieval count, cited span IDs, and missing fields. Keep diagnostics out of the model context.
+Put fixture tests under `tests/`. Use `unittest` or your chosen runner; with `unittest`, run `uv run python -m unittest discover -s tests` after creating `TestCase` methods. Use synthetic passages/decisions and a fake provider first. Then run the same questions in the GUI against a real local model. Record per-call prompt tokens vs. window, retrieval count, cited span IDs, and missing fields **in run JSONL**, not only in the terminal. Keep diagnostics out of the model context.
 
-The first useful delivery is **Slice A passing on the existing index**. If an answer fails, first check whether the source was *retrieved*, then *offered*, then *selected*, then *rendered with its conditions intact*. Those are four different failure modes; changing the prompt only addresses one of them.
+After each slice: replay the current `evals/questions.jsonl`, archive the scored run file next to the baseline, and promote at least the failures that blocked “done when.” The eval file should grow from production-shaped mistakes (lost qualifier, invented site rule, weather treated as a stop-work rule)—not from a wishlist.
+
+The first useful delivery is **Slice A passing on the existing index with exhaust on disk and a scored baseline**. If an answer fails, first check whether the source was *retrieved*, then *offered*, then *selected*, then *rendered with its conditions intact*. Those are four different failure modes; set `fail_stage` accordingly. Changing the prompt only addresses one of them.

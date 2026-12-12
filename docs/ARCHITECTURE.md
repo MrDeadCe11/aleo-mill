@@ -1,6 +1,8 @@
-# Architecture — safety-rag
+# Architecture — Aleo Mill
 
-Local, air-gappable RAG over workplace safety docs.
+**Aleo Mill** digests a local corpus (grain → flour) and exposes a query surface. Chat GUI/CLI is the first client; later Aleo tools (Binder, Proof, …) call the same `status` / `ingest` / `retrieve` / `ask` contract in the background. Product map: [ALEO.md](ALEO.md).
+
+Safety docs under `data/raw/` are the first grain. Package: `aleo_mill` (`aleo-mill` CLI).
 
 ```
 data/raw/**/*.pdf
@@ -20,16 +22,16 @@ data/raw/**/*.pdf
    [4] vector top-k + exact token   ← query.py  (one call, no LLM)
         │
         ▼
-   [5] prompt + cite         ← query.py
+   [5] prompt + cite         ← query.py / graph.py
         │
         ▼
    [6] chat LLM              ← llm.py
         │
         ▼
-     answer (+ sources)
+     answer (+ sources)  →  chat client | Binder | Proof | …
 ```
 
-## Components (stubs in `src/safety_rag/`)
+## Components (`src/aleo_mill/`)
 
 | Module | Job | You decide |
 |---|---|---|
@@ -60,5 +62,5 @@ evals/questions.jsonl
 ## Out of scope (v1)
 
 - Multimodal / figure understanding (RAG-Anything lives in `~/Tools` for later)
-- Auth, multi-user, FastAPI serve (later portfolio piece)
+- Auth, multi-user, FastAPI serve (later portfolio piece; Mill Stage-2 daemon is loopback/Unix socket only)
 - Fine-tuning

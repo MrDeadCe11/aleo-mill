@@ -15,18 +15,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from safety_rag.config import Settings
-from safety_rag.embeddings import LocalEmbeddings
-from safety_rag.ingest import corpus_coverage, format_coverage, ingest
+from aleo_mill.config import Settings
+from aleo_mill.embeddings import LocalEmbeddings
+from aleo_mill.ingest import corpus_coverage, format_coverage, ingest
 import re
 
 import chromadb
 from chromadb.config import Settings as ChromaSettings
 
-from safety_rag.llm import chat
+from aleo_mill.llm import chat
+from aleo_mill.prompts import ANSWER_SYSTEM
 
-
-SYSTEM_PROMPT = (Path(__file__).parent / "systemprompt.md").read_text(encoding="utf-8").strip()
+SYSTEM_PROMPT = ANSWER_SYSTEM
 
 
 @dataclass

@@ -1,7 +1,7 @@
 ---
 name: corpus
 description: >-
-  Check which safety-rag corpus files are not in the Chroma index, and rebuild
+  Check which Aleo Mill corpus files are not in the Chroma index, and rebuild
   or ingest the corpus. Use when the user says "rebuild the corpus", "re-ingest",
   "do we have any files that haven't been ingested", "what's missing from the
   index", "ingest the whole corpus", or asks to ingest data/raw.
@@ -29,8 +29,8 @@ When the user says to ingest the whole corpus, index every PDF. Do not delete th
 
 ```bash
 uv run python -c "
-from safety_rag.config import load_settings
-from safety_rag.ingest import ingest
+from aleo_mill.config import load_settings
+from aleo_mill.ingest import ingest
 print('chunks', ingest(load_settings()))
 "
 ```
@@ -41,8 +41,8 @@ When the user says to rebuild or re-ingest, run this from the repo root. `rebuil
 
 ```bash
 uv run python -c "
-from safety_rag.config import load_settings
-from safety_rag.ingest import ingest
+from aleo_mill.config import load_settings
+from aleo_mill.ingest import ingest
 print('chunks', ingest(load_settings(), rebuild=True))
 "
 ```

@@ -23,8 +23,8 @@ import chromadb
 from chromadb.config import Settings as ChromaSettings
 from pypdf import PdfReader
 
-from safety_rag.config import Settings
-from safety_rag.embeddings import LocalEmbeddings
+from aleo_mill.config import Settings
+from aleo_mill.embeddings import LocalEmbeddings
 
 
 def corpus_files(

@@ -5,6 +5,7 @@ dist/
 *.egg-info/
 .env
 data/processed/
+data/runs/
 .cache/
 .DS_Store
 .idea/

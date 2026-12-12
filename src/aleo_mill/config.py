@@ -35,6 +35,7 @@ class Settings:
     llm_temperature: float
     llm_max_tokens: int
     llm_thinking_budget: int | None
+    context_window: int | None
     allow_external_calls: bool
     embedding_refresh: bool
 
@@ -162,6 +163,8 @@ def load_settings() -> Settings:
     llm_temperature = float(os.getenv("LLM_TEMPERATURE", "0.1"))
     llm_max_tokens = int(os.getenv("LLM_MAX_TOKENS", "512"))
     llm_thinking_budget = thinking_budget_for(llm_model)
+    raw_window = os.getenv("CONTEXT_WINDOW")
+    context_window = int(raw_window) if raw_window and raw_window.strip() else None
     def env_flag(key: str, default: str) -> bool:
         return os.getenv(key, default).strip().lower() in {"1", "true", "yes", "on"}
 
@@ -183,6 +186,7 @@ def load_settings() -> Settings:
         llm_temperature=llm_temperature,
         llm_max_tokens=llm_max_tokens,
         llm_thinking_budget=llm_thinking_budget,
+        context_window=context_window,
         allow_external_calls=allow_external_calls,
         embedding_refresh=embedding_refresh,
     )

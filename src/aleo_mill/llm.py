@@ -8,7 +8,7 @@ Prove with a one-line ping (docs/PLAN.md step 2) before wiring RAG.
 
 from __future__ import annotations
 
-from safety_rag.config import Settings
+from aleo_mill.config import Settings
 
 from openai import OpenAI
 
@@ -43,7 +43,8 @@ def visible_reply(message: object, finish_reason: str | None) -> str:
     return ""
 
 
-def chat(settings: Settings, system: str, user: str) -> str:
+def complete(settings: Settings, system: str, user: str):
+    """Raw chat completion. Prefer chat() for answers; use content_only for decisions."""
     client = OpenAI(base_url=settings.openai_base_url, api_key=settings.openai_api_key)
     extra: dict[str, object] = {}
     if settings.llm_thinking_budget is not None:
@@ -59,5 +60,16 @@ def chat(settings: Settings, system: str, user: str) -> str:
         extra_body=extra or None,
     )
     print("response: ", resp)
-    choice = resp.choices[0]
+    return resp.choices[0]
+
+
+def content_only(settings: Settings, system: str, user: str) -> tuple[str, str | None]:
+    """Final message content and finish_reason. Empty content is not filled from reasoning."""
+    choice = complete(settings, system, user)
+    content, _reasoning = message_text(choice.message)
+    return content, choice.finish_reason
+
+
+def chat(settings: Settings, system: str, user: str) -> str:
+    choice = complete(settings, system, user)
     return visible_reply(choice.message, choice.finish_reason)

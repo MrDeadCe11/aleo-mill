@@ -1,17 +1,17 @@
 """CLI entrypoints — wire these after the functions exist.
 
 Target commands:
-  safety-rag doctor
-  safety-rag ingest [--rebuild]
-  safety-rag retrieve "…"
-  safety-rag ask "…" [--show-context]
+  aleo-mill doctor
+  aleo-mill ingest [--rebuild]
+  aleo-mill retrieve "…"
+  aleo-mill ask "…" [--show-context]
 """
 
 from __future__ import annotations
 
 import typer
 
-app = typer.Typer(add_completion=False, no_args_is_help=True, help="Safety-docs local RAG (stubs)")
+app = typer.Typer(add_completion=False, no_args_is_help=True, help="Aleo Mill — local corpus digester")
 
 
 @app.command("doctor")
@@ -40,7 +40,7 @@ def retrieve_cmd(
 @app.command("gui")
 def gui_cmd() -> None:
     """Open the chat window."""
-    from safety_rag.gui import main
+    from aleo_mill.gui import main
 
     main()
 

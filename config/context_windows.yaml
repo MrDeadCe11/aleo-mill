@@ -1,0 +1,4 @@
+# Deployed context window (tokens) keyed by served model id.
+# Override with CONTEXT_WINDOW in .env. A missing model has no profile.
+LFM2.5-2.6B-GGUF: 4096
+qwen3.8-27b-exl3-2.0bpw: 32768

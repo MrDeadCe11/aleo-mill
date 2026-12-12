@@ -145,7 +145,7 @@ def main() -> int:
         print("failed:")
         for name in failed:
             print(f"  - {name}")
-    print("Next: uv run safety-rag ingest --rebuild")
+    print("Next: uv run aleo-mill ingest --rebuild")
     return 0 if ok else 1
 
 
