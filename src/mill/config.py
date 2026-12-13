@@ -45,6 +45,51 @@ class Settings:
     reranker_model: str | None = DEFAULT_RERANKER_MODEL
     reranker_top_n: int = 4
     reranker_min_score: float = -4.0
+    llm_stages: tuple[str, ...] = ()  # opt-in: "rewrite", "assess"
+
+
+VALID_LLM_STAGES = frozenset({"rewrite", "assess"})
+
+
+def parse_llm_stages(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    cleaned = raw.strip().lower()
+    if cleaned in {"", "none", "off", "false"}:
+        return ()
+    out: list[str] = []
+    for part in cleaned.split(","):
+        stage = part.strip()
+        if stage in VALID_LLM_STAGES and stage not in out:
+            out.append(stage)
+    return tuple(out)
+
+
+def save_env_values(
+    updates: dict[str, str],
+    *,
+    dotenv_path: Path | None = None,
+) -> Path:
+    """Update or append KEY=VALUE lines in `.env` while preserving comments/other keys."""
+    path = dotenv_path or (ROOT / ".env")
+    existing = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    remaining = dict(updates)
+    out: list[str] = []
+    for line in existing:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            out.append(line)
+            continue
+        key, _ = stripped.split("=", 1)
+        key = key.strip()
+        if key in remaining:
+            out.append(f"{key}={remaining.pop(key)}")
+        else:
+            out.append(line)
+    for key, val in remaining.items():
+        out.append(f"{key}={val}")
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return path
 
 
 @dataclass(frozen=True)
@@ -287,4 +332,5 @@ def load_settings(*, dotenv_path: Path | None = None) -> Settings:
         ),
         reranker_top_n=int(os.getenv("RERANKER_TOP_N", "4")),
         reranker_min_score=float(os.getenv("RERANKER_MIN_SCORE", "-4.0")),
+        llm_stages=parse_llm_stages(os.getenv("MILL_LLM_STAGES", "")),
     )

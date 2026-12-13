@@ -1,13 +1,12 @@
-"""Mill — evidence-first ask graph and turn exhaust."""
+"""Mill — local grain-to-flour digester (ingest, retrieve, rerank, resolve)."""
 
+from mill.pipeline import QueryResult
 from mill.runtime import Mill, WarmupReport
-from mill.session import PendingClarify, Session
 
 __version__ = "0.1.0"
 __all__ = [
     "Mill",
-    "PendingClarify",
-    "Session",
+    "QueryResult",
     "WarmupReport",
     "__version__",
 ]

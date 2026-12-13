@@ -1,11 +1,11 @@
-"""CLI over the same Mill façades as the GUI.
+"""CLI over the Mill data-processing façades (zero LLM required by default).
 
-  aleo-mill doctor
-  aleo-mill status
+  aleo-mill doctor [--chat] [--discover]
+  aleo-mill status [--json]
   aleo-mill ingest [--rebuild]
-  aleo-mill retrieve "…" [--k N] [--json] [--full]
+  aleo-mill query "…" [--k N] [--top-n N] [--full] [--llm-stages S] [--json]
+  aleo-mill retrieve "…" [--k N] [--full] [--json]
   aleo-mill resolve ID [ID…] [--json]
-  aleo-mill ask "…" [--show-context] [--json]
   aleo-mill gui
 """
 
@@ -21,14 +21,12 @@ from app.lifecycle import open_mill
 from grain.ingest import corpus_coverage, format_coverage
 from grain.retrieve import format_context, passage_label
 from grain.spans import hits_to_span_refs, to_span_ref
-from mill.ask import Answer
-from mill.config import load_settings, probe_chat
-from mill.runs import citations_from_contexts
+from mill.config import load_settings, parse_llm_stages, probe_chat
 
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
-    help="Aleo Mill — local corpus digester",
+    help="Aleo Mill — local grain-to-flour corpus digester",
 )
 
 
@@ -36,60 +34,49 @@ def _status_err(text: str) -> None:
     print(text, file=sys.stderr)
 
 
-def _answer_dict(answer: Answer, *, include_contexts: bool) -> dict[str, Any]:
-    citations = (
-        list(answer.run.get("citations") or [])
-        if answer.run
-        else citations_from_contexts(answer.contexts)
-    )
-    payload: dict[str, Any] = {
-        "question": answer.question,
-        "text": answer.answer,
-        "outcome": answer.outcome,
-        "citations": citations,
-        "kept_ids": list(answer.kept_ids),
-    }
-    if include_contexts:
-        payload["contexts"] = hits_to_span_refs(answer.contexts, include_text=True)
-    return payload
-
-
 @app.command("doctor")
 def doctor(
+    chat: bool = typer.Option(
+        False,
+        "--chat",
+        help="Also probe the optional local LLM endpoint.",
+    ),
     discover: bool = typer.Option(
         False,
         "--discover",
-        help="If configured URL is down, try common local ports.",
+        help="If configured LLM URL is down, try common local ports.",
     ),
 ) -> None:
-    """Check .env and whether the local chat endpoint is reachable."""
+    """Check .env, corpus paths, and (when enabled) the optional LLM endpoint."""
     settings = load_settings()
-    typer.echo(f"settings: base={settings.openai_base_url} model={settings.llm_model}")
-    typer.echo(f"embeddings: {settings.embedding_model}")
-    typer.echo(f"index: {settings.chroma_dir} / {settings.collection_name}")
     typer.echo(f"raw: {settings.raw_docs_dir}")
+    typer.echo(f"index: {settings.chroma_dir} / {settings.collection_name}")
+    typer.echo(f"embeddings: {settings.embedding_model}")
+    typer.echo(f"reranker: {settings.reranker_model or '(disabled)'}")
     typer.echo(
-        "note: span ids are hashed; rebuild the index once if it still uses path:page:ord ids"
+        f"llm_stages: {', '.join(settings.llm_stages) if settings.llm_stages else '(none — LLM-free)'}"
     )
 
+    if not chat and not settings.llm_stages:
+        return
+
+    typer.echo(f"llm_endpoint: base={settings.openai_base_url} model={settings.llm_model}")
     probe = probe_chat(settings, discover=discover)
     if not probe.ok or probe.settings is None:
-        typer.echo(f"chat: FAIL — {probe.error}", err=True)
+        typer.echo(f"llm: FAIL — {probe.error}", err=True)
         raise typer.Exit(code=1)
 
     resolved = probe.settings
-    typer.echo(f"chat: OK — {probe.base_url}")
+    typer.echo(f"llm: OK — {probe.base_url}")
     typer.echo(f"served_model: {probe.served_model}")
     typer.echo(f"using_model: {resolved.llm_model}")
-    if resolved.llm_thinking_budget is not None:
-        typer.echo(f"thinking_budget: {resolved.llm_thinking_budget}")
 
 
 @app.command("status")
 def status_cmd(
     as_json: bool = typer.Option(False, "--json", help="Emit coverage as JSON."),
 ) -> None:
-    """Corpus coverage vs the index (no chat server required)."""
+    """Corpus coverage vs the index."""
     settings = load_settings()
     coverage = corpus_coverage(
         settings.raw_docs_dir,
@@ -112,11 +99,12 @@ def status_cmd(
 def ingest_cmd(
     rebuild: bool = typer.Option(False, "--rebuild"),
 ) -> None:
-    """Chunk + index data/raw into the vector store."""
+    """Chunk + index data/raw into the vector store (no LLM)."""
     mill, report = open_mill(
         warmup=True,
         chat=False,
         embeddings=True,
+        reranker=False,
         index=True,
         on_status=_status_err,
     )
@@ -134,6 +122,67 @@ def ingest_cmd(
     typer.echo(format_coverage(coverage))
 
 
+@app.command("query")
+def query_cmd(
+    question: str = typer.Argument(...),
+    k: int | None = typer.Option(None, "--k", help="Override TOP_K recall pool."),
+    top_n: int | None = typer.Option(None, "--top-n", help="Max spans returned after rerank."),
+    full: bool = typer.Option(
+        False,
+        "--full",
+        help="Include passage text in output (default is SpanRef ids/source/page/score).",
+    ),
+    llm_stages: str | None = typer.Option(
+        None,
+        "--llm-stages",
+        help="Override MILL_LLM_STAGES (e.g. 'rewrite,assess' or 'none').",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit QueryResult as JSON."),
+) -> None:
+    """Hybrid retrieve + cross-encoder rerank (+ opt-in LLM stages) → viable SpanRefs."""
+    stages = parse_llm_stages(llm_stages) if llm_stages is not None else None
+    want_chat = bool(stages) if stages is not None else None
+    mill, report = open_mill(
+        warmup=True,
+        chat=want_chat,
+        embeddings=True,
+        index=True,
+        on_status=_status_err,
+    )
+    if report is not None and not report.ok:
+        typer.echo("; ".join(report.errors) or "warmup failed", err=True)
+        raise typer.Exit(code=1)
+
+    res = mill.query(
+        question,
+        k=k,
+        top_n=top_n,
+        include_text=full,
+        llm_stages=stages,
+        on_status=_status_err,
+    )
+    if as_json:
+        payload = {
+            "query": res.query,
+            "effective_query": res.effective_query,
+            "span_ids": res.span_ids,
+            "spans": res.spans,
+            "trace": res.trace,
+        }
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    if not res.spans:
+        typer.echo("No viable passages.")
+        return
+    for span in res.spans:
+        page = f" p.{span['page']}" if "page" in span else ""
+        score = f"  score={span['score']}" if span.get("score") is not None else ""
+        typer.echo(f"- {span['source']}{page}  id={span['id']}{score}")
+        if full and span.get("text"):
+            typer.echo(f"  {span['text']}\n")
+
+
 @app.command("retrieve")
 def retrieve_cmd(
     question: str = typer.Argument(...),
@@ -145,11 +194,12 @@ def retrieve_cmd(
         help="Include passage text in JSON (default is id/source/page/score only).",
     ),
 ) -> None:
-    """Retrieval only (no LLM)."""
+    """Raw hybrid retrieval (vector + BM25 + exact tokens, before rerank)."""
     mill, report = open_mill(
         warmup=True,
         chat=False,
         embeddings=True,
+        reranker=False,
         index=True,
         on_status=_status_err,
     )
@@ -186,6 +236,7 @@ def resolve_cmd(
         warmup=True,
         chat=False,
         embeddings=False,
+        reranker=False,
         index=True,
         on_status=_status_err,
     )
@@ -215,67 +266,9 @@ def resolve_cmd(
         raise typer.Exit(code=1)
 
 
-@app.command("ask")
-def ask_cmd(
-    question: str = typer.Argument(...),
-    show_context: bool = typer.Option(
-        False,
-        "--show-context",
-        help="Resolve kept_ids and include full passage text.",
-    ),
-    as_json: bool = typer.Option(False, "--json", help="Emit Answer as JSON."),
-) -> None:
-    """Evidence-first ask via the warmed Mill (same path as the GUI)."""
-    mill, report = open_mill(
-        warmup=True,
-        chat=True,
-        embeddings=True,
-        index=True,
-        on_status=_status_err,
-    )
-    if report is not None and not report.ok:
-        need = []
-        if not report.chat_ok:
-            need.append("chat")
-        if not report.embeddings_ok:
-            need.append("embeddings")
-        if not report.index_ok:
-            need.append("index")
-        if need:
-            typer.echo(
-                f"Warmup failed ({', '.join(need)}): "
-                + ("; ".join(report.errors) or "unknown"),
-                err=True,
-            )
-            raise typer.Exit(code=1)
-
-    answer = mill.ask(question, on_status=_status_err)
-    if show_context and answer.kept_ids:
-        answer.contexts = mill.resolve(answer.kept_ids)
-
-    if as_json:
-        typer.echo(
-            json.dumps(
-                _answer_dict(answer, include_contexts=show_context),
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return
-
-    typer.echo(answer.answer)
-    if answer.outcome != "ready":
-        typer.echo(f"\n[outcome: {answer.outcome}]", err=True)
-    if answer.kept_ids:
-        typer.echo(f"\nkept_ids: {', '.join(answer.kept_ids)}", err=True)
-    if show_context and answer.contexts:
-        typer.echo("\n--- context ---")
-        typer.echo(format_context(answer.contexts))
-
-
 @app.command("gui")
 def gui_cmd() -> None:
-    """Open the chat window."""
+    """Open the Mill config & corpus workbench."""
     from app.gui import main
 
     main()

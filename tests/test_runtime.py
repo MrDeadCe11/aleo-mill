@@ -174,7 +174,7 @@ class RuntimeTests(unittest.TestCase):
                 patch("mill.runtime.LocalReranker", return_value=object()),
                 patch("mill.runtime.chromadb.PersistentClient", return_value=fake_chroma),
             ):
-                report = mill.warmup(on_status=notes.append)
+                report = mill.warmup(chat=True, on_status=notes.append)
 
             self.assertIsInstance(report, WarmupReport)
             self.assertFalse(report.ok)
@@ -185,6 +185,28 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(report.index_count, 0)
             self.assertTrue(any("chat:" in e for e in report.errors))
             self.assertTrue(any("Checking chat" in n for n in notes))
+
+    def test_default_warmup_requires_no_chat_server(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(_settings(Path(tmp)))
+            fake_collection = MagicMock()
+            fake_collection.count.return_value = 5
+            fake_chroma = MagicMock()
+            fake_chroma.get_or_create_collection.return_value = fake_collection
+            with (
+                patch("mill.runtime.probe_chat") as probe_fn,
+                patch("mill.runtime.LocalEmbeddings", return_value=object()),
+                patch("mill.runtime.LocalReranker", return_value=object()),
+                patch("mill.runtime.chromadb.PersistentClient", return_value=fake_chroma),
+            ):
+                report = mill.warmup()
+            probe_fn.assert_not_called()
+            self.assertTrue(report.ok)
+            self.assertFalse(report.chat_requested)
+            self.assertTrue(report.embeddings_ok)
+            self.assertTrue(report.reranker_ok)
+            self.assertTrue(report.index_ok)
+            self.assertEqual(report.index_count, 5)
 
 
 if __name__ == "__main__":

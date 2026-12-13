@@ -20,12 +20,13 @@ def new_run_id() -> str:
     return str(uuid4())
 
 
-def stamp_for(settings: Settings) -> dict[str, str | None]:
+def stamp_for(settings: Settings) -> dict[str, Any]:
     return {
         "retrieval_backend": "embeddings",
         "embedding_model": settings.embedding_model,
         "reranker_model": settings.reranker_model,
-        "llm_model": settings.llm_model,
+        "llm_stages": list(settings.llm_stages),
+        "llm_model": settings.llm_model if settings.llm_stages else None,
     }
 
 

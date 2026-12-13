@@ -1,4 +1,4 @@
-"""CLI commands call shared façades; I/O only differs."""
+"""CLI commands call shared Mill façades (LLM-free by default)."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ from unittest.mock import MagicMock, patch
 from typer.testing import CliRunner
 
 from app.cli import app
-from mill.ask import Answer
 from mill.config import ChatProbe, Settings
+from mill.pipeline import QueryResult
 from mill.runtime import Mill, WarmupReport
 
 
@@ -27,7 +27,7 @@ def _settings(tmp: Path) -> Settings:
         chroma_dir=tmp / "chroma",
         collection_name="test",
         top_k=5,
-        min_cosine=0.2,
+        min_cosine=0.25,
         chunk_size=800,
         chunk_overlap=120,
         llm_temperature=0.1,
@@ -43,7 +43,19 @@ class CliTests(unittest.TestCase):
     def setUp(self) -> None:
         self.runner = CliRunner()
 
-    def test_doctor_ok(self):
+    def test_doctor_llm_free_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            with (
+                patch("app.cli.load_settings", return_value=settings),
+                patch("app.cli.probe_chat") as probe_fn,
+            ):
+                result = self.runner.invoke(app, ["doctor"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("LLM-free", result.stdout)
+        probe_fn.assert_not_called()
+
+    def test_doctor_chat_probe_ok(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings = _settings(Path(tmp))
             resolved = replace(settings, llm_model="served")
@@ -59,11 +71,11 @@ class CliTests(unittest.TestCase):
                 patch("app.cli.load_settings", return_value=settings),
                 patch("app.cli.probe_chat", return_value=probe),
             ):
-                result = self.runner.invoke(app, ["doctor"])
+                result = self.runner.invoke(app, ["doctor", "--chat"])
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertIn("chat: OK", result.stdout)
+        self.assertIn("llm: OK", result.stdout)
 
-    def test_doctor_fail(self):
+    def test_doctor_chat_probe_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings = _settings(Path(tmp))
             probe = ChatProbe(
@@ -79,7 +91,7 @@ class CliTests(unittest.TestCase):
                 patch("app.cli.load_settings", return_value=settings),
                 patch("app.cli.probe_chat", return_value=probe),
             ):
-                result = self.runner.invoke(app, ["doctor"])
+                result = self.runner.invoke(app, ["doctor", "--chat"])
         self.assertEqual(result.exit_code, 1)
 
     def test_status_json(self):
@@ -91,29 +103,46 @@ class CliTests(unittest.TestCase):
                 patch("app.cli.load_settings", return_value=settings),
                 patch(
                     "app.cli.corpus_coverage",
-                    return_value=MagicMock(
-                        corpus=[],
-                        ingested=[],
-                        missing=[],
-                        extra=[],
-                    ),
-                ) as coverage,
+                    return_value=type(
+                        "C",
+                        (),
+                        {"corpus": [], "ingested": [], "missing": [], "extra": []},
+                    )(),
+                ),
             ):
-                # Real format_coverage needs CorpusCoverage; stub format too for JSON path.
-                coverage.return_value = type(
-                    "C",
-                    (),
-                    {
-                        "corpus": [],
-                        "ingested": [],
-                        "missing": [],
-                        "extra": [],
-                    },
-                )()
                 result = self.runner.invoke(app, ["status", "--json"])
         self.assertEqual(result.exit_code, 0, result.output)
         payload = json.loads(result.stdout)
         self.assertEqual(payload["corpus"], 0)
+
+    def test_query_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            mill = Mill(settings)
+            mill.query = MagicMock(  # type: ignore[method-assign]
+                return_value=QueryResult(
+                    query="what is loto?",
+                    effective_query="what is loto?",
+                    span_ids=["deadbeefcafebabe"],
+                    spans=[
+                        {
+                            "id": "deadbeefcafebabe",
+                            "source": "osha3120.pdf",
+                            "page": 7,
+                            "score": 6.5,
+                        }
+                    ],
+                    trace=["search", "filter", "rerank"],
+                )
+            )
+            report = WarmupReport(embeddings_ok=True, reranker_ok=True, index_ok=True)
+            with patch("app.cli.open_mill", return_value=(mill, report)):
+                result = self.runner.invoke(app, ["query", "what is loto?", "--json"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["span_ids"], ["deadbeefcafebabe"])
+        self.assertEqual(payload["spans"][0]["page"], 7)
+        self.assertNotIn("text", payload["spans"][0])
 
     def test_retrieve_json_uses_mill(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -129,12 +158,7 @@ class CliTests(unittest.TestCase):
                     }
                 ]
             )
-            report = WarmupReport(
-                chat_ok=False,
-                embeddings_ok=True,
-                index_ok=True,
-                index_count=1,
-            )
+            report = WarmupReport(embeddings_ok=True, index_ok=True, index_count=1)
             with patch("app.cli.open_mill", return_value=(mill, report)):
                 result = self.runner.invoke(
                     app, ["retrieve", "what is loto", "--json", "--k", "3"]
@@ -145,38 +169,6 @@ class CliTests(unittest.TestCase):
         self.assertEqual(payload[0]["page"], 2)
         self.assertNotIn("text", payload[0])
         mill.retrieve.assert_called_once_with("what is loto", k=3)
-
-    def test_ask_json(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            settings = _settings(Path(tmp))
-            mill = Mill(settings)
-            mill.ask = MagicMock(  # type: ignore[method-assign]
-                return_value=Answer(
-                    question="What is LOTO?",
-                    answer="Lockout/tagout isolates energy. [source: osha.pdf p.2]",
-                    contexts=[],
-                    outcome="ready",
-                    kept_ids=["deadbeefcafebabe"],
-                    run={
-                        "citations": [{"source": "osha.pdf", "page": 2}],
-                        "kept": ["deadbeefcafebabe"],
-                    },
-                )
-            )
-            report = WarmupReport(
-                chat_ok=True,
-                embeddings_ok=True,
-                index_ok=True,
-                index_count=1,
-            )
-            with patch("app.cli.open_mill", return_value=(mill, report)):
-                result = self.runner.invoke(app, ["ask", "What is LOTO?", "--json"])
-        self.assertEqual(result.exit_code, 0, result.output)
-        payload = json.loads(result.stdout)
-        self.assertEqual(payload["outcome"], "ready")
-        self.assertEqual(payload["citations"][0]["page"], 2)
-        self.assertEqual(payload["kept_ids"], ["deadbeefcafebabe"])
-        self.assertNotIn("contexts", payload)
 
     def test_resolve_json(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -191,7 +183,7 @@ class CliTests(unittest.TestCase):
                     }
                 ]
             )
-            report = WarmupReport(index_ok=True, embeddings_ok=False, chat_ok=False)
+            report = WarmupReport(index_ok=True)
             with patch("app.cli.open_mill", return_value=(mill, report)):
                 result = self.runner.invoke(
                     app, ["resolve", "deadbeefcafebabe", "--json"]

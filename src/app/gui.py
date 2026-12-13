@@ -1,243 +1,396 @@
-"""Chat window.
+"""Aleo Mill — Config & Corpus Workbench (no chatbot).
 
-Start with `uv run python gui.py`, `uv run python -m app`, or `uv run aleo-mill gui`.
+Start with `uv run aleo-mill gui` or `uv run python -m app`.
 
-Lifecycle: open window → warm Mill in background → Session.ask per turn.
+Tabs:
+  1. Corpus & Flour: coverage, Ingest / Rebuild corpus, run a Mill query,
+     inspect ranked SpanRefs and resolve full text on click.
+  2. Config: edit `.env` settings (paths, embedder, reranker, thresholds,
+     opt-in LLM stages) and reload Mill live.
 """
 
 from __future__ import annotations
 
+import os
 import threading
 import tkinter as tk
-from tkinter import messagebox, scrolledtext
+from tkinter import messagebox, scrolledtext, ttk
 
-from app.lifecycle import open_session
+from app.lifecycle import open_mill
 from grain.ingest import corpus_coverage, format_coverage
-from mill.runtime import WarmupReport
-from mill.session import Session
-
-# One box, turning through its four corners.
-SPINNER = ("▖", "▘", "▝", "▗")
+from mill.config import load_settings, probe_chat, save_env_values
+from mill.pipeline import QueryResult
+from mill.runtime import Mill, WarmupReport
 
 
 def main() -> None:
     root = tk.Tk()
-    root.title("Aleo Mill")
-    root.geometry("720x560")
+    root.title("Aleo Mill — Workbench")
+    root.geometry("860x640")
 
-    transcript = scrolledtext.ScrolledText(root, wrap="word", state="disabled")
-    transcript.pack(fill="both", expand=True, padx=8, pady=(8, 4))
+    notebook = ttk.Notebook(root)
+    notebook.pack(fill="both", expand=True, padx=8, pady=(8, 4))
 
-    status = tk.StringVar(value="Starting…")
-    tk.Label(root, textvariable=status, anchor="w", height=1).pack(fill="x", padx=8)
+    status_var = tk.StringVar(value="Starting Mill…")
+    ttk.Label(root, textvariable=status_var, anchor="w").pack(
+        fill="x", padx=10, pady=(0, 6)
+    )
 
-    row = tk.Frame(root)
-    row.pack(fill="x", padx=8, pady=(0, 8))
-    entry = tk.Entry(row)
-    entry.pack(side="left", fill="x", expand=True)
-    send = tk.Button(row, text="Send")
-    send.pack(side="left", padx=(8, 0))
-    rebuild_btn = tk.Button(row, text="Rebuild corpus")
-    rebuild_btn.pack(side="left", padx=(8, 0))
-
-    # Disabled until warmup finishes.
-    send.configure(state="disabled")
-    entry.configure(state="disabled")
-    rebuild_btn.configure(state="disabled")
-
-    session: Session | None = None
-    ready = False
-    ready_label = "Ready"
+    mill_ref: dict[str, Mill | None] = {"mill": None}
     busy = False
-    phase = ""
-    spin_i = 0
-    spin_job: str | None = None
 
-    def write(speaker: str, text: str) -> None:
-        transcript.configure(state="normal")
-        transcript.insert("end", f"{speaker}: {text}\n\n")
-        transcript.configure(state="disabled")
-        transcript.see("end")
+    # --- Tab 1: Corpus & Flour ---
+    flour_tab = ttk.Frame(notebook, padding=8)
+    notebook.add(flour_tab, text="Corpus & Flour")
 
-    def paint() -> None:
-        status.set(f"{SPINNER[spin_i]}  {phase}".rstrip())
+    corpus_bar = ttk.Frame(flour_tab)
+    corpus_bar.pack(fill="x", pady=(0, 8))
+    coverage_var = tk.StringVar(value="Index: loading…")
+    ttk.Label(corpus_bar, textvariable=coverage_var).pack(side="left")
+    rebuild_btn = ttk.Button(corpus_bar, text="Rebuild corpus", state="disabled")
+    rebuild_btn.pack(side="right", padx=(6, 0))
+    ingest_btn = ttk.Button(corpus_bar, text="Ingest new", state="disabled")
+    ingest_btn.pack(side="right", padx=(6, 0))
 
-    def spin_line() -> str:
-        return transcript.index("end-1c linestart")
+    query_bar = ttk.Frame(flour_tab)
+    query_bar.pack(fill="x", pady=(0, 8))
+    query_entry = ttk.Entry(query_bar, state="disabled")
+    query_entry.pack(side="left", fill="x", expand=True)
+    search_btn = ttk.Button(query_bar, text="Query", state="disabled")
+    search_btn.pack(side="left", padx=(8, 0))
 
-    def start_spin() -> None:
-        nonlocal spin_i, spin_job
-        spin_i = 0
-        transcript.configure(state="normal")
-        transcript.insert("end-1c", SPINNER[0])
-        transcript.configure(state="disabled")
-        transcript.see("end")
-        paint()
-        spin_job = root.after(140, tick)
+    paned = ttk.PanedWindow(flour_tab, orient="vertical")
+    paned.pack(fill="both", expand=True)
 
-    def tick() -> None:
-        nonlocal spin_i, spin_job
-        if not busy:
-            return
-        spin_i = (spin_i + 1) % len(SPINNER)
-        transcript.configure(state="normal")
-        start = spin_line()
-        transcript.delete(start, f"{start} lineend")
-        transcript.insert(start, SPINNER[spin_i])
-        transcript.configure(state="disabled")
-        paint()
-        spin_job = root.after(140, tick)
+    tree_frame = ttk.Frame(paned)
+    columns = ("score", "source", "page", "id")
+    tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=8)
+    tree.heading("score", text="Score")
+    tree.heading("source", text="Source")
+    tree.heading("page", text="Page")
+    tree.heading("id", text="Span ID")
+    tree.column("score", width=80, anchor="e")
+    tree.column("source", width=360, anchor="w")
+    tree.column("page", width=60, anchor="e")
+    tree.column("id", width=160, anchor="w")
+    tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=tree_scroll.set)
+    tree.pack(side="left", fill="both", expand=True)
+    tree_scroll.pack(side="right", fill="y")
+    paned.add(tree_frame, weight=1)
 
-    def note(text: str) -> None:
-        nonlocal phase
-        phase = text
-        transcript.configure(state="normal")
-        transcript.insert(spin_line(), f"  {text}\n")
-        transcript.configure(state="disabled")
-        transcript.see("end")
-        paint()
+    inspector = scrolledtext.ScrolledText(paned, wrap="word", state="disabled", height=12)
+    paned.add(inspector, weight=2)
 
-    def clear_spin() -> None:
-        nonlocal spin_job, phase
-        if spin_job is not None:
-            root.after_cancel(spin_job)
-            spin_job = None
-        phase = ""
-        transcript.configure(state="normal")
-        start = spin_line()
-        if transcript.get(start, f"{start} lineend") in SPINNER:
-            transcript.delete(start, f"{start} lineend")
-        transcript.configure(state="disabled")
+    # --- Tab 2: Config ---
+    config_tab = ttk.Frame(notebook, padding=10)
+    notebook.add(config_tab, text="Config")
 
-    def show_idle_status() -> None:
-        if session is not None and session.pending is not None:
-            status.set("Waiting for clarification…")
-        else:
-            status.set(ready_label)
+    fields: dict[str, tk.StringVar] = {}
+    field_specs = [
+        ("RAW_DOCS_DIR", "Raw docs dir"),
+        ("CHROMA_DIR", "Chroma dir"),
+        ("COLLECTION_NAME", "Collection"),
+        ("EMBEDDING_MODEL", "Embedding model"),
+        ("RERANKER_MODEL", "Reranker model ('none' disables)"),
+        ("TOP_K", "TOP_K (recall pool)"),
+        ("MIN_COSINE", "MIN_COSINE"),
+        ("RERANKER_TOP_N", "Reranker top N"),
+        ("RERANKER_MIN_SCORE", "Reranker min score"),
+        ("CHUNK_SIZE", "Chunk size"),
+        ("CHUNK_OVERLAP", "Chunk overlap"),
+        ("OPENAI_BASE_URL", "Optional LLM URL"),
+        ("LLM_MODEL", "Optional LLM model"),
+    ]
+    form = ttk.Frame(config_tab)
+    form.pack(fill="x")
+    for row_idx, (env_key, label) in enumerate(field_specs):
+        ttk.Label(form, text=label, width=30, anchor="w").grid(
+            row=row_idx, column=0, sticky="w", pady=2
+        )
+        var = tk.StringVar()
+        fields[env_key] = var
+        ttk.Entry(form, textvariable=var, width=56).grid(
+            row=row_idx, column=1, sticky="ew", padx=(8, 0), pady=2
+        )
+    form.columnconfigure(1, weight=1)
+
+    stage_frame = ttk.LabelFrame(config_tab, text="Opt-in LLM stages (off by default)", padding=8)
+    stage_frame.pack(fill="x", pady=(10, 8))
+    rewrite_var = tk.BooleanVar(value=False)
+    assess_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(
+        stage_frame,
+        text="rewrite — expand acronyms/shorthand on 0 hits",
+        variable=rewrite_var,
+    ).pack(anchor="w")
+    ttk.Checkbutton(
+        stage_frame,
+        text="assess — LLM applicability filter over reranked spans",
+        variable=assess_var,
+    ).pack(anchor="w")
+
+    cfg_btns = ttk.Frame(config_tab)
+    cfg_btns.pack(fill="x", pady=(6, 0))
+    save_btn = ttk.Button(cfg_btns, text="Save & Reload Mill")
+    save_btn.pack(side="left")
+    test_llm_btn = ttk.Button(cfg_btns, text="Test LLM endpoint")
+    test_llm_btn.pack(side="left", padx=(8, 0))
+
+    # --- Helpers ---
+    def set_inspector(text: str) -> None:
+        inspector.configure(state="normal")
+        inspector.delete("1.0", "end")
+        inspector.insert("end", text)
+        inspector.configure(state="disabled")
 
     def set_controls(enabled: bool) -> None:
         state = "normal" if enabled else "disabled"
-        send.configure(state=state)
-        entry.configure(state=state)
+        query_entry.configure(state=state)
+        search_btn.configure(state=state)
+        ingest_btn.configure(state=state)
         rebuild_btn.configure(state=state)
+        save_btn.configure(state=state)
 
-    def finish(text: str) -> None:
+    def populate_config_form(settings) -> None:
+        fields["RAW_DOCS_DIR"].set(str(settings.raw_docs_dir))
+        fields["CHROMA_DIR"].set(str(settings.chroma_dir))
+        fields["COLLECTION_NAME"].set(settings.collection_name)
+        fields["EMBEDDING_MODEL"].set(settings.embedding_model)
+        fields["RERANKER_MODEL"].set(settings.reranker_model or "none")
+        fields["TOP_K"].set(str(settings.top_k))
+        fields["MIN_COSINE"].set(str(settings.min_cosine))
+        fields["RERANKER_TOP_N"].set(str(settings.reranker_top_n))
+        fields["RERANKER_MIN_SCORE"].set(str(settings.reranker_min_score))
+        fields["CHUNK_SIZE"].set(str(settings.chunk_size))
+        fields["CHUNK_OVERLAP"].set(str(settings.chunk_overlap))
+        fields["OPENAI_BASE_URL"].set(settings.openai_base_url)
+        fields["LLM_MODEL"].set(settings.llm_model)
+        rewrite_var.set("rewrite" in settings.llm_stages)
+        assess_var.set("assess" in settings.llm_stages)
+
+    def refresh_coverage_text(mill: Mill) -> str:
+        s = mill.settings
+        cov = corpus_coverage(s.raw_docs_dir, s.chroma_dir, s.collection_name)
+        chunks = mill.collection.count() if mill.index_ready else 0
+        return f"{len(cov.ingested)}/{len(cov.corpus)} files indexed · {chunks} chunks"
+
+    def boot() -> None:
         nonlocal busy
-        busy = False
-        clear_spin()
-        if ready and session is not None:
-            set_controls(True)
-            show_idle_status()
-        write("Assistant", text)
-        entry.focus_set()
+        busy = True
+        root.after(0, lambda: set_controls(False))
 
-    def report(text: str) -> None:
-        root.after(0, note, text)
+        def on_status(msg: str) -> None:
+            root.after(0, status_var.set, msg)
 
-    def worker(question: str) -> None:
-        assert session is not None
         try:
-            text = session.ask(question, on_status=report).answer
+            settings = load_settings()
+            root.after(0, populate_config_form, settings)
+            mill, report = open_mill(settings, warmup=True, on_status=on_status)
+            assert report is not None
+            cov_line = refresh_coverage_text(mill)
         except Exception as exc:
-            text = f"Error: {exc}"
-        root.after(0, finish, text)
-
-    def submit(_event: object | None = None) -> None:
-        nonlocal busy
-        if not ready or session is None or busy:
+            def _fail() -> None:
+                nonlocal busy
+                busy = False
+                status_var.set(f"Setup failed: {exc}")
+                save_btn.configure(state="normal")
+            root.after(0, _fail)
             return
-        question = entry.get().strip()
-        if not question:
+
+        def _done() -> None:
+            nonlocal busy
+            busy = False
+            mill_ref["mill"] = mill
+            coverage_var.set(cov_line)
+            if report.ok:
+                stages = (
+                    ", ".join(mill.settings.llm_stages)
+                    if mill.settings.llm_stages
+                    else "LLM-free"
+                )
+                status_var.set(f"Ready · {stages}")
+                set_controls(True)
+                query_entry.focus_set()
+            else:
+                status_var.set("Warmup warnings: " + "; ".join(report.errors))
+                set_controls(report.embeddings_ok and report.index_ok)
+                save_btn.configure(state="normal")
+
+        root.after(0, _done)
+
+    def on_select_row(_event: object | None = None) -> None:
+        mill = mill_ref["mill"]
+        if mill is None:
+            return
+        sel = tree.selection()
+        if not sel:
+            return
+        values = tree.item(sel[0], "values")
+        if len(values) < 4:
+            return
+        span_id = str(values[3])
+        hit = mill.resolve_one(span_id)
+        if hit is None:
+            set_inspector(f"Span {span_id} not found in index.")
+            return
+        meta = hit.get("metadata") or {}
+        header = f"id={span_id}  source={meta.get('source', '?')}  p.{meta.get('page', '?')}\n{'─' * 60}\n"
+        set_inspector(header + (hit.get("text") or ""))
+
+    def run_query_submit(_event: object | None = None) -> None:
+        nonlocal busy
+        mill = mill_ref["mill"]
+        if busy or mill is None:
+            return
+        q = query_entry.get().strip()
+        if not q:
             return
         busy = True
-        entry.delete(0, "end")
         set_controls(False)
-        write("You", question)
-        start_spin()
-        threading.Thread(target=worker, args=(question,), daemon=True).start()
+        for item in tree.get_children():
+            tree.delete(item)
+        set_inspector("Searching…")
 
-    def rebuild_worker() -> None:
-        assert session is not None
-        try:
-            written = session.mill.ingest(rebuild=True, on_status=report)
-            settings = session.settings
-            coverage = corpus_coverage(
-                settings.raw_docs_dir,
-                settings.chroma_dir,
-                settings.collection_name,
-            )
-            chunks = len(coverage.ingested)
-            text = f"Rebuilt the corpus. Wrote {written} chunks.\n{format_coverage(coverage)}"
-            root.after(0, on_rebuild_done, text, chunks)
-        except Exception as exc:
-            root.after(0, finish, f"Error: {exc}")
+        def _worker() -> None:
+            try:
+                res: QueryResult = mill.query(
+                    q,
+                    on_status=lambda m: root.after(0, status_var.set, m),
+                )
+            except Exception as exc:
+                def _err() -> None:
+                    nonlocal busy
+                    busy = False
+                    set_controls(True)
+                    status_var.set(f"Query error: {exc}")
+                    set_inspector(f"Error: {exc}")
+                root.after(0, _err)
+                return
 
-    def on_rebuild_done(text: str, chunks: int) -> None:
-        nonlocal ready_label
-        if session is not None:
-            ready_label = f"Ready · {session.settings.llm_model} · {chunks} chunks"
-        finish(text)
+            def _show() -> None:
+                nonlocal busy
+                busy = False
+                set_controls(True)
+                for span in res.spans:
+                    tree.insert(
+                        "",
+                        "end",
+                        values=(
+                            span.get("score", ""),
+                            span.get("source", "?"),
+                            span.get("page", ""),
+                            span.get("id", ""),
+                        ),
+                    )
+                trace = " → ".join(res.trace)
+                status_var.set(
+                    f"{len(res.spans)} spans · query={res.effective_query!r} · {trace}"
+                )
+                if res.spans:
+                    first = tree.get_children()[0]
+                    tree.selection_set(first)
+                    on_select_row()
+                else:
+                    set_inspector("No viable passages cleared the threshold.")
 
-    def rebuild_corpus() -> None:
+            root.after(0, _show)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def run_ingest(rebuild: bool) -> None:
         nonlocal busy
-        if not ready or session is None or busy:
+        mill = mill_ref["mill"]
+        if busy or mill is None:
             return
-        if not messagebox.askyesno(
+        if rebuild and not messagebox.askyesno(
             "Rebuild corpus",
-            "Delete the current index and re-embed every PDF under data/raw?\n\n"
-            "This overwrites the existing collection.",
+            "Delete the current index and re-embed every PDF under raw_docs_dir?",
             parent=root,
         ):
             return
         busy = True
         set_controls(False)
-        write("You", "Rebuild corpus")
-        start_spin()
-        threading.Thread(target=rebuild_worker, daemon=True).start()
+        set_inspector("Rebuilding corpus…" if rebuild else "Ingesting new PDFs…")
 
-    def on_boot_done(boot_session: Session, report: WarmupReport) -> None:
-        nonlocal session, ready, ready_label
-        session = boot_session
-        if report.chat_ok and report.embeddings_ok:
-            ready = True
-            model = boot_session.settings.llm_model
-            chunks = report.index_count if report.index_count is not None else "?"
-            ready_label = f"Ready · {model} · {chunks} chunks"
-            status.set(ready_label)
-            set_controls(True)
-            entry.focus_set()
-            if report.errors:
-                write("System", "Warmed with warnings:\n" + "\n".join(report.errors))
-        else:
-            ready = False
-            status.set("Setup failed")
-            detail = "\n".join(report.errors) or "Warmup failed."
-            write(
-                "System",
-                f"{detail}\n\nStart the local chat server, check .env, then relaunch.",
-            )
+        def _worker() -> None:
+            try:
+                written = mill.ingest(
+                    rebuild=rebuild,
+                    on_status=lambda m: root.after(0, status_var.set, m),
+                )
+                cov = corpus_coverage(
+                    mill.settings.raw_docs_dir,
+                    mill.settings.chroma_dir,
+                    mill.settings.collection_name,
+                )
+                cov_line = refresh_coverage_text(mill)
+                summary = f"Wrote {written} chunks.\n\n{format_coverage(cov)}"
+            except Exception as exc:
+                def _err() -> None:
+                    nonlocal busy
+                    busy = False
+                    set_controls(True)
+                    status_var.set(f"Ingest error: {exc}")
+                    set_inspector(f"Error: {exc}")
+                root.after(0, _err)
+                return
 
-    def boot() -> None:
-        def on_status(text: str) -> None:
-            root.after(0, status.set, text)
+            def _done() -> None:
+                nonlocal busy
+                busy = False
+                set_controls(True)
+                coverage_var.set(cov_line)
+                status_var.set(f"Ingest done ({written} chunks).")
+                set_inspector(summary)
 
-        try:
-            boot_session, report = open_session(on_status=on_status)
-            assert report is not None
-        except Exception as exc:
-            msg = f"{exc}\n\nFix settings and relaunch."
+            root.after(0, _done)
 
-            def fail() -> None:
-                status.set("Setup failed")
-                write("System", msg)
+        threading.Thread(target=_worker, daemon=True).start()
 
-            root.after(0, fail)
+    def save_and_reload() -> None:
+        if busy:
             return
-        root.after(0, on_boot_done, boot_session, report)
+        stages = []
+        if rewrite_var.get():
+            stages.append("rewrite")
+        if assess_var.get():
+            stages.append("assess")
+        updates = {key: var.get().strip() for key, var in fields.items()}
+        updates["MILL_LLM_STAGES"] = ",".join(stages) if stages else "none"
+        save_env_values(updates)
+        for key, val in updates.items():
+            os.environ[key] = val
+        status_var.set("Saved .env — reloading Mill…")
+        threading.Thread(target=boot, daemon=True).start()
 
-    send.configure(command=submit)
-    rebuild_btn.configure(command=rebuild_corpus)
-    entry.bind("<Return>", submit)
+    def test_llm() -> None:
+        url = fields["OPENAI_BASE_URL"].get().strip()
+        model = fields["LLM_MODEL"].get().strip() or "auto"
+        status_var.set(f"Probing {url}…")
+
+        def _worker() -> None:
+            s = load_settings()
+            from dataclasses import replace
+
+            probe = probe_chat(replace(s, openai_base_url=url, llm_model=model))
+            msg = (
+                f"LLM OK: {probe.base_url} · model={probe.served_model}"
+                if probe.ok
+                else f"LLM FAIL: {probe.error}"
+            )
+            root.after(0, status_var.set, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    tree.bind("<<TreeviewSelect>>", on_select_row)
+    search_btn.configure(command=run_query_submit)
+    query_entry.bind("<Return>", run_query_submit)
+    ingest_btn.configure(command=lambda: run_ingest(False))
+    rebuild_btn.configure(command=lambda: run_ingest(True))
+    save_btn.configure(command=save_and_reload)
+    test_llm_btn.configure(command=test_llm)
+
     threading.Thread(target=boot, daemon=True).start()
     root.mainloop()
 

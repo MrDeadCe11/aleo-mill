@@ -28,6 +28,7 @@ StatusFn = Callable[[str], None]
 class WarmupReport:
     """What `Mill.warmup` finished (and what failed)."""
 
+    chat_requested: bool = False
     chat_ok: bool = False
     embeddings_ok: bool = False
     reranker_ok: bool = False
@@ -38,7 +39,11 @@ class WarmupReport:
 
     @property
     def ok(self) -> bool:
-        return not self.errors and self.chat_ok and self.embeddings_ok and self.index_ok
+        if self.errors:
+            return False
+        if self.chat_requested and not self.chat_ok:
+            return False
+        return self.embeddings_ok and self.index_ok
 
 
 class Mill:
@@ -90,27 +95,28 @@ class Mill:
     def warmup(
         self,
         *,
-        chat: bool = True,
+        chat: bool | None = None,
         embeddings: bool = True,
         index: bool = True,
         reranker: bool | None = None,
         discover_chat: bool = False,
         on_status: StatusFn | None = None,
     ) -> WarmupReport:
-        """Load requested resources once. Failures are collected; partial warmup is ok."""
+        """Load requested resources once. Chat LLM is opt-in (off unless configured or requested)."""
 
         def status(text: str) -> None:
             if on_status is not None:
                 on_status(text)
 
-        report = WarmupReport()
+        want_chat = bool(self._settings.llm_stages) if chat is None else bool(chat)
+        report = WarmupReport(chat_requested=want_chat)
         want_reranker = (
-            bool(chat and self._settings.reranker_model)
+            bool(embeddings and self._settings.reranker_model)
             if reranker is None
             else bool(reranker and self._settings.reranker_model)
         )
 
-        if chat:
+        if want_chat:
             status("Checking chat server…")
             try:
                 self.ensure_chat(discover=discover_chat)
@@ -231,7 +237,7 @@ class Mill:
         return self.ensure_chat()
 
     def retrieve(self, question: str, *, k: int | None = None) -> list[dict]:
-        """Spans only — uses warmed embeddings + collection + BM25 index."""
+        """Raw hybrid retrieval hits (vector + BM25 + exact tokens), before rerank."""
         from grain.retrieve import retrieve
 
         return retrieve(
@@ -241,6 +247,31 @@ class Mill:
             embeddings=self.embeddings,
             collection=self.collection,
             lexical=self.lexical,
+        )
+
+    def query(
+        self,
+        text: str,
+        *,
+        k: int | None = None,
+        top_n: int | None = None,
+        include_text: bool = False,
+        llm_stages: tuple[str, ...] | None = None,
+        write_run: bool = True,
+        on_status: StatusFn | None = None,
+    ):
+        """Primary Mill contract: retrieve → filter → rerank → [opt-in LLM] → QueryResult."""
+        from mill.pipeline import run_query
+
+        return run_query(
+            self,
+            text,
+            k=k,
+            top_n=top_n,
+            include_text=include_text,
+            llm_stages=llm_stages,
+            write_run=write_run,
+            on_status=on_status,
         )
 
     def resolve(self, ids: list[str]) -> list[dict]:
@@ -269,24 +300,6 @@ class Mill:
     def resolve_one(self, span: str) -> dict | None:
         hits = self.resolve([span])
         return hits[0] if hits else None
-
-    def ask(
-        self,
-        question: str,
-        on_status: StatusFn | None = None,
-        *,
-        write_run: bool = True,
-    ):
-        """Evidence-first turn through the shared ask façade."""
-        from mill.ask import ask
-
-        return ask(
-            self.settings,
-            question,
-            on_status=on_status,
-            mill=self,
-            write_run=write_run,
-        )
 
     def ingest(
         self,

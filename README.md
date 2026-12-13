@@ -1,75 +1,44 @@
 # Aleo Mill
 
-Local corpus digester for the **Aleo** private local AI family. Point it at grain on disk; grind an index; answer with citations or refuse. Chat is one client — the same `ask` / `retrieve` surface is meant for background tools (Binder, Proof, …).
+Local grain-to-flour corpus digester for the **Aleo** private local AI family. Point it at raw documents on disk; grind an index; return ranked, durable `SpanRef`s and resolve quotes on demand.
 
-Product map: [docs/ALEO.md](docs/ALEO.md). Workshop: [docs/PLAN.md](docs/PLAN.md), [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md). Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Corpus: [docs/CORPUS.md](docs/CORPUS.md). Embeddings: [docs/EMBEDDINGS.md](docs/EMBEDDINGS.md).
+**Mill is pure data processing — not a chatbot.** It runs LLM-free by default (hybrid vector + BM25 + local cross-encoder reranker). Optional LLM stages (`rewrite`, `assess`) are opt-in via `MILL_LLM_STAGES` when a local OpenAI-compatible server is configured. Conversational chat and form apps (Binder, Proof, etc.) live in separate repos and consume Mill's `query` / `retrieve` / `resolve` contract.
 
-Safety procedures under `data/raw/` are the first proof grain, not the product ceiling.
+Docs: [docs/ALEO.md](docs/ALEO.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/PLAN.md](docs/PLAN.md) · [docs/EMBEDDINGS.md](docs/EMBEDDINGS.md)
 
 ## Repo layout
 
 ```
 mill/
 ├── src/
-│   ├── grain/          # ingest + retrieve (no LLM)
-│   │   ├── ingest.py
-│   │   ├── embeddings.py
-│   │   └── retrieve.py
-│   ├── mill/           # evidence-first ask + exhaust
-│   │   ├── config.py
-│   │   ├── llm.py
-│   │   ├── prompts.py
-│   │   ├── evidence.py
-│   │   ├── budget.py
-│   │   ├── graph.py
-│   │   ├── ask.py
-│   │   └── runs.py
-│   └── app/            # CLI + chat GUI
-│       ├── cli.py
-│       └── gui.py
+│   ├── grain/          # ingest, embeddings, BM25 lexical, reranker, spans, retrieve
+│   ├── mill/           # config, Mill runtime, query pipeline, optional LLM client, runs
+│   └── app/            # CLI + Config & Corpus Workbench GUI
 ├── data/
-│   ├── raw/            # grain on disk (osha, niosh, custom/)
+│   ├── raw/            # read-only grain on disk
 │   ├── processed/      # Chroma index (gitignored)
-│   └── runs/           # stamped turn exhaust (gitignored)
-├── evals/              # seed questions (Proof grades runs later)
-├── config/             # context windows, thinking budgets
-├── docs/
-└── scripts/            # fetch seed PDFs, etc.
+│   └── runs/           # stamped query exhaust (gitignored)
+├── config/             # context windows, thinking budgets (for opt-in LLM stages)
+└── tests/
 ```
 
-| Package | Job |
-|---|---|
-| `grain` | Load → chunk → embed → index; `retrieve` returns spans only |
-| `mill` | `ask` graph (search → filter → pack → judge → assess → render); append `data/runs/` |
-| `app` | `aleo-mill` CLI and GUI over the same contract |
-
-Installable project name is still `aleo-mill`. Sibling Aleo products live under `~/Projects/ai-projects/aleo/` as separate repos — [docs/ALEO.md](docs/ALEO.md).
-
-## Runtime
-
-- Chat: local OpenAI-compatible API (e.g. Qwen one-click → `http://127.0.0.1:8888/v1`)
-- Embeddings: local (on-box)
-- Store: Chroma under `data/processed/chroma` by default
+## CLI
 
 ```bash
 cp .env.example .env
 uv sync
-# uv run aleo-mill doctor
-# uv run aleo-mill ingest
-# uv run aleo-mill ask "What is lockout/tagout?"
+
+uv run aleo-mill doctor
+uv run aleo-mill status
+uv run aleo-mill ingest --rebuild
+uv run aleo-mill query "lockout/tagout" --json
+uv run aleo-mill resolve <span_id> --json
 ```
 
-## Chat window
+## Workbench GUI
 
 ```bash
 uv run aleo-mill gui
-uv run python -m app
-uv run python gui.py
 ```
 
-## Seed data
-
-- `data/raw/osha` + `data/raw/niosh` — public-domain seed PDFs
-- `data/raw/custom/` — drop site-shaped manuals here
-- `evals/questions.jsonl` — grounded + must-refuse prompts
-- `scripts/fetch_seed_docs.py` — re-download seed pubs if needed
+Configure `.env` settings, toggle opt-in LLM stages, ingest/rebuild the corpus, run test queries, and inspect resolved spans.
