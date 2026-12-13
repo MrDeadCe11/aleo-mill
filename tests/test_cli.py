@@ -1,0 +1,178 @@
+"""CLI commands call shared façades; I/O only differs."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from typer.testing import CliRunner
+
+from app.cli import app
+from mill.ask import Answer
+from mill.config import ChatProbe, Settings
+from mill.runtime import Mill, WarmupReport
+
+
+def _settings(tmp: Path) -> Settings:
+    return Settings(
+        openai_base_url="http://127.0.0.1:8888/v1",
+        openai_api_key="local",
+        llm_model="auto",
+        embedding_model="test-embed",
+        raw_docs_dir=tmp / "raw",
+        chroma_dir=tmp / "chroma",
+        collection_name="test",
+        top_k=5,
+        min_cosine=0.2,
+        chunk_size=800,
+        chunk_overlap=120,
+        llm_temperature=0.1,
+        llm_max_tokens=128,
+        llm_thinking_budget=None,
+        context_window=2048,
+        allow_external_calls=False,
+        embedding_refresh=False,
+    )
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.runner = CliRunner()
+
+    def test_doctor_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            resolved = replace(settings, llm_model="served")
+            probe = ChatProbe(
+                ok=True,
+                base_url=resolved.openai_base_url,
+                reachable=True,
+                auth_ok=True,
+                served_model="served",
+                settings=resolved,
+            )
+            with (
+                patch("app.cli.load_settings", return_value=settings),
+                patch("app.cli.probe_chat", return_value=probe),
+            ):
+                result = self.runner.invoke(app, ["doctor"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("chat: OK", result.stdout)
+
+    def test_doctor_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            probe = ChatProbe(
+                ok=False,
+                base_url=settings.openai_base_url,
+                reachable=False,
+                auth_ok=False,
+                served_model=None,
+                settings=None,
+                error="down",
+            )
+            with (
+                patch("app.cli.load_settings", return_value=settings),
+                patch("app.cli.probe_chat", return_value=probe),
+            ):
+                result = self.runner.invoke(app, ["doctor"])
+        self.assertEqual(result.exit_code, 1)
+
+    def test_status_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = _settings(root)
+            (root / "raw").mkdir()
+            with (
+                patch("app.cli.load_settings", return_value=settings),
+                patch(
+                    "app.cli.corpus_coverage",
+                    return_value=MagicMock(
+                        corpus=[],
+                        ingested=[],
+                        missing=[],
+                        extra=[],
+                    ),
+                ) as coverage,
+            ):
+                # Real format_coverage needs CorpusCoverage; stub format too for JSON path.
+                coverage.return_value = type(
+                    "C",
+                    (),
+                    {
+                        "corpus": [],
+                        "ingested": [],
+                        "missing": [],
+                        "extra": [],
+                    },
+                )()
+                result = self.runner.invoke(app, ["status", "--json"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["corpus"], 0)
+
+    def test_retrieve_json_uses_mill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            mill = Mill(settings)
+            mill.retrieve = MagicMock(  # type: ignore[method-assign]
+                return_value=[
+                    {
+                        "id": "c1",
+                        "text": "LOTO isolates energy.",
+                        "metadata": {"source": "osha.pdf", "page": 2},
+                        "cosine": 0.9,
+                    }
+                ]
+            )
+            report = WarmupReport(
+                chat_ok=False,
+                embeddings_ok=True,
+                index_ok=True,
+                index_count=1,
+            )
+            with patch("app.cli.open_mill", return_value=(mill, report)):
+                result = self.runner.invoke(
+                    app, ["retrieve", "what is loto", "--json", "--k", "3"]
+                )
+        self.assertEqual(result.exit_code, 0, result.output)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload[0]["source"], "osha.pdf")
+        self.assertEqual(payload[0]["page"], 2)
+        mill.retrieve.assert_called_once_with("what is loto", k=3)
+
+    def test_ask_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            mill = Mill(settings)
+            mill.ask = MagicMock(  # type: ignore[method-assign]
+                return_value=Answer(
+                    question="What is LOTO?",
+                    answer="Lockout/tagout isolates energy. [source: osha.pdf p.2]",
+                    contexts=[],
+                    outcome="ready",
+                    run={
+                        "citations": [{"source": "osha.pdf", "page": 2}],
+                    },
+                )
+            )
+            report = WarmupReport(
+                chat_ok=True,
+                embeddings_ok=True,
+                index_ok=True,
+                index_count=1,
+            )
+            with patch("app.cli.open_mill", return_value=(mill, report)):
+                result = self.runner.invoke(app, ["ask", "What is LOTO?", "--json"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["outcome"], "ready")
+        self.assertEqual(payload["citations"][0]["page"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

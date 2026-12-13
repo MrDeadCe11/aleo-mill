@@ -32,12 +32,25 @@ def cosine_from_distance(distance: float, space: str) -> float:
     return 1.0 - (distance / 2.0)
 
 
-def retrieve(settings: Settings, question: str) -> list[dict]:
-    emb = LocalEmbeddings(settings)
-    collection = get_collection(settings)
-    space = ((collection.metadata or {}).get("hnsw:space")) or "l2"
+def retrieve(
+    settings: Settings,
+    question: str,
+    *,
+    k: int | None = None,
+    embeddings: LocalEmbeddings | None = None,
+    collection: chromadb.Collection | None = None,
+) -> list[dict]:
+    """Vector top-k + exact-token hits.
+
+    Pass warmed `embeddings` / `collection` from a Mill runtime to avoid
+    reloading the model and opening a new Chroma client per call.
+    """
+    emb = embeddings if embeddings is not None else LocalEmbeddings(settings)
+    coll = collection if collection is not None else get_collection(settings)
+    space = ((coll.metadata or {}).get("hnsw:space")) or "l2"
     qvec = emb.embed_query(question)
-    result = collection.query(query_embeddings=[qvec], n_results=settings.top_k)
+    n_results = k if k is not None else settings.top_k
+    result = coll.query(query_embeddings=[qvec], n_results=n_results)
     hits = []
     seen = set()
     for doc, meta, dist, cid in zip(
@@ -62,7 +75,7 @@ def retrieve(settings: Settings, question: str) -> list[dict]:
             }
         )
     for token in IDENTIFIERS.findall(question):
-        found = collection.get(
+        found = coll.get(
             where_document={"$contains": token},
             include=["documents", "metadatas"],
         )

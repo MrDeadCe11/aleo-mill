@@ -11,7 +11,7 @@ description: >-
 
 The corpus is every PDF under `RAW_DOCS_DIR` (`data/raw` by default). Markdown and other files are not ingested. The index is the `COLLECTION_NAME` collection (`safety_docs`) in `CHROMA_DIR` (`data/processed/chroma`). Chunk metadata field `source` is the file path.
 
-Do not call `load_settings()` for a status check. It scans for a chat server and prints the API key.
+`load_settings()` is offline (env/paths only). Prefer `corpus_status.py` for coverage checks.
 
 ## Files not ingested
 

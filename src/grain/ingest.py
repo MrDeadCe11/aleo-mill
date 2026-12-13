@@ -240,11 +240,12 @@ class Ingestor:
         settings: Settings,
         paths: Sequence[str | Path] | None = None,
         reader: Callable[[Path], list[dict]] = read_pdf,
+        embeddings: LocalEmbeddings | None = None,
     ):
         self.settings = settings
         self.paths = list(paths) if paths else []
         self.reader = reader
-        self.embeddings = LocalEmbeddings(settings)
+        self.embeddings = embeddings if embeddings is not None else LocalEmbeddings(settings)
         self.chroma = chromadb.PersistentClient(
             path=str(settings.chroma_dir),
             settings=ChromaSettings(anonymized_telemetry=False),
@@ -368,11 +369,16 @@ def ingest(
     paths: Sequence[str | Path] | None = None,
     reader: Callable[[Path], list[dict]] = read_pdf,
     on_status: Callable[[str], None] | None = None,
+    *,
+    embeddings: LocalEmbeddings | None = None,
 ) -> int:
     """Index documents. Return number of chunks written.
 
     If rebuild=True, wipe the existing store first.
     `paths` limits the run to those files. An empty list indexes `settings.raw_docs_dir`.
     `reader` turns one file into pages. The default is `read_pdf`.
+    Pass warmed `embeddings` from Mill to avoid reloading the model.
     """
-    return Ingestor(settings, paths, reader).run(rebuild, on_status=on_status)
+    return Ingestor(settings, paths, reader, embeddings=embeddings).run(
+        rebuild, on_status=on_status
+    )

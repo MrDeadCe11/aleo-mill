@@ -268,22 +268,54 @@ def run_turn(
     question: str,
     on_status: Callable[[str], None] | None = None,
     *,
+    mill: object | None = None,
     retrieve_fn: Callable[[Settings, str], list[dict]] | None = None,
     judge_fn: Callable[[str, str], tuple[str, str | None]] | None = None,
     assess_fn: Callable[[str, str], tuple[str, str | None]] | None = None,
     profile: ContextProfile | None = None,
+    client: object | None = None,
 ):
-    """Run one grounded turn. Test doubles replace retrieve/judge/assess."""
+    """Run one grounded turn. Test doubles replace retrieve/judge/assess.
+
+    Pass a warmed `mill` (or explicit `client` / `profile`) so embeddings, index,
+    and the OpenAI session are reused across calls.
+    """
     from grain.retrieve import retrieve
     from mill.ask import Answer
+
+    runtime = mill
+    if runtime is not None:
+        settings = runtime.settings  # type: ignore[attr-defined]
 
     def status(text: str) -> None:
         if on_status is not None:
             on_status(text)
 
     store = EvidenceStore()
-    do_retrieve = retrieve_fn or retrieve
-    ctx = profile if profile is not None else context_profile_for(settings)
+    llm_client = client
+    if runtime is not None and llm_client is None:
+        llm_client = runtime.llm  # type: ignore[attr-defined]
+
+    if retrieve_fn is not None:
+        do_retrieve = retrieve_fn
+    elif runtime is not None:
+
+        def do_retrieve(s: Settings, q: str) -> list[dict]:
+            return retrieve(
+                s,
+                q,
+                embeddings=runtime.embeddings,  # type: ignore[attr-defined]
+                collection=runtime.collection,  # type: ignore[attr-defined]
+            )
+    else:
+        do_retrieve = retrieve
+
+    if profile is not None:
+        ctx = profile
+    elif runtime is not None:
+        ctx = runtime.profile  # type: ignore[attr-defined]
+    else:
+        ctx = context_profile_for(settings)
 
     def search_node(state: Turn) -> dict:
         query = (state.get("query") or state["question"]).strip()
@@ -381,7 +413,9 @@ def run_turn(
             # Unit tests that only stub assess: keep everything filter already allowed.
             return {"offered": offered, "trace": trace}
         else:
-            text, finish = content_only(settings, JUDGE_SYSTEM, user)
+            text, finish = content_only(
+                settings, JUDGE_SYSTEM, user, client=llm_client
+            )
         kept = parse_judge(text, finish, offered)
         if not kept:
             # Over-reject or bad JSON: keep the procedural pack so assess still runs.
@@ -424,7 +458,9 @@ def run_turn(
         if assess_fn is not None:
             text, finish = assess_fn(ASSESS_SYSTEM, user)
         else:
-            text, finish = content_only(settings, ASSESS_SYSTEM, user)
+            text, finish = content_only(
+                settings, ASSESS_SYSTEM, user, client=llm_client
+            )
         parsed = parse_decision(text, finish, offered)
         kept = merge_kept(list(state.get("kept") or []), list(parsed["kept"]))
         path.append(

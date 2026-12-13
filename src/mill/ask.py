@@ -5,10 +5,13 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from grain.ingest import corpus_coverage, format_coverage, ingest
 from mill.config import Settings
+
+if TYPE_CHECKING:
+    from mill.runtime import Mill
 
 
 @dataclass
@@ -49,10 +52,15 @@ def ask(
     question: str,
     on_status: Callable[[str], None] | None = None,
     *,
+    mill: Mill | None = None,
     write_run: bool = True,
 ) -> Answer:
+    """Answer one question. Prefer a warmed `mill` so resources are reused."""
     from mill.graph import run_turn
     from mill.runs import append_run
+
+    if mill is not None:
+        settings = mill.settings
 
     def status(text: str) -> None:
         if on_status is not None:
@@ -60,7 +68,15 @@ def ask(
 
     if CORPUS_INGEST.match(question.strip()):
         rebuild = CORPUS_REBUILD.search(question) is not None
-        written = ingest(settings, rebuild=rebuild, on_status=status)
+        emb = mill.embeddings if mill is not None else None
+        written = ingest(
+            settings,
+            rebuild=rebuild,
+            on_status=status,
+            embeddings=emb,
+        )
+        if mill is not None and rebuild:
+            mill.reset_index_handle()
         coverage = corpus_coverage(
             settings.raw_docs_dir,
             settings.chroma_dir,
@@ -88,7 +104,7 @@ def ask(
             outcome="ready",
         )
 
-    result = run_turn(settings, question, on_status=on_status)
+    result = run_turn(settings, question, on_status=on_status, mill=mill)
     if write_run and result.run is not None:
         append_run(result.run)
     return result

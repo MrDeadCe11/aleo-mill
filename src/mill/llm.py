@@ -3,14 +3,14 @@
 Target: OPENAI_BASE_URL=http://127.0.0.1:8888/v1  key=local
 Model id comes from Settings.llm_model (see one-click MODEL_ID).
 
-Prove with a one-line ping (docs/PLAN.md step 2) before wiring RAG.
+Pass a warmed OpenAI `client` from Mill to reuse one HTTP session.
 """
 
 from __future__ import annotations
 
-from mill.config import Settings
-
 from openai import OpenAI
+
+from mill.config import Settings
 
 
 def _as_text(value: object) -> str:
@@ -43,13 +43,22 @@ def visible_reply(message: object, finish_reason: str | None) -> str:
     return ""
 
 
-def complete(settings: Settings, system: str, user: str):
+def complete(
+    settings: Settings,
+    system: str,
+    user: str,
+    *,
+    client: OpenAI | None = None,
+):
     """Raw chat completion. Prefer chat() for answers; use content_only for decisions."""
-    client = OpenAI(base_url=settings.openai_base_url, api_key=settings.openai_api_key)
+    openai = client or OpenAI(
+        base_url=settings.openai_base_url,
+        api_key=settings.openai_api_key,
+    )
     extra: dict[str, object] = {}
     if settings.llm_thinking_budget is not None:
         extra["thinking_budget_tokens"] = settings.llm_thinking_budget
-    resp = client.chat.completions.create(
+    resp = openai.chat.completions.create(
         model=settings.llm_model,
         temperature=settings.llm_temperature,
         max_tokens=settings.llm_max_tokens,
@@ -59,17 +68,28 @@ def complete(settings: Settings, system: str, user: str):
         ],
         extra_body=extra or None,
     )
-    print("response: ", resp)
     return resp.choices[0]
 
 
-def content_only(settings: Settings, system: str, user: str) -> tuple[str, str | None]:
+def content_only(
+    settings: Settings,
+    system: str,
+    user: str,
+    *,
+    client: OpenAI | None = None,
+) -> tuple[str, str | None]:
     """Final message content and finish_reason. Empty content is not filled from reasoning."""
-    choice = complete(settings, system, user)
+    choice = complete(settings, system, user, client=client)
     content, _reasoning = message_text(choice.message)
     return content, choice.finish_reason
 
 
-def chat(settings: Settings, system: str, user: str) -> str:
-    choice = complete(settings, system, user)
+def chat(
+    settings: Settings,
+    system: str,
+    user: str,
+    *,
+    client: OpenAI | None = None,
+) -> str:
+    choice = complete(settings, system, user, client=client)
     return visible_reply(choice.message, choice.finish_reason)
