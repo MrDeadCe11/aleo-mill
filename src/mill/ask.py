@@ -18,8 +18,9 @@ if TYPE_CHECKING:
 class Answer:
     question: str
     answer: str
-    contexts: list[Any]
+    contexts: list[Any] = field(default_factory=list)  # full hits only when requested
     outcome: str = "ready"  # ready | partial | refuse | clarify
+    kept_ids: list[str] = field(default_factory=list)  # durable span ids
     run: dict[str, Any] | None = field(default=None, repr=False)
 
 

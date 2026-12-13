@@ -196,6 +196,33 @@ class Mill:
             collection=self.collection,
         )
 
+    def resolve(self, ids: list[str]) -> list[dict]:
+        """Load full Spans by durable id. No embedding, no LLM. Missing ids omitted."""
+        if not ids:
+            return []
+        collection = self.ensure_index()
+        # Preserve caller order; Chroma may reorder.
+        wanted = list(dict.fromkeys(ids))
+        found = collection.get(ids=wanted, include=["documents", "metadatas"])
+        by_id: dict[str, dict] = {}
+        for cid, doc, meta in zip(
+            found.get("ids") or [],
+            found.get("documents") or [],
+            found.get("metadatas") or [],
+        ):
+            if not cid or not doc:
+                continue
+            by_id[cid] = {
+                "id": cid,
+                "text": doc,
+                "metadata": meta or {},
+            }
+        return [by_id[cid] for cid in wanted if cid in by_id]
+
+    def resolve_one(self, span: str) -> dict | None:
+        hits = self.resolve([span])
+        return hits[0] if hits else None
+
     def ask(
         self,
         question: str,

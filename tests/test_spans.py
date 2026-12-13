@@ -1,0 +1,191 @@
+"""Durable span ids, dedup, and resolve."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from grain.spans import durable_ids_for, normalize_source, span_id, to_span_ref
+from mill.config import Settings
+from mill.evidence import EvidenceStore, Span
+from mill.runtime import Mill
+
+
+class SpanIdTests(unittest.TestCase):
+    def test_stable_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "doc.pdf"
+            path.write_bytes(b"%PDF")
+            a = span_id(path, 8, 0, "universal precautions")
+            b = span_id(path, 8, 0, "universal precautions")
+            self.assertEqual(a, b)
+            self.assertEqual(len(a), 16)
+
+    def test_page_disambiguates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "doc.pdf"
+            path.write_bytes(b"%PDF")
+            a = span_id(path, 8, 0, "same text")
+            b = span_id(path, 17, 0, "same text")
+            self.assertNotEqual(a, b)
+
+    def test_ordinal_disambiguates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "doc.pdf"
+            path.write_bytes(b"%PDF")
+            a = span_id(path, 8, 0, "same text")
+            b = span_id(path, 8, 1, "same text")
+            self.assertNotEqual(a, b)
+
+    def test_text_change_new_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "doc.pdf"
+            path.write_bytes(b"%PDF")
+            a = span_id(path, 8, 0, "old")
+            b = span_id(path, 8, 0, "new")
+            self.assertNotEqual(a, b)
+
+    def test_normalize_source_absolute(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.pdf"
+            path.write_bytes(b"x")
+            self.assertTrue(Path(normalize_source(path)).is_absolute())
+
+
+class SpanRefTests(unittest.TestCase):
+    def test_ref_omits_text_by_default(self):
+        ref = to_span_ref(
+            {
+                "id": "abc123",
+                "text": "secret body",
+                "metadata": {"source": "/data/raw/osha.pdf", "page": 4},
+                "cosine": 0.9,
+            }
+        )
+        self.assertEqual(ref["id"], "abc123")
+        self.assertEqual(ref["source"], "osha.pdf")
+        self.assertEqual(ref["page"], 4)
+        self.assertNotIn("text", ref)
+
+    def test_ref_include_text(self):
+        ref = to_span_ref(
+            {
+                "id": "abc123",
+                "text": "body",
+                "metadata": {"source": "osha.pdf", "page": 1},
+            },
+            include_text=True,
+        )
+        self.assertEqual(ref["text"], "body")
+
+
+class DurableExportTests(unittest.TestCase):
+    def test_maps_e_to_chunk_id(self):
+        store = EvidenceStore()
+        store.chunks["hashdeadbeef001"] = {
+            "id": "hashdeadbeef001",
+            "text": "quote",
+            "metadata": {"source": "a.pdf", "page": 1},
+        }
+        store.spans["E1"] = Span(chunk_id="hashdeadbeef001", start=0, end=5)
+        store.spans["E2"] = Span(chunk_id="hashdeadbeef001", start=0, end=5)
+        ids = durable_ids_for(store, ["E1", "E2", "E99"])
+        self.assertEqual(ids, ["hashdeadbeef001"])
+
+
+class ResolveTests(unittest.TestCase):
+    def test_resolve_preserves_order_and_skips_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(
+                openai_base_url="http://127.0.0.1:9/v1",
+                openai_api_key="local",
+                llm_model="test",
+                embedding_model="test",
+                raw_docs_dir=Path(tmp) / "raw",
+                chroma_dir=Path(tmp) / "chroma",
+                collection_name="test",
+                top_k=5,
+                min_cosine=0.2,
+                chunk_size=800,
+                chunk_overlap=120,
+                llm_temperature=0.1,
+                llm_max_tokens=128,
+                llm_thinking_budget=None,
+                context_window=2048,
+                allow_external_calls=False,
+                embedding_refresh=False,
+            )
+            mill = Mill(settings)
+            fake = MagicMock()
+            fake.get.return_value = {
+                "ids": ["b", "a"],
+                "documents": ["text-b", "text-a"],
+                "metadatas": [{"source": "x.pdf", "page": 2}, {"source": "x.pdf", "page": 1}],
+            }
+            mill._collection = fake
+            hits = mill.resolve(["a", "missing", "b"])
+            self.assertEqual([h["id"] for h in hits], ["a", "b"])
+            self.assertEqual(hits[0]["text"], "text-a")
+            self.assertIsNone(mill.resolve_one("missing"))
+
+
+class IngestDedupTests(unittest.TestCase):
+    def test_upsert_skips_existing_ids(self):
+        from grain.ingest import Ingestor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(
+                openai_base_url="http://127.0.0.1:9/v1",
+                openai_api_key="local",
+                llm_model="test",
+                embedding_model="test",
+                raw_docs_dir=Path(tmp) / "raw",
+                chroma_dir=Path(tmp) / "chroma",
+                collection_name="test",
+                top_k=5,
+                min_cosine=0.2,
+                chunk_size=800,
+                chunk_overlap=120,
+                llm_temperature=0.1,
+                llm_max_tokens=128,
+                llm_thinking_budget=None,
+                context_window=2048,
+                allow_external_calls=False,
+                embedding_refresh=False,
+            )
+            emb = MagicMock()
+            emb.embed_documents.return_value = [[0.1, 0.2]]
+            ingestor = Ingestor(settings, embeddings=emb)
+            collection = MagicMock()
+            collection.get.return_value = {"ids": ["already"]}
+            ingestor.collection = collection
+
+            path = str(Path(tmp) / "doc.pdf")
+            written = ingestor.upsert(
+                [
+                    {
+                        "id": "already",
+                        "path": path,
+                        "page_number": 1,
+                        "ordinal": 0,
+                        "chunk": "same",
+                    },
+                    {
+                        "id": "fresh01",
+                        "path": path,
+                        "page_number": 1,
+                        "ordinal": 1,
+                        "chunk": "new",
+                    },
+                ]
+            )
+            self.assertEqual(written, 1)
+            emb.embed_documents.assert_called_once_with(["new"])
+            collection.upsert.assert_called_once()
+            self.assertEqual(collection.upsert.call_args.kwargs["ids"], ["fresh01"])
+
+
+if __name__ == "__main__":
+    unittest.main()

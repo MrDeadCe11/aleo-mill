@@ -548,12 +548,13 @@ def run_turn(
         "decision_path": [],
     }
     final = graph.invoke(initial)
-    kept = list(final.get("kept") or [])
-    contexts = (
-        hits_for_ids(store, kept)
-        if kept
-        else hits_for_ids(store, list(store.spans.keys()))
-    )
+    kept_short = list(final.get("kept") or [])
+    offered_short = list(final.get("offered") or [])
+    from grain.spans import durable_ids_for
+
+    kept_ids = durable_ids_for(store, kept_short)
+    offered_ids = durable_ids_for(store, offered_short)
+    kept_hits = hits_for_ids(store, kept_short) if kept_short else []
     outcome = derive_outcome(final)
     run = {
         "id": new_run_id(),
@@ -564,11 +565,11 @@ def run_turn(
         "trace": list(final.get("trace") or []),
         "queries_run": list(final.get("queries_run") or []),
         "retrievals": list(final.get("retrievals") or []),
-        "offered": list(final.get("offered") or []),
-        "kept": kept,
+        "offered": offered_ids,
+        "kept": kept_ids,
         "decision_path": list(final.get("decision_path") or []),
         "answer": (final.get("answer") or "").rstrip(),
-        "citations": citations_from_contexts(hits_for_ids(store, kept) if kept else []),
+        "citations": citations_from_contexts(kept_hits),
         "outcome": outcome,
         "prompt_tokens": [],
         "completion_tokens": [],
@@ -579,7 +580,8 @@ def run_turn(
     return Answer(
         question=question,
         answer=run["answer"],
-        contexts=contexts,
+        contexts=[],  # slim by default; resolve kept_ids for full text
         outcome=outcome,
+        kept_ids=kept_ids,
         run=run,
     )

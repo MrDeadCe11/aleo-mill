@@ -143,6 +143,7 @@ class CliTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertEqual(payload[0]["source"], "osha.pdf")
         self.assertEqual(payload[0]["page"], 2)
+        self.assertNotIn("text", payload[0])
         mill.retrieve.assert_called_once_with("what is loto", k=3)
 
     def test_ask_json(self):
@@ -155,8 +156,10 @@ class CliTests(unittest.TestCase):
                     answer="Lockout/tagout isolates energy. [source: osha.pdf p.2]",
                     contexts=[],
                     outcome="ready",
+                    kept_ids=["deadbeefcafebabe"],
                     run={
                         "citations": [{"source": "osha.pdf", "page": 2}],
+                        "kept": ["deadbeefcafebabe"],
                     },
                 )
             )
@@ -172,6 +175,31 @@ class CliTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertEqual(payload["outcome"], "ready")
         self.assertEqual(payload["citations"][0]["page"], 2)
+        self.assertEqual(payload["kept_ids"], ["deadbeefcafebabe"])
+        self.assertNotIn("contexts", payload)
+
+    def test_resolve_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            mill = Mill(settings)
+            mill.resolve = MagicMock(  # type: ignore[method-assign]
+                return_value=[
+                    {
+                        "id": "deadbeefcafebabe",
+                        "text": "LOTO isolates energy.",
+                        "metadata": {"source": "/raw/osha.pdf", "page": 2},
+                    }
+                ]
+            )
+            report = WarmupReport(index_ok=True, embeddings_ok=False, chat_ok=False)
+            with patch("app.cli.open_mill", return_value=(mill, report)):
+                result = self.runner.invoke(
+                    app, ["resolve", "deadbeefcafebabe", "--json"]
+                )
+        self.assertEqual(result.exit_code, 0, result.output)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["spans"][0]["id"], "deadbeefcafebabe")
+        self.assertEqual(payload["spans"][0]["text"], "LOTO isolates energy.")
 
 
 if __name__ == "__main__":

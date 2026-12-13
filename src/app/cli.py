@@ -3,7 +3,8 @@
   aleo-mill doctor
   aleo-mill status
   aleo-mill ingest [--rebuild]
-  aleo-mill retrieve "…" [--k N] [--json]
+  aleo-mill retrieve "…" [--k N] [--json] [--full]
+  aleo-mill resolve ID [ID…] [--json]
   aleo-mill ask "…" [--show-context] [--json]
   aleo-mill gui
 """
@@ -12,7 +13,6 @@ from __future__ import annotations
 
 import json
 import sys
-from pathlib import Path
 from typing import Any
 
 import typer
@@ -20,6 +20,7 @@ import typer
 from app.lifecycle import open_mill
 from grain.ingest import corpus_coverage, format_coverage
 from grain.retrieve import format_context, passage_label
+from grain.spans import hits_to_span_refs, to_span_ref
 from mill.ask import Answer
 from mill.config import load_settings, probe_chat
 from mill.runs import citations_from_contexts
@@ -35,24 +36,6 @@ def _status_err(text: str) -> None:
     print(text, file=sys.stderr)
 
 
-def _span_dict(hit: dict) -> dict[str, Any]:
-    meta = hit.get("metadata") or {}
-    source = Path(str(meta.get("source") or "?")).name
-    page = meta.get("page")
-    score = hit.get("cosine")
-    if score is None:
-        score = hit.get("distance")
-    out: dict[str, Any] = {
-        "id": hit.get("id"),
-        "source": source,
-        "text": hit.get("text"),
-        "score": score,
-    }
-    if page is not None:
-        out["page"] = int(page) if not isinstance(page, int) else page
-    return out
-
-
 def _answer_dict(answer: Answer, *, include_contexts: bool) -> dict[str, Any]:
     citations = (
         list(answer.run.get("citations") or [])
@@ -64,9 +47,10 @@ def _answer_dict(answer: Answer, *, include_contexts: bool) -> dict[str, Any]:
         "text": answer.answer,
         "outcome": answer.outcome,
         "citations": citations,
+        "kept_ids": list(answer.kept_ids),
     }
     if include_contexts:
-        payload["contexts"] = [_span_dict(hit) for hit in answer.contexts]
+        payload["contexts"] = hits_to_span_refs(answer.contexts, include_text=True)
     return payload
 
 
@@ -84,6 +68,9 @@ def doctor(
     typer.echo(f"embeddings: {settings.embedding_model}")
     typer.echo(f"index: {settings.chroma_dir} / {settings.collection_name}")
     typer.echo(f"raw: {settings.raw_docs_dir}")
+    typer.echo(
+        "note: span ids are hashed; rebuild the index once if it still uses path:page:ord ids"
+    )
 
     probe = probe_chat(settings, discover=discover)
     if not probe.ok or probe.settings is None:
@@ -151,7 +138,12 @@ def ingest_cmd(
 def retrieve_cmd(
     question: str = typer.Argument(...),
     k: int | None = typer.Option(None, "--k", help="Override TOP_K."),
-    as_json: bool = typer.Option(False, "--json", help="Emit Span list as JSON."),
+    as_json: bool = typer.Option(False, "--json", help="Emit SpanRef list as JSON."),
+    full: bool = typer.Option(
+        False,
+        "--full",
+        help="Include passage text in JSON (default is id/source/page/score only).",
+    ),
 ) -> None:
     """Retrieval only (no LLM)."""
     mill, report = open_mill(
@@ -167,7 +159,13 @@ def retrieve_cmd(
 
     hits = mill.retrieve(question, k=k)
     if as_json:
-        typer.echo(json.dumps([_span_dict(h) for h in hits], ensure_ascii=False, indent=2))
+        typer.echo(
+            json.dumps(
+                hits_to_span_refs(hits, include_text=full),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return
     if not hits:
         typer.echo("No passages.")
@@ -175,7 +173,46 @@ def retrieve_cmd(
     typer.echo(format_context(hits))
     typer.echo("")
     for hit in hits:
-        typer.echo(f"- {passage_label(hit)}")
+        typer.echo(f"- {passage_label(hit)}  id={hit.get('id')}")
+
+
+@app.command("resolve")
+def resolve_cmd(
+    ids: list[str] = typer.Argument(..., help="Durable span id(s)."),
+    as_json: bool = typer.Option(False, "--json", help="Emit full Spans as JSON."),
+) -> None:
+    """Fetch passage text by durable span id (no embedding, no LLM)."""
+    mill, report = open_mill(
+        warmup=True,
+        chat=False,
+        embeddings=False,
+        index=True,
+        on_status=_status_err,
+    )
+    if report is not None and not report.index_ok:
+        typer.echo("; ".join(report.errors) or "index warmup failed", err=True)
+        raise typer.Exit(code=1)
+
+    hits = mill.resolve(ids)
+    missing = [sid for sid in ids if sid not in {h["id"] for h in hits}]
+    if as_json:
+        payload: dict[str, Any] = {
+            "spans": [to_span_ref(h, include_text=True) for h in hits],
+        }
+        if missing:
+            payload["missing"] = missing
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        if missing:
+            raise typer.Exit(code=1)
+        return
+
+    if not hits:
+        typer.echo("No spans found.", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(format_context(hits))
+    if missing:
+        typer.echo(f"missing: {', '.join(missing)}", err=True)
+        raise typer.Exit(code=1)
 
 
 @app.command("ask")
@@ -184,7 +221,7 @@ def ask_cmd(
     show_context: bool = typer.Option(
         False,
         "--show-context",
-        help="Include retrieved/kept contexts in human or JSON output.",
+        help="Resolve kept_ids and include full passage text.",
     ),
     as_json: bool = typer.Option(False, "--json", help="Emit Answer as JSON."),
 ) -> None:
@@ -197,8 +234,6 @@ def ask_cmd(
         on_status=_status_err,
     )
     if report is not None and not report.ok:
-        # Chat + embeddings required for ask; empty index is still "ok" structurally
-        # but report.ok also requires index_ok — allow empty index if opened.
         need = []
         if not report.chat_ok:
             need.append("chat")
@@ -215,6 +250,9 @@ def ask_cmd(
             raise typer.Exit(code=1)
 
     answer = mill.ask(question, on_status=_status_err)
+    if show_context and answer.kept_ids:
+        answer.contexts = mill.resolve(answer.kept_ids)
+
     if as_json:
         typer.echo(
             json.dumps(
@@ -228,6 +266,8 @@ def ask_cmd(
     typer.echo(answer.answer)
     if answer.outcome != "ready":
         typer.echo(f"\n[outcome: {answer.outcome}]", err=True)
+    if answer.kept_ids:
+        typer.echo(f"\nkept_ids: {', '.join(answer.kept_ids)}", err=True)
     if show_context and answer.contexts:
         typer.echo("\n--- context ---")
         typer.echo(format_context(answer.contexts))

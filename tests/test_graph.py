@@ -119,6 +119,11 @@ class GraphTests(unittest.TestCase):
         self.assertIn("universal precautions", result.answer)
         self.assertIn("osha3186-bloodborne-pathogens.pdf p.8", result.answer)
         self.assertNotIn("tool_call", result.answer)
+        self.assertEqual(result.contexts, [])
+        self.assertEqual(result.kept_ids, ["blood:8:0"])
+        self.assertFalse(any(i.startswith("E") for i in result.kept_ids))
+        self.assertEqual(result.run["kept"], ["blood:8:0"])
+        self.assertNotIn("E1", result.run["kept"])
 
     def test_need_evidence_then_ready(self):
         calls: list[str] = []

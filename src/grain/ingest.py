@@ -25,6 +25,7 @@ from pypdf import PdfReader
 
 from mill.config import Settings
 from grain.embeddings import LocalEmbeddings
+from grain.spans import normalize_source, span_id
 
 
 def corpus_files(
@@ -227,7 +228,7 @@ def read_pdf(path: Path) -> list[dict]:
         if not text.strip():
             continue
         pages.append({
-            "path": str(path),
+            "path": normalize_source(path),
             "page_number": page_number,
             "content": text,
         })
@@ -288,50 +289,68 @@ class Ingestor:
             for line in missing[:8]:
                 print(f"  {line}")
             return None
+        source = normalize_source(page["path"])
         return [
             {
-                "path": page["path"],
+                "path": source,
                 "page_number": page["page_number"],
+                "ordinal": ordinal,
                 "chunk": text,
+                "id": span_id(source, page["page_number"], ordinal, text),
             }
-            for text in texts
+            for ordinal, text in enumerate(texts)
         ]
 
-    def _drop_stored(self, source: str) -> None:
-        """Remove chunks already stored for this file, relative or absolute path."""
+    def _ids_for_source(self, source: str) -> list[str]:
         if self.collection is None:
-            return
-        root = Path(__file__).resolve().parents[2]
-        path = Path(source)
-        keys = {str(path)}
+            return []
         try:
-            keys.add(str(path.resolve().relative_to(root)))
-        except ValueError:
-            pass
-        if not path.is_absolute():
-            keys.add(str((root / path).resolve()))
-        for key in keys:
-            try:
-                self.collection.delete(where={"source": key})
-            except Exception:
-                continue
+            found = self.collection.get(where={"source": source}, include=[])
+        except Exception:
+            return []
+        return list(found.get("ids") or [])
+
     def upsert(self, chunks: list[dict]) -> int:
+        """Embed and write chunks. Skip ids already present (dedup)."""
         if not chunks or self.collection is None:
             return 0
-        vectors = self.embeddings.embed_documents([chunk["chunk"] for chunk in chunks])
+        ids = [chunk["id"] for chunk in chunks]
+        existing = set()
+        try:
+            found = self.collection.get(ids=ids, include=[])
+            existing = set(found.get("ids") or [])
+        except Exception:
+            existing = set()
+        fresh = [chunk for chunk in chunks if chunk["id"] not in existing]
+        if not fresh:
+            return 0
+        vectors = self.embeddings.embed_documents([chunk["chunk"] for chunk in fresh])
         self.collection.upsert(
-            ids=[
-                f"{chunk['path']}:{chunk['page_number']}:{index}"
-                for index, chunk in enumerate(chunks)
-            ],
-            documents=[chunk["chunk"] for chunk in chunks],
+            ids=[chunk["id"] for chunk in fresh],
+            documents=[chunk["chunk"] for chunk in fresh],
             metadatas=[
-                {"source": chunk["path"], "page": chunk["page_number"]}
-                for chunk in chunks
+                {
+                    "source": chunk["path"],
+                    "page": int(chunk["page_number"]),
+                    "ordinal": int(chunk["ordinal"]),
+                }
+                for chunk in fresh
             ],
             embeddings=vectors,
         )
-        return len(chunks)
+        return len(fresh)
+
+    def sync_file(self, chunks: list[dict]) -> int:
+        """Drop orphaned ids for this source, then upsert only new hashed ids."""
+        if not chunks or self.collection is None:
+            return 0
+        source = chunks[0]["path"]
+        new_ids = {chunk["id"] for chunk in chunks}
+        orphans = [cid for cid in self._ids_for_source(source) if cid not in new_ids]
+        if orphans:
+            self.collection.delete(ids=orphans)
+        return self.upsert(chunks)
+
     def run(
         self,
         rebuild: bool = False,
@@ -344,22 +363,20 @@ class Ingestor:
             if on_status is not None:
                 on_status(f"Ingesting {index} of {len(files)}: {file.name}")
             try:
-                pages = self.reader(file)
+                pages = self.reader(file.resolve() if hasattr(file, "resolve") else file)
             except Exception as exc:
                 print(f"skip {file}: {exc}")
                 continue
-            packaged: list[list[dict]] = []
+            packaged: list[dict] = []
             for page in pages:
                 chunks = self.chunk_page(page)
                 if chunks is None:
                     packaged = []
                     break
-                packaged.append(chunks)
+                packaged.extend(chunks)
             if not packaged:
                 continue
-            self._drop_stored(pages[0]["path"])
-            for chunks in packaged:
-                written += self.upsert(chunks)
+            written += self.sync_file(packaged)
         return written
 
 
