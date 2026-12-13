@@ -1,7 +1,8 @@
-"""Evidence-first turn: search → filter → pack → judge → assess → …
+"""Evidence-first turn: search → filter → pack → assess → …
 
-Python runs retrieval and the procedural filter. The judge and assessor
-return JSON over evidence IDs. Quotes come only from resolve_span.
+Python runs retrieval, ranking, and token-budget packing. A single assessor
+call evaluates the full offered passages and returns JSON over evidence IDs.
+Quotes come only from resolve_span.
 """
 
 from __future__ import annotations
@@ -22,14 +23,45 @@ from mill.evidence import (
     detect_intent,
     filter_candidates,
     format_offered,
-    format_preview,
     hits_for_ids,
     references_for,
     search_query,
 )
-from mill.llm import content_only
-from mill.prompts import ASSESS_SYSTEM, JUDGE_SYSTEM
+from mill.llm import complete_result
+from mill.prompts import ASSESS_SYSTEM, REWRITE_SYSTEM
 from mill.runs import citations_from_contexts, new_run_id, stamp_for
+
+
+REWRITE_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "next_query": {"type": "string"},
+    },
+    "required": ["next_query"],
+    "additionalProperties": False,
+}
+
+
+def assess_json_schema(offered: list[str]) -> dict:
+    """Strict JSON schema constraining decision and kept IDs to offered handles."""
+    id_item: dict = {"type": "string"}
+    if offered:
+        id_item["enum"] = list(offered)
+    return {
+        "type": "object",
+        "properties": {
+            "decision": {
+                "type": "string",
+                "enum": ["ready", "need_evidence", "need_user_input"],
+            },
+            "kept": {"type": "array", "items": id_item},
+            "gap": {"type": "string"},
+            "next_query": {"type": "string"},
+            "clarification": {"type": "string"},
+        },
+        "required": ["decision", "kept", "gap", "next_query", "clarification"],
+        "additionalProperties": False,
+    }
 
 
 class Turn(TypedDict, total=False):
@@ -48,6 +80,8 @@ class Turn(TypedDict, total=False):
     trace: list[str]
     retrievals: list[dict]
     decision_path: list[dict]
+    prompt_tokens: list[int]
+    completion_tokens: list[int]
 
 
 def norm(q: str) -> str:
@@ -108,77 +142,50 @@ def _extract_json(text: str) -> dict | None:
         return None
 
 
-def parse_judge(text: str, finish_reason: str | None, offered: list[str]) -> list[str]:
-    """Return offered IDs the judge marked keep=true, in offered order."""
-    if finish_reason == "length" or not text.strip():
-        return []
-    raw = _extract_json(text)
-    if raw is None:
-        return []
-    items = raw.get("items")
-    if not isinstance(items, list):
-        return []
-    offered_set = set(offered)
-    keep: set[str] = set()
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        sid = item.get("id")
-        if not isinstance(sid, str) or sid not in offered_set:
-            continue
-        if item.get("keep") is True:
-            keep.add(sid)
-    return [sid for sid in offered if sid in keep]
-
-
 def parse_decision(text: str, finish_reason: str | None, offered: list[str]) -> dict:
-    """Validate assessor output. Unknown IDs and bad shapes become invalid."""
-    if finish_reason == "length" or not text.strip():
+    """Validate assessor output. Unknown IDs and bad shapes become invalid with error."""
+    def _invalid(reason: str) -> dict:
         return {
             "decision": "invalid",
             "kept": [],
             "gap": "",
             "next_query": "",
             "clarification": "",
+            "error": reason,
         }
+
+    if finish_reason == "length":
+        return _invalid("truncated_length")
+    if not text.strip():
+        return _invalid("empty_content")
     raw = _extract_json(text)
     if raw is None:
-        return {
-            "decision": "invalid",
-            "kept": [],
-            "gap": "",
-            "next_query": "",
-            "clarification": "",
-        }
+        return _invalid("invalid_json")
     decision = raw.get("decision")
     if decision not in {"ready", "need_evidence", "need_user_input"}:
-        decision = "invalid"
+        return _invalid(f"bad_decision:{decision!r}")
     offered_set = set(offered)
     kept_raw = raw.get("kept") or []
     if not isinstance(kept_raw, list):
-        kept_raw = []
+        return _invalid("kept_not_list")
+    bad_ids = [sid for sid in kept_raw if isinstance(sid, str) and sid not in offered_set]
+    if bad_ids:
+        return _invalid(f"unknown_id:{','.join(bad_ids[:4])}")
     kept = [sid for sid in kept_raw if isinstance(sid, str) and sid in offered_set]
-    if any(isinstance(sid, str) and sid not in offered_set for sid in kept_raw):
-        return {
-            "decision": "invalid",
-            "kept": [],
-            "gap": "",
-            "next_query": "",
-            "clarification": "",
-        }
     gap = str(raw.get("gap") or "").strip()
     next_query = str(raw.get("next_query") or "").strip()
     clarification = str(raw.get("clarification") or "").strip()
     if decision == "need_evidence" and (not gap or not next_query):
-        decision = "invalid"
+        return _invalid("missing_gap_or_next_query")
     if decision == "need_user_input" and not clarification:
-        decision = "invalid"
+        return _invalid("missing_clarification")
     return {
         "decision": decision,
         "kept": kept,
         "gap": gap if decision == "need_evidence" else "",
         "next_query": next_query if decision == "need_evidence" else "",
         "clarification": clarification if decision == "need_user_input" else "",
+        "error": "",
     }
 
 
@@ -213,11 +220,20 @@ def render_answer(question: str, intent: str, store: EvidenceStore, kept: list[s
     return body + refs
 
 
+def after_rewrite(s: Turn) -> str:
+    q = norm(s.get("next_query") or "")
+    tried = s.get("queries_run") or []
+    if q and len(tried) < 2 and q not in {norm(v) for v in tried}:
+        return "retry"
+    return "render"
+
+
 def build_core(
     search: Callable,
     filter_node: Callable,
+    rerank_node: Callable,
+    rewrite_node: Callable,
     pack_node: Callable,
-    judge: Callable,
     assess: Callable,
     retry: Callable,
     clarify: Callable,
@@ -227,8 +243,9 @@ def build_core(
     for name, fn in [
         ("search", search),
         ("filter", filter_node),
+        ("rerank", rerank_node),
+        ("rewrite", rewrite_node),
         ("pack", pack_node),
-        ("judge", judge),
         ("assess", assess),
         ("retry", retry),
         ("clarify", clarify),
@@ -239,16 +256,29 @@ def build_core(
     g.add_edge("search", "filter")
     g.add_conditional_edges(
         "filter",
-        lambda s: "pack" if s.get("candidates") else "render",
-        {"pack": "pack", "render": "render"},
+        lambda s: (
+            "rerank"
+            if s.get("candidates")
+            else ("rewrite" if len(s.get("queries_run") or []) < 2 else "render")
+        ),
+        {"rerank": "rerank", "rewrite": "rewrite", "render": "render"},
+    )
+    g.add_conditional_edges(
+        "rerank",
+        lambda s: (
+            "pack"
+            if s.get("candidates")
+            else ("rewrite" if len(s.get("queries_run") or []) < 2 else "render")
+        ),
+        {"pack": "pack", "rewrite": "rewrite", "render": "render"},
+    )
+    g.add_conditional_edges(
+        "rewrite",
+        after_rewrite,
+        {"retry": "retry", "render": "render"},
     )
     g.add_conditional_edges(
         "pack",
-        lambda s: "judge" if s.get("offered") else "render",
-        {"judge": "judge", "render": "render"},
-    )
-    g.add_conditional_edges(
-        "judge",
         lambda s: "assess" if s.get("offered") else "render",
         {"assess": "assess", "render": "render"},
     )
@@ -263,6 +293,23 @@ def build_core(
     return g.compile()
 
 
+def _assess_user_prompt(
+    question_text: str,
+    intent: str,
+    gap: str,
+    store: EvidenceStore,
+    ids: list[str],
+) -> str:
+    offered_block = format_offered(store, ids) if ids else "(no passages)"
+    return (
+        f"Question: {question_text}\n"
+        f"Intent: {intent}\n"
+        f"Current gap: {gap or '(none)'}\n\n"
+        f"Offered evidence:\n{offered_block}\n\n"
+        "Return the JSON decision object now."
+    )
+
+
 def run_turn(
     settings: Settings,
     question: str,
@@ -270,15 +317,16 @@ def run_turn(
     *,
     mill: object | None = None,
     retrieve_fn: Callable[[Settings, str], list[dict]] | None = None,
-    judge_fn: Callable[[str, str], tuple[str, str | None]] | None = None,
+    rerank_fn: Callable[[str, list[str]], list[float]] | None = None,
+    rewrite_fn: Callable[[str, str], tuple[str, str | None]] | None = None,
     assess_fn: Callable[[str, str], tuple[str, str | None]] | None = None,
     profile: ContextProfile | None = None,
     client: object | None = None,
 ):
-    """Run one grounded turn. Test doubles replace retrieve/judge/assess.
+    """Run one grounded turn. Test doubles replace retrieve/rerank/rewrite/assess.
 
-    Pass a warmed `mill` (or explicit `client` / `profile`) so embeddings, index,
-    and the OpenAI session are reused across calls.
+    Pass a warmed `mill` (or explicit `client` / `profile`) so embeddings,
+    reranker, index, and the OpenAI session are reused across calls.
     """
     from grain.retrieve import retrieve
     from mill.ask import Answer
@@ -306,6 +354,7 @@ def run_turn(
                 q,
                 embeddings=runtime.embeddings,  # type: ignore[attr-defined]
                 collection=runtime.collection,  # type: ignore[attr-defined]
+                lexical=runtime.lexical,  # type: ignore[attr-defined]
             )
     else:
         do_retrieve = retrieve
@@ -346,15 +395,103 @@ def run_turn(
             "retrievals": retrievals,
         }
 
+    reranker_active = rerank_fn is not None or (
+        bool(settings.reranker_model) and (runtime is not None or assess_fn is None)
+    )
+
     def filter_node(state: Turn) -> dict:
         query = (state.get("query") or state["question"]).strip()
         raw = list(state.get("candidates") or [])
-        kept = filter_candidates(raw, store, query)
+        limit = max(settings.top_k, 12) if reranker_active else 6
+        kept = filter_candidates(raw, store, query, limit=limit)
         status(f"Filtered to {len(kept)} passages.")
         return {
             "candidates": kept,
             "offered": [],
             "trace": push_trace(state, "filter"),
+        }
+
+    def rerank_node(state: Turn) -> dict:
+        candidates = list(state.get("candidates") or [])
+        trace = push_trace(state, "rerank")
+        if not candidates or not reranker_active:
+            return {"candidates": candidates, "trace": trace}
+
+        query = (state.get("query") or state["question"]).strip()
+        texts = [store.chunks[store.spans[sid].chunk_id]["text"] for sid in candidates]
+        status("Reranking passages…")
+        if rerank_fn is not None:
+            scores = rerank_fn(query, texts)
+        elif runtime is not None:
+            rr = runtime.reranker  # type: ignore[attr-defined]
+            if rr is None:
+                return {"candidates": candidates, "trace": trace}
+            scores = rr.score(query, texts)
+        else:
+            from grain.rerank import LocalReranker
+
+            scores = LocalReranker(settings).score(query, texts)
+
+        ranked = sorted(
+            zip(scores, candidates),
+            key=lambda item: item[0],
+            reverse=True,
+        )
+        kept = [
+            sid
+            for score, sid in ranked
+            if score >= settings.reranker_min_score
+        ][: settings.reranker_top_n]
+        status(f"Reranked to {len(kept)} passages.")
+        return {"candidates": kept, "trace": trace}
+
+    rewrite_active = rewrite_fn is not None or (
+        runtime is not None or assess_fn is None
+    )
+
+    def rewrite_node(state: Turn) -> dict:
+        trace = push_trace(state, "rewrite")
+        if not rewrite_active:
+            return {"next_query": "", "trace": trace}
+        tried = list(state.get("queries_run") or [])
+        p_tokens = list(state.get("prompt_tokens") or [])
+        c_tokens = list(state.get("completion_tokens") or [])
+        status("Rewriting query…")
+        user = (
+            f"Question: {state['question']}\n"
+            f"Queries already tried: {', '.join(tried) if tried else '(none)'}\n\n"
+            "Return the JSON rewrite object now."
+        )
+        if rewrite_fn is not None:
+            text, finish = rewrite_fn(REWRITE_SYSTEM, user)
+            p_tok, c_tok = None, None
+        else:
+            res = complete_result(
+                settings,
+                REWRITE_SYSTEM,
+                user,
+                client=llm_client,
+                json_schema=REWRITE_JSON_SCHEMA,
+                schema_name="rewrite_query",
+            )
+            text, finish = res.content, res.finish_reason
+            p_tok, c_tok = res.prompt_tokens, res.completion_tokens
+        if p_tok is not None:
+            p_tokens.append(p_tok)
+        if c_tok is not None:
+            c_tokens.append(c_tok)
+        next_q = ""
+        if finish != "length" and text.strip():
+            raw = _extract_json(text)
+            if raw and isinstance(raw.get("next_query"), str):
+                next_q = raw["next_query"].strip()
+        if next_q:
+            status(f"Retrying with: {next_q}")
+        return {
+            "next_query": next_q,
+            "trace": trace,
+            "prompt_tokens": p_tokens,
+            "completion_tokens": c_tokens,
         }
 
     def pack_node(state: Turn) -> dict:
@@ -364,17 +501,14 @@ def run_turn(
         candidates = list(state.get("candidates") or [])
 
         def make_messages(ids: list[str]) -> list[dict[str, str]]:
-            preview = format_preview(store, ids) if ids else "(no passages)"
-            user = (
-                f"Question: {question_text}\n"
-                f"Intent: {intent}\n"
-                f"Current gap: {gap or '(none)'}\n\n"
-                f"Offered evidence:\n{preview}\n\n"
-                "Return the JSON judge object now."
-            )
             return [
-                {"role": "system", "content": JUDGE_SYSTEM},
-                {"role": "user", "content": user},
+                {"role": "system", "content": ASSESS_SYSTEM},
+                {
+                    "role": "user",
+                    "content": _assess_user_prompt(
+                        question_text, intent, gap, store, ids
+                    ),
+                },
             ]
 
         if ctx is None:
@@ -391,43 +525,12 @@ def run_turn(
             return {"offered": [], "trace": push_trace(state, "pack")}
         return {"offered": offered, "trace": push_trace(state, "pack")}
 
-    def judge_node(state: Turn) -> dict:
-        offered = list(state.get("offered") or [])
-        trace = push_trace(state, "judge")
-        if not offered:
-            return {"offered": [], "trace": trace}
-        status("Judging passages…")
-        intent = state.get("intent") or "qa"
-        gap = state.get("gap") or ""
-        preview = format_preview(store, offered)
-        user = (
-            f"Question: {state['question']}\n"
-            f"Intent: {intent}\n"
-            f"Current gap: {gap or '(none)'}\n\n"
-            f"Offered evidence:\n{preview}\n\n"
-            "Return the JSON judge object now."
-        )
-        if judge_fn is not None:
-            text, finish = judge_fn(JUDGE_SYSTEM, user)
-        elif assess_fn is not None:
-            # Unit tests that only stub assess: keep everything filter already allowed.
-            return {"offered": offered, "trace": trace}
-        else:
-            text, finish = content_only(
-                settings, JUDGE_SYSTEM, user, client=llm_client
-            )
-        kept = parse_judge(text, finish, offered)
-        if not kept:
-            # Over-reject or bad JSON: keep the procedural pack so assess still runs.
-            status("Judge kept 0; using filtered pack.")
-            return {"offered": offered, "trace": trace}
-        status(f"Judge kept {len(kept)} passages.")
-        return {"offered": kept, "trace": trace}
-
     def assess_node(state: Turn) -> dict:
         offered = list(state.get("offered") or [])
         trace = push_trace(state, "assess")
         path = list(state.get("decision_path") or [])
+        p_tokens = list(state.get("prompt_tokens") or [])
+        c_tokens = list(state.get("completion_tokens") or [])
         if not offered:
             decision = {
                 "decision": "invalid",
@@ -441,35 +544,45 @@ def run_turn(
                     "decision": "invalid",
                     "gap": decision["gap"],
                     "next_query": "",
+                    "error": "empty_offered",
                 }
             )
             return {**decision, "trace": trace, "decision_path": path}
-        status("Selecting evidence…")
+        status("Assessing evidence…")
         intent = state.get("intent") or "qa"
         gap = state.get("gap") or ""
-        offered_block = format_offered(store, offered)
-        user = (
-            f"Question: {state['question']}\n"
-            f"Intent: {intent}\n"
-            f"Current gap: {gap or '(none)'}\n\n"
-            f"Offered evidence:\n{offered_block}\n\n"
-            "Return the JSON decision object now."
-        )
+        user = _assess_user_prompt(state["question"], intent, gap, store, offered)
         if assess_fn is not None:
             text, finish = assess_fn(ASSESS_SYSTEM, user)
+            p_tok, c_tok = None, None
         else:
-            text, finish = content_only(
-                settings, ASSESS_SYSTEM, user, client=llm_client
+            res = complete_result(
+                settings,
+                ASSESS_SYSTEM,
+                user,
+                client=llm_client,
+                json_schema=assess_json_schema(offered),
+                schema_name="assess_decision",
             )
+            text, finish = res.content, res.finish_reason
+            p_tok, c_tok = res.prompt_tokens, res.completion_tokens
+        if p_tok is not None:
+            p_tokens.append(p_tok)
+        if c_tok is not None:
+            c_tokens.append(c_tok)
         parsed = parse_decision(text, finish, offered)
         kept = merge_kept(list(state.get("kept") or []), list(parsed["kept"]))
-        path.append(
-            {
-                "decision": parsed["decision"],
-                "gap": parsed["gap"],
-                "next_query": parsed["next_query"],
-            }
-        )
+        entry: dict = {
+            "decision": parsed["decision"],
+            "gap": parsed["gap"],
+            "next_query": parsed["next_query"],
+            "finish_reason": finish,
+        }
+        if parsed.get("error"):
+            entry["error"] = parsed["error"]
+            entry["raw_preview"] = text[:240]
+            status(f"Assess invalid ({parsed['error']}).")
+        path.append(entry)
         return {
             "decision": parsed["decision"],
             "kept": kept,
@@ -478,6 +591,8 @@ def run_turn(
             "clarification": parsed["clarification"],
             "trace": trace,
             "decision_path": path,
+            "prompt_tokens": p_tokens,
+            "completion_tokens": c_tokens,
         }
 
     def retry_node(state: Turn) -> dict:
@@ -505,15 +620,6 @@ def run_turn(
         kept = list(state.get("kept") or [])
         gap = state.get("gap") or ""
         trace = push_trace(state, "render")
-        if not kept and not state.get("offered") and store.spans:
-            # No profile / empty filter: fall back to procedural top hits only.
-            query = (state.get("query") or state["question"]).strip()
-            kept = filter_candidates(list(store.spans.keys()), store, query, limit=settings.top_k)
-            return {
-                "answer": render_answer(state["question"], intent, store, kept, gap),
-                "kept": kept,
-                "trace": trace,
-            }
         return {
             "answer": render_answer(state["question"], intent, store, kept, gap),
             "trace": trace,
@@ -522,8 +628,9 @@ def run_turn(
     graph = build_core(
         search_node,
         filter_node,
+        rerank_node,
+        rewrite_node,
         pack_node,
-        judge_node,
         assess_node,
         retry_node,
         clarify_node,
@@ -546,6 +653,8 @@ def run_turn(
         "trace": [],
         "retrievals": [],
         "decision_path": [],
+        "prompt_tokens": [],
+        "completion_tokens": [],
     }
     final = graph.invoke(initial)
     kept_short = list(final.get("kept") or [])
@@ -571,8 +680,8 @@ def run_turn(
         "answer": (final.get("answer") or "").rstrip(),
         "citations": citations_from_contexts(kept_hits),
         "outcome": outcome,
-        "prompt_tokens": [],
-        "completion_tokens": [],
+        "prompt_tokens": list(final.get("prompt_tokens") or []),
+        "completion_tokens": list(final.get("completion_tokens") or []),
         "retrieval_count": len(final.get("queries_run") or []),
         "stamp": stamp_for(settings),
         "label": None,

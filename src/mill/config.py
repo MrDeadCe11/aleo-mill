@@ -18,6 +18,7 @@ from openai import APIConnectionError, APIStatusError, OpenAI
 ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_OPENAI_BASE_URL = "http://127.0.0.1:8888/v1"
+DEFAULT_RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 # Short list for optional discovery — never a 10k–65k port scan.
 COMMON_CHAT_PORTS = (8888, 8000, 8080, 11434, 1234, 5000)
 
@@ -41,6 +42,9 @@ class Settings:
     context_window: int | None
     allow_external_calls: bool
     embedding_refresh: bool
+    reranker_model: str | None = DEFAULT_RERANKER_MODEL
+    reranker_top_n: int = 4
+    reranker_min_score: float = -4.0
 
 
 @dataclass(frozen=True)
@@ -262,7 +266,7 @@ def load_settings(*, dotenv_path: Path | None = None) -> Settings:
         chroma_dir=_path_from_env("CHROMA_DIR", "data/processed/chroma"),
         collection_name=os.getenv("COLLECTION_NAME", "safety_docs"),
         top_k=int(os.getenv("TOP_K", "10")),
-        min_cosine=float(os.getenv("MIN_COSINE", "0.2")),
+        min_cosine=float(os.getenv("MIN_COSINE", "0.25")),
         chunk_size=int(os.getenv("CHUNK_SIZE", "800")),
         chunk_overlap=int(os.getenv("CHUNK_OVERLAP", "120")),
         llm_temperature=float(os.getenv("LLM_TEMPERATURE", "0.1")),
@@ -275,4 +279,12 @@ def load_settings(*, dotenv_path: Path | None = None) -> Settings:
         ),
         allow_external_calls=_env_flag("ALLOW_EXTERNAL_CALLS", "true"),
         embedding_refresh=_env_flag("EMBEDDING_REFRESH", "false"),
+        reranker_model=(
+            None
+            if (raw_rr := os.getenv("RERANKER_MODEL", DEFAULT_RERANKER_MODEL).strip()).lower()
+            in {"", "none", "off", "false"}
+            else raw_rr
+        ),
+        reranker_top_n=int(os.getenv("RERANKER_TOP_N", "4")),
+        reranker_min_score=float(os.getenv("RERANKER_MIN_SCORE", "-4.0")),
     )

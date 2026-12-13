@@ -15,7 +15,7 @@ from mill.evidence import (
     resolve_span,
     search_query,
 )
-from mill.graph import after_assess, parse_decision, parse_judge, run_turn
+from mill.graph import after_assess, assess_json_schema, parse_decision, run_turn
 
 
 def _settings() -> Settings:
@@ -210,106 +210,190 @@ class GraphTests(unittest.TestCase):
 
         self.assertTrue(CORPUS_STATUS.search("how much of the corpus is ingested?"))
 
-    def test_filter_drops_confined_and_cover(self):
+    def test_filter_fails_closed_below_min_score(self):
         store = EvidenceStore()
         ids = store.add_hits(
             [
                 {
-                    "id": "good",
-                    "text": "All employees will utilize universal precautions for blood exposure.",
-                    "metadata": {
-                        "source": "osha3186-bloodborne-pathogens.pdf",
-                        "page": 8,
-                    },
-                    "cosine": 0.4,
-                },
-                {
-                    "id": "cover",
-                    "text": "U.S. Department of Labor\nElaine L. Chao, Secretary\nOSHA 3186-06N",
-                    "metadata": {
-                        "source": "osha3186-bloodborne-pathogens.pdf",
-                        "page": 3,
-                    },
-                    "cosine": 0.39,
-                },
-                {
-                    "id": "confined",
-                    "text": "On July 16, 1986, a worker entered a septic tank and collapsed.",
-                    "metadata": {
-                        "source": "niosh-87-113-confined-spaces.pdf",
-                        "page": 22,
-                    },
-                    "cosine": 0.38,
+                    "id": "weak",
+                    "text": "Unrelated boilerplate text with zero term overlap.",
+                    "metadata": {"source": "doc.pdf", "page": 1},
+                    "cosine": 0.1,
                 },
             ]
         )
-        kept = filter_candidates(ids, store, "cleaning up blood")
-        self.assertIn("E1", kept)
-        self.assertNotIn("E2", kept)
-        self.assertNotIn("E3", kept)
+        kept = filter_candidates(ids, store, "torque specification", min_score=0.2)
+        self.assertEqual(kept, [])
 
-    def test_parse_judge_keeps_marked_ids(self):
-        kept = parse_judge(
-            '{"items":[{"id":"E1","keep":true,"role":"control"},'
-            '{"id":"E2","keep":false,"role":"irrelevant"},'
-            '{"id":"E9","keep":true,"role":"hazard"}]}',
-            "stop",
-            ["E1", "E2"],
+    def test_filter_preserves_exact_identifier_hit(self):
+        store = EvidenceStore()
+        ids = store.add_hits(
+            [
+                {
+                    "id": "exact",
+                    "text": "Standard 1910.147 covers control of hazardous energy.",
+                    "metadata": {"source": "manual.pdf", "page": 4},
+                    "distance": None,
+                },
+            ]
         )
+        kept = filter_candidates(ids, store, "1910.147")
         self.assertEqual(kept, ["E1"])
 
-    def test_judge_then_assess(self):
-        def retrieve_fn(_settings, query):
-            return list(FIXTURES["cleaning up blood"]) + [
+    def test_assess_rejecting_all_refuses_cleanly(self):
+        def retrieve_fn(_settings, _query):
+            return list(FIXTURES["cleaning up blood"])
+
+        def assess_fn(_system, user):
+            self.assertIn("universal precautions", user)
+            return (
+                '{"decision":"ready","kept":[],"gap":"","next_query":"","clarification":""}',
+                "stop",
+            )
+
+        result = run_turn(
+            _settings(),
+            "what is the torque spec for valve B?",
+            retrieve_fn=retrieve_fn,
+            assess_fn=assess_fn,
+            profile=ContextProfile(window=4096, completion_reserve=200),
+        )
+        self.assertEqual(result.outcome, "refuse")
+        self.assertEqual(result.kept_ids, [])
+        self.assertIn("don't know", result.answer.lower())
+        self.assertEqual(
+            result.run["trace"],
+            ["search", "filter", "rerank", "pack", "assess", "render"],
+        )
+
+    def test_empty_filter_refuses_without_calling_model(self):
+        def retrieve_fn(_settings, _query):
+            return [
                 {
-                    "id": "noise",
-                    "text": "U.S. Department of Labor\nElaine L. Chao, Secretary",
-                    "metadata": {
-                        "source": "osha3186-bloodborne-pathogens.pdf",
-                        "page": 3,
-                    },
-                    "cosine": 0.5,
+                    "id": "weak",
+                    "text": "Completely unrelated text.",
+                    "metadata": {"source": "other.pdf", "page": 1},
+                    "cosine": 0.05,
                 }
             ]
 
-        def judge_fn(_system, user):
-            self.assertIn("[E1]", user)
-            return (
-                '{"items":[{"id":"E1","keep":true,"role":"control"},'
-                '{"id":"E2","keep":true,"role":"background"}]}',
-                "stop",
-            )
-
-        def assess_fn(_system, user):
-            self.assertIn("[E1]", user)
-            self.assertNotIn("Department of Labor", user)
-            return (
-                '{"decision":"ready","kept":["E1"],"gap":"","next_query":"","clarification":""}',
-                "stop",
-            )
+        def assess_fn(_system, _user):
+            raise AssertionError("model should not be called when filter returns empty")
 
         result = run_turn(
             _settings(),
-            "what should I write in my jsa for cleaning up blood?",
+            "torque spec for valve B",
             retrieve_fn=retrieve_fn,
-            judge_fn=judge_fn,
             assess_fn=assess_fn,
             profile=ContextProfile(window=4096, completion_reserve=200),
         )
-        self.assertIn("universal precautions", result.answer)
-        self.assertNotIn("Department of Labor", result.answer)
+        self.assertEqual(result.outcome, "refuse")
+        self.assertEqual(result.kept_ids, [])
+        self.assertEqual(result.run["trace"], ["search", "filter", "rewrite", "render"])
 
-    def test_judge_empty_falls_back_to_pack(self):
+    def test_assess_json_schema_constrains_offered_ids(self):
+        schema = assess_json_schema(["E1", "E2"])
+        self.assertEqual(schema["properties"]["kept"]["items"]["enum"], ["E1", "E2"])
+        self.assertFalse(schema["additionalProperties"])
+
+    def test_invalid_assess_logs_error_and_preview(self):
         notes: list[str] = []
 
-        def retrieve_fn(_settings, query):
+        def retrieve_fn(_settings, _query):
             return list(FIXTURES["cleaning up blood"])
 
-        def judge_fn(_system, _user):
-            return ('{"items":[{"id":"E1","keep":false,"role":"irrelevant"}]}', "stop")
+        def assess_fn(_system, _user):
+            return ("not json at all", "stop")
+
+        result = run_turn(
+            _settings(),
+            "how do I clean up blood?",
+            notes.append,
+            retrieve_fn=retrieve_fn,
+            assess_fn=assess_fn,
+            profile=ContextProfile(window=4096, completion_reserve=200),
+        )
+        self.assertEqual(result.outcome, "refuse")
+        entry = result.run["decision_path"][0]
+        self.assertEqual(entry["decision"], "invalid")
+        self.assertEqual(entry["error"], "invalid_json")
+        self.assertEqual(entry["finish_reason"], "stop")
+        self.assertEqual(entry["raw_preview"], "not json at all")
+        self.assertTrue(any("invalid_json" in n for n in notes))
+
+    def test_reranker_reorders_and_drops_below_threshold(self):
+        def retrieve_fn(_settings, _query):
+            return list(FIXTURES["cleaning up blood"])
+
+        def rerank_fn(_query, texts):
+            # Drop first passage (below -4.0), promote second passage.
+            return [-5.0, 3.5]
 
         def assess_fn(_system, user):
-            self.assertIn("[E1]", user)
+            self.assertNotIn("[E1]", user)
+            self.assertIn("[E2]", user)
+            return (
+                '{"decision":"ready","kept":["E2"],"gap":"","next_query":"","clarification":""}',
+                "stop",
+            )
+
+        result = run_turn(
+            _settings(),
+            "cleaning up blood",
+            retrieve_fn=retrieve_fn,
+            rerank_fn=rerank_fn,
+            assess_fn=assess_fn,
+            profile=ContextProfile(window=4096, completion_reserve=200),
+        )
+        self.assertEqual(result.outcome, "ready")
+        self.assertEqual(result.kept_ids, ["blood:15:0"])
+
+    def test_reranker_dropping_all_refuses_without_calling_assess(self):
+        def retrieve_fn(_settings, _query):
+            return list(FIXTURES["cleaning up blood"])
+
+        def rerank_fn(_query, texts):
+            return [-8.0 for _ in texts]
+
+        def assess_fn(_system, _user):
+            raise AssertionError("assess must not run when reranker drops everything")
+
+        result = run_turn(
+            _settings(),
+            "torque spec for valve B",
+            retrieve_fn=retrieve_fn,
+            rerank_fn=rerank_fn,
+            assess_fn=assess_fn,
+            profile=ContextProfile(window=4096, completion_reserve=200),
+        )
+        self.assertEqual(result.outcome, "refuse")
+        self.assertEqual(result.kept_ids, [])
+        self.assertEqual(
+            result.run["trace"],
+            ["search", "filter", "rerank", "rewrite", "render"],
+        )
+
+    def test_zero_hit_rewrite_retries_and_succeeds(self):
+        calls: list[str] = []
+
+        def retrieve_fn(_settings, query):
+            calls.append(query)
+            if "lockout" in query.casefold():
+                return [
+                    {
+                        "id": "loto:7:0",
+                        "text": "Lockout/tagout (LOTO) prevents unexpected energization.",
+                        "metadata": {"source": "osha3120-lockout-tagout.pdf", "page": 7},
+                        "cosine": 0.7,
+                    }
+                ]
+            return []
+
+        def rewrite_fn(_system, _user):
+            return ('{"next_query":"lockout tagout hazardous energy"}', "stop")
+
+        def assess_fn(_system, user):
+            self.assertIn("unexpected energization", user)
             return (
                 '{"decision":"ready","kept":["E1"],"gap":"","next_query":"","clarification":""}',
                 "stop",
@@ -317,15 +401,45 @@ class GraphTests(unittest.TestCase):
 
         result = run_turn(
             _settings(),
-            "what should I write in my jsa for cleaning up blood?",
-            notes.append,
+            "what is loto?",
             retrieve_fn=retrieve_fn,
-            judge_fn=judge_fn,
+            rewrite_fn=rewrite_fn,
             assess_fn=assess_fn,
             profile=ContextProfile(window=4096, completion_reserve=200),
         )
-        self.assertTrue(any("using filtered pack" in n for n in notes))
-        self.assertIn("universal precautions", result.answer)
+        self.assertEqual(calls, ["what is loto?", "lockout tagout hazardous energy"])
+        self.assertEqual(result.outcome, "ready")
+        self.assertEqual(result.kept_ids, ["loto:7:0"])
+        self.assertIn("rewrite", result.run["trace"])
+        self.assertIn("retry", result.run["trace"])
+
+    def test_lexical_bm25_finds_acronym(self):
+        from grain.lexical import LexicalIndex
+
+        lex = LexicalIndex(
+            ids=["a", "b"],
+            documents=[
+                "General ladder inspection checklist.",
+                "Employees must follow LOTO procedures before servicing.",
+            ],
+            metadatas=[
+                {"source": "ladders.pdf", "page": 1},
+                {"source": "energy.pdf", "page": 5},
+            ],
+        )
+        hits = lex.search("what is loto?", k=5)
+        self.assertEqual([h["id"] for h in hits], ["b"])
+        self.assertIsNone(hits[0]["distance"])
+
+    def test_search_query_strips_conversational_wrapper(self):
+        self.assertEqual(
+            search_query("what info do we have about blood cleanup?", "qa"),
+            "blood cleanup",
+        )
+        self.assertEqual(
+            search_query("do we have anything on lockout/tagout?", "qa"),
+            "lockout/tagout",
+        )
 
 
 if __name__ == "__main__":

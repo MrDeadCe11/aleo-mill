@@ -15,6 +15,8 @@ from chromadb.config import Settings as ChromaSettings
 from openai import OpenAI
 
 from grain.embeddings import LocalEmbeddings
+from grain.lexical import LexicalIndex
+from grain.rerank import LocalReranker
 from mill.budget import ContextProfile, context_profile_for
 from mill.config import ChatProbe, Settings, probe_chat
 
@@ -28,6 +30,7 @@ class WarmupReport:
 
     chat_ok: bool = False
     embeddings_ok: bool = False
+    reranker_ok: bool = False
     index_ok: bool = False
     index_count: int | None = None
     served_model: str | None = None
@@ -48,6 +51,8 @@ class Mill:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._embeddings: LocalEmbeddings | None = None
+        self._reranker: LocalReranker | None = None
+        self._lexical: LexicalIndex | None = None
         self._chroma: chromadb.PersistentClient | None = None
         self._collection: chromadb.Collection | None = None
         self._llm: OpenAI | None = None
@@ -68,6 +73,10 @@ class Mill:
         return self._embeddings is not None
 
     @property
+    def reranker_ready(self) -> bool:
+        return self._reranker is not None
+
+    @property
     def index_ready(self) -> bool:
         return self._collection is not None
 
@@ -84,6 +93,7 @@ class Mill:
         chat: bool = True,
         embeddings: bool = True,
         index: bool = True,
+        reranker: bool | None = None,
         discover_chat: bool = False,
         on_status: StatusFn | None = None,
     ) -> WarmupReport:
@@ -94,6 +104,11 @@ class Mill:
                 on_status(text)
 
         report = WarmupReport()
+        want_reranker = (
+            bool(chat and self._settings.reranker_model)
+            if reranker is None
+            else bool(reranker and self._settings.reranker_model)
+        )
 
         if chat:
             status("Checking chat server…")
@@ -115,6 +130,16 @@ class Mill:
             except Exception as exc:
                 report.errors.append(f"embeddings: {exc}")
                 status(f"Embeddings failed: {exc}")
+
+        if want_reranker:
+            status("Loading reranker…")
+            try:
+                self.ensure_reranker()
+                report.reranker_ok = True
+                status(f"Reranker ready ({self._settings.reranker_model}).")
+            except Exception as exc:
+                report.errors.append(f"reranker: {exc}")
+                status(f"Reranker failed: {exc}")
 
         if index:
             status("Opening index…")
@@ -153,6 +178,13 @@ class Mill:
             self._embeddings = LocalEmbeddings(self._settings)
         return self._embeddings
 
+    def ensure_reranker(self) -> LocalReranker | None:
+        if not self._settings.reranker_model:
+            return None
+        if self._reranker is None:
+            self._reranker = LocalReranker(self._settings)
+        return self._reranker
+
     def ensure_index(self) -> chromadb.Collection:
         if self._collection is not None:
             return self._collection
@@ -168,24 +200,38 @@ class Mill:
         )
         return self._collection
 
+    def ensure_lexical(self) -> LexicalIndex:
+        if self._lexical is None:
+            self._lexical = LexicalIndex.from_collection(self.ensure_index())
+        return self._lexical
+
     def reset_index_handle(self) -> None:
-        """Drop the cached collection after a rebuild so the next ensure reopens it."""
+        """Drop cached collection + lexical index after a rebuild so the next ensure reopens them."""
         self._collection = None
+        self._lexical = None
 
     @property
     def embeddings(self) -> LocalEmbeddings:
         return self.ensure_embeddings()
 
     @property
+    def reranker(self) -> LocalReranker | None:
+        return self.ensure_reranker()
+
+    @property
     def collection(self) -> chromadb.Collection:
         return self.ensure_index()
+
+    @property
+    def lexical(self) -> LexicalIndex:
+        return self.ensure_lexical()
 
     @property
     def llm(self) -> OpenAI:
         return self.ensure_chat()
 
     def retrieve(self, question: str, *, k: int | None = None) -> list[dict]:
-        """Spans only — uses warmed embeddings + collection."""
+        """Spans only — uses warmed embeddings + collection + BM25 index."""
         from grain.retrieve import retrieve
 
         return retrieve(
@@ -194,6 +240,7 @@ class Mill:
             k=k,
             embeddings=self.embeddings,
             collection=self.collection,
+            lexical=self.lexical,
         )
 
     def resolve(self, ids: list[str]) -> list[dict]:

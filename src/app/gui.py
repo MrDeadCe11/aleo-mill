@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import threading
 import tkinter as tk
-from tkinter import scrolledtext
+from tkinter import messagebox, scrolledtext
 
 from app.lifecycle import open_session
+from grain.ingest import corpus_coverage, format_coverage
 from mill.runtime import WarmupReport
 from mill.session import Session
 
@@ -36,10 +37,13 @@ def main() -> None:
     entry.pack(side="left", fill="x", expand=True)
     send = tk.Button(row, text="Send")
     send.pack(side="left", padx=(8, 0))
+    rebuild_btn = tk.Button(row, text="Rebuild corpus")
+    rebuild_btn.pack(side="left", padx=(8, 0))
 
     # Disabled until warmup finishes.
     send.configure(state="disabled")
     entry.configure(state="disabled")
+    rebuild_btn.configure(state="disabled")
 
     session: Session | None = None
     ready = False
@@ -111,13 +115,18 @@ def main() -> None:
         else:
             status.set(ready_label)
 
+    def set_controls(enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        send.configure(state=state)
+        entry.configure(state=state)
+        rebuild_btn.configure(state=state)
+
     def finish(text: str) -> None:
         nonlocal busy
         busy = False
         clear_spin()
         if ready and session is not None:
-            send.configure(state="normal")
-            entry.configure(state="normal")
+            set_controls(True)
             show_idle_status()
         write("Assistant", text)
         entry.focus_set()
@@ -142,11 +151,49 @@ def main() -> None:
             return
         busy = True
         entry.delete(0, "end")
-        send.configure(state="disabled")
-        entry.configure(state="disabled")
+        set_controls(False)
         write("You", question)
         start_spin()
         threading.Thread(target=worker, args=(question,), daemon=True).start()
+
+    def rebuild_worker() -> None:
+        assert session is not None
+        try:
+            written = session.mill.ingest(rebuild=True, on_status=report)
+            settings = session.settings
+            coverage = corpus_coverage(
+                settings.raw_docs_dir,
+                settings.chroma_dir,
+                settings.collection_name,
+            )
+            chunks = len(coverage.ingested)
+            text = f"Rebuilt the corpus. Wrote {written} chunks.\n{format_coverage(coverage)}"
+            root.after(0, on_rebuild_done, text, chunks)
+        except Exception as exc:
+            root.after(0, finish, f"Error: {exc}")
+
+    def on_rebuild_done(text: str, chunks: int) -> None:
+        nonlocal ready_label
+        if session is not None:
+            ready_label = f"Ready · {session.settings.llm_model} · {chunks} chunks"
+        finish(text)
+
+    def rebuild_corpus() -> None:
+        nonlocal busy
+        if not ready or session is None or busy:
+            return
+        if not messagebox.askyesno(
+            "Rebuild corpus",
+            "Delete the current index and re-embed every PDF under data/raw?\n\n"
+            "This overwrites the existing collection.",
+            parent=root,
+        ):
+            return
+        busy = True
+        set_controls(False)
+        write("You", "Rebuild corpus")
+        start_spin()
+        threading.Thread(target=rebuild_worker, daemon=True).start()
 
     def on_boot_done(boot_session: Session, report: WarmupReport) -> None:
         nonlocal session, ready, ready_label
@@ -157,8 +204,7 @@ def main() -> None:
             chunks = report.index_count if report.index_count is not None else "?"
             ready_label = f"Ready · {model} · {chunks} chunks"
             status.set(ready_label)
-            send.configure(state="normal")
-            entry.configure(state="normal")
+            set_controls(True)
             entry.focus_set()
             if report.errors:
                 write("System", "Warmed with warnings:\n" + "\n".join(report.errors))
@@ -190,6 +236,7 @@ def main() -> None:
         root.after(0, on_boot_done, boot_session, report)
 
     send.configure(command=submit)
+    rebuild_btn.configure(command=rebuild_corpus)
     entry.bind("<Return>", submit)
     threading.Thread(target=boot, daemon=True).start()
     root.mainloop()

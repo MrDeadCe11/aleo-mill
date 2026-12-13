@@ -30,5 +30,5 @@ def load_prompts(path: Path | None = None) -> dict[str, str]:
 _PROMPTS = load_prompts()
 
 ANSWER_SYSTEM = _PROMPTS["answer"]
-JUDGE_SYSTEM = _PROMPTS["judge"]
 ASSESS_SYSTEM = _PROMPTS["assess"]
+REWRITE_SYSTEM = _PROMPTS["rewrite"]

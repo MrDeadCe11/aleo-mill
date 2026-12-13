@@ -9,6 +9,7 @@ import chromadb
 from chromadb.config import Settings as ChromaSettings
 
 from grain.embeddings import LocalEmbeddings
+from grain.lexical import LexicalIndex
 from mill.config import Settings
 
 # 1910.147 and 50-00-0. Add an equipment-tag pattern when a site doc has one.
@@ -39,11 +40,12 @@ def retrieve(
     k: int | None = None,
     embeddings: LocalEmbeddings | None = None,
     collection: chromadb.Collection | None = None,
+    lexical: LexicalIndex | None = None,
 ) -> list[dict]:
-    """Vector top-k + exact-token hits.
+    """Hybrid retrieval: vector top-k + BM25 lexical top-k + exact-token hits.
 
-    Pass warmed `embeddings` / `collection` from a Mill runtime to avoid
-    reloading the model and opening a new Chroma client per call.
+    Pass warmed `embeddings` / `collection` / `lexical` from a Mill runtime to
+    avoid reloading models or rebuilding the inverted index per call.
     """
     emb = embeddings if embeddings is not None else LocalEmbeddings(settings)
     coll = collection if collection is not None else get_collection(settings)
@@ -74,6 +76,13 @@ def retrieve(
                 "cosine": cosine,
             }
         )
+    lex = lexical if lexical is not None else LexicalIndex.from_collection(coll)
+    for hit in lex.search(question, k=n_results):
+        cid = hit["id"]
+        if cid in seen:
+            continue
+        seen.add(cid)
+        hits.append(hit)
     for token in IDENTIFIERS.findall(question):
         found = coll.get(
             where_document={"$contains": token},

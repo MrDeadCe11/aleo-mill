@@ -171,6 +171,7 @@ class RuntimeTests(unittest.TestCase):
             with (
                 patch("mill.runtime.probe_chat", return_value=probe),
                 patch("mill.runtime.LocalEmbeddings", return_value=fake_emb),
+                patch("mill.runtime.LocalReranker", return_value=object()),
                 patch("mill.runtime.chromadb.PersistentClient", return_value=fake_chroma),
             ):
                 report = mill.warmup(on_status=notes.append)
@@ -179,6 +180,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertFalse(report.ok)
             self.assertFalse(report.chat_ok)
             self.assertTrue(report.embeddings_ok)
+            self.assertTrue(report.reranker_ok)
             self.assertTrue(report.index_ok)
             self.assertEqual(report.index_count, 0)
             self.assertTrue(any("chat:" in e for e in report.errors))

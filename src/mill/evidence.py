@@ -72,20 +72,31 @@ def resolve_span(span: Span, chunks: dict[str, dict]) -> tuple[str, str]:
 
 
 def search_query(question: str, intent: str) -> str:
-    """What to embed. For a JSA draft, search the task, not the form name."""
+    """Strip conversational framing so embedder and reranker see the actual topic."""
     q = question.strip()
-    if intent != "jsa":
-        return q
-    patterns = [
-        r"(?:write|draft|create|make|put|include).{0,40}"
-        r"(?:jsa|jha|job safety analysis|job hazard analysis)\s+(?:for|about|on)\s+(.+)",
-        r"(?:jsa|jha|job safety analysis|job hazard analysis)\s+(?:for|about|on)\s+(.+)",
-        r"what should i (?:write|put|include).{0,40}(?:jsa|jha).{0,20}(?:for|about|on)\s+(.+)",
+    if intent == "jsa":
+        jsa_patterns = [
+            r"(?:write|draft|create|make|put|include).{0,40}"
+            r"(?:jsa|jha|job safety analysis|job hazard analysis)\s+(?:for|about|on)\s+(.+)",
+            r"(?:jsa|jha|job safety analysis|job hazard analysis)\s+(?:for|about|on)\s+(.+)",
+            r"what should i (?:write|put|include).{0,40}(?:jsa|jha).{0,20}(?:for|about|on)\s+(.+)",
+        ]
+        for pattern in jsa_patterns:
+            match = re.search(pattern, q, re.IGNORECASE)
+            if match:
+                return match.group(1).strip(" ?.!")
+    conversational = [
+        r"^(?:what\s+(?:info|information|docs|documents|guidance|details|stuff)\s+do\s+(?:we|you)\s+have\s+(?:about|on|for|regarding))\s+(.+)",
+        r"^(?:what\s+do\s+(?:we|you)\s+have\s+(?:about|on|for|regarding))\s+(.+)",
+        r"^(?:do\s+(?:we|you)\s+have\s+(?:anything|any\s+info|any\s+information|any\s+docs)\s+(?:about|on|for|regarding))\s+(.+)",
+        r"^(?:tell\s+me\s+(?:everything\s+)?about|find\s+(?:info|information|everything)\s+(?:about|on))\s+(.+)",
     ]
-    for pattern in patterns:
+    for pattern in conversational:
         match = re.search(pattern, q, re.IGNORECASE)
         if match:
-            return match.group(1).strip(" ?.!")
+            stripped = match.group(1).strip(" ?.!")
+            if stripped:
+                return stripped
     return q
 
 
@@ -187,32 +198,21 @@ def query_terms(query: str) -> set[str]:
 
 
 def filter_score(sid: str, store: EvidenceStore, query: str) -> float:
-    """Higher is better. Used only to shrink candidates before the judge."""
+    """Corpus-agnostic candidate score: vector similarity + lexical overlap."""
     span = store.spans[sid]
     hit = store.chunks[span.chunk_id]
     text = (hit.get("text") or "").casefold()
     source = Path(str((hit.get("metadata") or {}).get("source") or "")).name.casefold()
-    score = float(hit.get("cosine") or 0.0)
+    if hit.get("cosine") is not None:
+        score = float(hit["cosine"])
+    elif hit.get("distance") is None:
+        # Exact identifier ($contains) match has no vector distance; keep it high.
+        score = 1.0
+    else:
+        score = 0.0
     terms = query_terms(query)
     if terms:
         score += 0.55 * (sum(1 for t in terms if t in text or t in source) / len(terms))
-    # Cover / front-matter pages.
-    if len(text) < 280 and (
-        "department of labor" in text
-        or "assistant secretary" in text
-        or "table of contents" in text
-    ):
-        score -= 1.2
-    # Glossary / code tables with little task overlap.
-    if ("glossary" in text[:240] or "code definition" in text[:240] or "codes for first aid" in text[:240]) and not (
-        terms & set(re.findall(r"[a-z0-9]+", text[:400]))
-    ):
-        score -= 0.9
-    # Soft topic mismatch: blood task vs confined-space source.
-    if "blood" in terms and "confined" in source:
-        score -= 1.4
-    if "blood" in terms and "bloodborne" in source:
-        score += 0.35
     return score
 
 
@@ -224,7 +224,7 @@ def filter_candidates(
     limit: int = 6,
     min_score: float = 0.2,
 ) -> list[str]:
-    """Procedural shrink of search hits. Keep order by score, not retrieval order."""
+    """Rank candidates by score and drop anything below min_score (fail closed)."""
     if not ids:
         return []
     ranked = sorted(
@@ -232,19 +232,4 @@ def filter_candidates(
         key=lambda item: item[0],
         reverse=True,
     )
-    kept = [sid for score, sid in ranked if score >= min_score][:limit]
-    if not kept:
-        kept = [sid for _, sid in ranked[: min(2, limit)]]
-    return kept
-
-
-def format_preview(store: EvidenceStore, ids: list[str], max_chars: int = 360) -> str:
-    """Short excerpts for the judge prompt."""
-    blocks: list[str] = []
-    for sid in ids:
-        span = store.spans[sid]
-        quote, label = resolve_span(span, store.chunks)
-        if len(quote) > max_chars:
-            quote = quote[: max_chars - 1].rstrip() + "…"
-        blocks.append(f"[{sid}] source={label}\n{quote}")
-    return "\n\n".join(blocks)
+    return [sid for score, sid in ranked if score >= min_score][:limit]
