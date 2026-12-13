@@ -4,11 +4,11 @@ Follow [PLAN.md](PLAN.md) one slice at a time. **Start with a question, two fixt
 
 ## Baseline: start from what works
 
-1. **Config.** [config.py](../src/aleo_mill/config.py) resolves the local endpoint, model, and collection. Use the same settings on both sides of the comparison. For diagnostics, record model ID and counts, not the settings object (it contains the API key).
-2. **Chat.** [llm.py](../src/aleo_mill/llm.py) sends system and user messages plus a completion limit and optional thinking budget. For graph decisions, expose the final message content **and finish reason** separately. The current `visible_reply()` can return reasoning when content is empty; never parse that fallback as a decision.
-3. **Embeddings.** The three-string lockout/tagout vs. bloodborne-pathogens cosine check is already implemented: `uv run python -m aleo_mill.embeddings`. It checks ranking, not chat context length. Use the cached model used to build the collection; see [EMBEDDINGS.md](EMBEDDINGS.md).
-4. **Ingest.** [ingest.py](../src/aleo_mill/ingest.py) assigns source, **one-based physical PDF page**, and a page-local chunk ordinal. It already calls Tesseract for pages without text. Do not rebuild the collection for this workshop.
-5. **Retrieve.** [query.py](../src/aleo_mill/query.py) exposes `retrieve(settings, question)`. It returns `{id, text, metadata, distance, ...}` hits, merging vector neighbors with exact identifier matches. A search can return more than `top_k`.
+1. **Config.** [config.py](../src/mill/config.py) resolves the local endpoint, model, and collection. Use the same settings on both sides of the comparison. For diagnostics, record model ID and counts, not the settings object (it contains the API key).
+2. **Chat.** [llm.py](../src/mill/llm.py) sends system and user messages plus a completion limit and optional thinking budget. For graph decisions, expose the final message content **and finish reason** separately. The current `visible_reply()` can return reasoning when content is empty; never parse that fallback as a decision.
+3. **Embeddings.** The three-string lockout/tagout vs. bloodborne-pathogens cosine check is already implemented: `uv run python -m grain.embeddings`. It checks ranking, not chat context length. Use the cached model used to build the collection; see [EMBEDDINGS.md](EMBEDDINGS.md).
+4. **Ingest.** [ingest.py](../src/grain/ingest.py) assigns source, **one-based physical PDF page**, and a page-local chunk ordinal. It already calls Tesseract for pages without text. Do not rebuild the collection for this workshop.
+5. **Retrieve.** [query.py](../src/grain/retrieve.py) exposes `retrieve(settings, question)`. It returns `{id, text, metadata, distance, ...}` hits, merging vector neighbors with exact identifier matches. A search can return more than `top_k`.
 6. **Compare.** Use `uv run aleo-mill gui` for interactive baseline answers. For repeatable numbers, iterate [questions.jsonl](../evals/questions.jsonl); record whether `expected_source_substr` occurs in the retrieved sources and whether the two `refuse-*` questions actually refuse the site-specific request. Don't treat the presence of a filename as proof the answer is right. Prefer writing those outcomes as run records (next section) so Slice A comparisons are replayable.
 
 ## Exhaust, traces, and growing evals
@@ -60,7 +60,7 @@ Trace = ordered node names actually visited plus assess payloads. Exhaust = ever
 
 ## A1. Separate graph state from evidence
 
-When implementing, run `uv add langgraph`. Keep the existing local OpenAI client; LangGraph doesn't require switching the model backend, enabling remote tracing, or using a message-history agent. Suggested split: `graph.py` for edges, `evidence.py` for retrieval/packing, `budget.py` for model profiles, `runs.py` (or similar) for append-only exhaust. Keep `query.ask()` as the façade for [gui.py](../src/aleo_mill/gui.py)—that façade owns writing the run record.
+When implementing, run `uv add langgraph`. Keep the existing local OpenAI client; LangGraph doesn't require switching the model backend, enabling remote tracing, or using a message-history agent. Suggested split: `graph.py` for edges, `evidence.py` for retrieval/packing, `budget.py` for model profiles, `runs.py` (or similar) for append-only exhaust. Keep `mill.ask.ask()` as the façade for [gui.py](../src/app/gui.py)—that façade owns writing the run record.
 
 Start with two objects. The **turn state** travels through the graph. The **evidence store** is a local snapshot for this turn: `{chunk_id: original_hit}` plus `{short_id: span}`. Never reuse `E1` from another turn. Pass the store, settings, and status callback to node functions via injected dependencies, not via a system prompt.
 
@@ -100,7 +100,7 @@ In the router, keep explicit ingest/status commands outside the model. Route a f
 3. Give each span a short handle such as `E1`. Persist source text **outside** the graph prompt. Do not derive page numbers from the handle or from a filename the model supplies.
 
 ```python
-from aleo_mill.query import passage_label
+from grain.retrieve import passage_label
 
 def resolve_span(span, chunks):
     hit = chunks[span.chunk_id]
@@ -114,7 +114,7 @@ def resolve_span(span, chunks):
 
 ## A3. Budget the actual request
 
-Add a context profile per **deployed** model/server in [config.py](../src/aleo_mill/config.py). Use the server's configured window, not the model family's advertised maximum. Build `count_request(messages)` using the server tokenizer or the same local tokenizer **and chat template**, including system instructions, schema text, role wrappers, and assistant generation prefix. MiniLM token counts and character counts are not substitutes.
+Add a context profile per **deployed** model/server in [config.py](../src/mill/config.py). Use the server's configured window, not the model family's advertised maximum. Build `count_request(messages)` using the server tokenizer or the same local tokenizer **and chat template**, including system instructions, schema text, role wrappers, and assistant generation prefix. MiniLM token counts and character counts are not substitutes.
 
 Set `completion_reserve` from the cap actually sent to the server. If reasoning consumes that same completion allowance, count it once. Account separately for any backend-specific overhead not already counted. Count the very same request you will send.
 
@@ -218,7 +218,7 @@ def cited_bullet(sid, spans, chunks):
 
 ## C1. Import a blank site JSA and fill a copy
 
-Add local file actions in [gui.py](../src/aleo_mill/gui.py). Keep uploads and generated documents **outside `data/raw/`**; they are work material, not authorities. A site may use its own blank, or the blank in [OSHA's example worksheet](https://www.osha.gov/sites/default/files/Job_Hazard_Analysis_Worksheet.pdf). Treat sample entries and labels as layout, not site rules.
+Add local file actions in [gui.py](../src/app/gui.py). Keep uploads and generated documents **outside `data/raw/`**; they are work material, not authorities. A site may use its own blank, or the blank in [OSHA's example worksheet](https://www.osha.gov/sites/default/files/Job_Hazard_Analysis_Worksheet.pdf). Treat sample entries and labels as layout, not site rules.
 
 1. Define a shared document adapter before adding file types. A field needs its original label, stable row/field key, location, value, and extraction state. Preserve repeated header context, custom fields, and checkboxes. Keep immutable originals and key saved maps to a template version so a revised layout doesn't silently reuse old positions.
 

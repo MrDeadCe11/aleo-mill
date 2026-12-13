@@ -13,7 +13,7 @@ from pathlib import Path
 
 import yaml
 
-from aleo_mill.config import ROOT, Settings
+from mill.config import ROOT, Settings
 
 
 @dataclass(frozen=True)

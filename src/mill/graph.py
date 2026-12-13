@@ -9,13 +9,14 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from aleo_mill.budget import ContextProfile, context_profile_for, count_messages, pack
-from aleo_mill.config import Settings
-from aleo_mill.evidence import (
+from mill.budget import ContextProfile, context_profile_for, count_messages, pack
+from mill.config import Settings
+from mill.evidence import (
     EvidenceStore,
     cited_bullet,
     detect_intent,
@@ -26,8 +27,9 @@ from aleo_mill.evidence import (
     references_for,
     search_query,
 )
-from aleo_mill.llm import content_only
-from aleo_mill.prompts import ASSESS_SYSTEM, JUDGE_SYSTEM
+from mill.llm import content_only
+from mill.prompts import ASSESS_SYSTEM, JUDGE_SYSTEM
+from mill.runs import citations_from_contexts, new_run_id, stamp_for
 
 
 class Turn(TypedDict, total=False):
@@ -43,10 +45,29 @@ class Turn(TypedDict, total=False):
     decision: Literal["ready", "need_evidence", "need_user_input", "invalid"]
     clarification: str
     answer: str
+    trace: list[str]
+    retrievals: list[dict]
+    decision_path: list[dict]
 
 
 def norm(q: str) -> str:
     return " ".join(q.casefold().split())
+
+
+def push_trace(state: Turn, name: str) -> list[str]:
+    return list(state.get("trace") or []) + [name]
+
+
+def derive_outcome(final: Turn) -> str:
+    decision = final.get("decision")
+    if decision == "need_user_input":
+        return "clarify"
+    kept = list(final.get("kept") or [])
+    if decision in {"need_evidence", "invalid"}:
+        return "partial" if kept else "refuse"
+    if not kept:
+        return "refuse"
+    return "ready"
 
 
 def after_assess(s: Turn) -> str:
@@ -253,7 +274,8 @@ def run_turn(
     profile: ContextProfile | None = None,
 ):
     """Run one grounded turn. Test doubles replace retrieve/judge/assess."""
-    from aleo_mill.query import Answer, retrieve
+    from grain.retrieve import retrieve
+    from mill.ask import Answer
 
     def status(text: str) -> None:
         if on_status is not None:
@@ -273,6 +295,14 @@ def run_turn(
         if query not in tried:
             tried.append(query)
         candidates = new_ids or list(store.spans.keys())
+        retrievals = list(state.get("retrievals") or [])
+        retrievals.append(
+            {
+                "query": query,
+                "hit_ids": list(new_ids),
+                "distances": [hit.get("distance") for hit in hits],
+            }
+        )
         return {
             "query": query,
             "queries_run": tried,
@@ -280,6 +310,8 @@ def run_turn(
             "offered": [],
             "gap": state.get("gap") or "",
             "next_query": "",
+            "trace": push_trace(state, "search"),
+            "retrievals": retrievals,
         }
 
     def filter_node(state: Turn) -> dict:
@@ -287,7 +319,11 @@ def run_turn(
         raw = list(state.get("candidates") or [])
         kept = filter_candidates(raw, store, query)
         status(f"Filtered to {len(kept)} passages.")
-        return {"candidates": kept, "offered": []}
+        return {
+            "candidates": kept,
+            "offered": [],
+            "trace": push_trace(state, "filter"),
+        }
 
     def pack_node(state: Turn) -> dict:
         intent = state.get("intent") or "qa"
@@ -310,7 +346,7 @@ def run_turn(
             ]
 
         if ctx is None:
-            return {"offered": []}
+            return {"offered": [], "trace": push_trace(state, "pack")}
         try:
             offered = pack(
                 candidates,
@@ -320,13 +356,14 @@ def run_turn(
                 ctx.completion_reserve,
             )
         except ValueError:
-            return {"offered": []}
-        return {"offered": offered}
+            return {"offered": [], "trace": push_trace(state, "pack")}
+        return {"offered": offered, "trace": push_trace(state, "pack")}
 
     def judge_node(state: Turn) -> dict:
         offered = list(state.get("offered") or [])
+        trace = push_trace(state, "judge")
         if not offered:
-            return {"offered": []}
+            return {"offered": [], "trace": trace}
         status("Judging passages…")
         intent = state.get("intent") or "qa"
         gap = state.get("gap") or ""
@@ -342,27 +379,37 @@ def run_turn(
             text, finish = judge_fn(JUDGE_SYSTEM, user)
         elif assess_fn is not None:
             # Unit tests that only stub assess: keep everything filter already allowed.
-            return {"offered": offered}
+            return {"offered": offered, "trace": trace}
         else:
             text, finish = content_only(settings, JUDGE_SYSTEM, user)
         kept = parse_judge(text, finish, offered)
         if not kept:
             # Over-reject or bad JSON: keep the procedural pack so assess still runs.
             status("Judge kept 0; using filtered pack.")
-            return {"offered": offered}
+            return {"offered": offered, "trace": trace}
         status(f"Judge kept {len(kept)} passages.")
-        return {"offered": kept}
+        return {"offered": kept, "trace": trace}
 
     def assess_node(state: Turn) -> dict:
         offered = list(state.get("offered") or [])
+        trace = push_trace(state, "assess")
+        path = list(state.get("decision_path") or [])
         if not offered:
-            return {
+            decision = {
                 "decision": "invalid",
                 "kept": list(state.get("kept") or []),
                 "gap": state.get("gap") or "",
                 "next_query": "",
                 "clarification": "",
             }
+            path.append(
+                {
+                    "decision": "invalid",
+                    "gap": decision["gap"],
+                    "next_query": "",
+                }
+            )
+            return {**decision, "trace": trace, "decision_path": path}
         status("Selecting evidence…")
         intent = state.get("intent") or "qa"
         gap = state.get("gap") or ""
@@ -380,12 +427,21 @@ def run_turn(
             text, finish = content_only(settings, ASSESS_SYSTEM, user)
         parsed = parse_decision(text, finish, offered)
         kept = merge_kept(list(state.get("kept") or []), list(parsed["kept"]))
+        path.append(
+            {
+                "decision": parsed["decision"],
+                "gap": parsed["gap"],
+                "next_query": parsed["next_query"],
+            }
+        )
         return {
             "decision": parsed["decision"],
             "kept": kept,
             "gap": parsed["gap"] or state.get("gap") or "",
             "next_query": parsed["next_query"],
             "clarification": parsed["clarification"],
+            "trace": trace,
+            "decision_path": path,
         }
 
     def retry_node(state: Turn) -> dict:
@@ -395,19 +451,24 @@ def run_turn(
             "offered": [],
             "decision": "ready",
             "next_query": "",
+            "trace": push_trace(state, "retry"),
         }
 
     def clarify_node(state: Turn) -> dict:
         question_text = (state.get("clarification") or "").strip() or (
             "Which machine or location should I look up?"
         )
-        return {"answer": question_text}
+        return {
+            "answer": question_text,
+            "trace": push_trace(state, "clarify"),
+        }
 
     def render_node(state: Turn) -> dict:
         status("Writing an answer…")
         intent = state.get("intent") or "qa"
         kept = list(state.get("kept") or [])
         gap = state.get("gap") or ""
+        trace = push_trace(state, "render")
         if not kept and not state.get("offered") and store.spans:
             # No profile / empty filter: fall back to procedural top hits only.
             query = (state.get("query") or state["question"]).strip()
@@ -415,9 +476,11 @@ def run_turn(
             return {
                 "answer": render_answer(state["question"], intent, store, kept, gap),
                 "kept": kept,
+                "trace": trace,
             }
         return {
             "answer": render_answer(state["question"], intent, store, kept, gap),
+            "trace": trace,
         }
 
     graph = build_core(
@@ -444,11 +507,43 @@ def run_turn(
         "decision": "ready",
         "clarification": "",
         "answer": "",
+        "trace": [],
+        "retrievals": [],
+        "decision_path": [],
     }
     final = graph.invoke(initial)
     kept = list(final.get("kept") or [])
+    contexts = (
+        hits_for_ids(store, kept)
+        if kept
+        else hits_for_ids(store, list(store.spans.keys()))
+    )
+    outcome = derive_outcome(final)
+    run = {
+        "id": new_run_id(),
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "question": question,
+        "intent": intent,
+        "eval_id": None,
+        "trace": list(final.get("trace") or []),
+        "queries_run": list(final.get("queries_run") or []),
+        "retrievals": list(final.get("retrievals") or []),
+        "offered": list(final.get("offered") or []),
+        "kept": kept,
+        "decision_path": list(final.get("decision_path") or []),
+        "answer": (final.get("answer") or "").rstrip(),
+        "citations": citations_from_contexts(hits_for_ids(store, kept) if kept else []),
+        "outcome": outcome,
+        "prompt_tokens": [],
+        "completion_tokens": [],
+        "retrieval_count": len(final.get("queries_run") or []),
+        "stamp": stamp_for(settings),
+        "label": None,
+    }
     return Answer(
         question=question,
-        answer=(final.get("answer") or "").rstrip(),
-        contexts=hits_for_ids(store, kept) if kept else hits_for_ids(store, list(store.spans.keys())),
+        answer=run["answer"],
+        contexts=contexts,
+        outcome=outcome,
+        run=run,
     )

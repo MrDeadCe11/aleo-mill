@@ -29,8 +29,8 @@ When the user says to ingest the whole corpus, index every PDF. Do not delete th
 
 ```bash
 uv run python -c "
-from aleo_mill.config import load_settings
-from aleo_mill.ingest import ingest
+from mill.config import load_settings
+from grain.ingest import ingest
 print('chunks', ingest(load_settings()))
 "
 ```
@@ -41,8 +41,8 @@ When the user says to rebuild or re-ingest, run this from the repo root. `rebuil
 
 ```bash
 uv run python -c "
-from aleo_mill.config import load_settings
-from aleo_mill.ingest import ingest
+from mill.config import load_settings
+from grain.ingest import ingest
 print('chunks', ingest(load_settings(), rebuild=True))
 "
 ```

@@ -1,6 +1,6 @@
 """Shortcut: uv run python gui.py"""
 
-from aleo_mill.gui import main
+from app.gui import main
 
 if __name__ == "__main__":
     main()

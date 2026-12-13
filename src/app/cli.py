@@ -40,7 +40,7 @@ def retrieve_cmd(
 @app.command("gui")
 def gui_cmd() -> None:
     """Open the chat window."""
-    from aleo_mill.gui import main
+    from app.gui import main
 
     main()
 

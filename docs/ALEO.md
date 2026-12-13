@@ -127,5 +127,5 @@ Starter → Tin → Scale → Formula → Score; then Millstone / Bakelog when a
 | Item | Value |
 |---|---|
 | Folder | `~/Projects/ai-projects/aleo/mill` |
-| Package | `aleo_mill` |
+| Packages | `grain`, `mill`, `app` |
 | Console script | `aleo-mill` |

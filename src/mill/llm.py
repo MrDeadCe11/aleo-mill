@@ -8,7 +8,7 @@ Prove with a one-line ping (docs/PLAN.md step 2) before wiring RAG.
 
 from __future__ import annotations
 
-from aleo_mill.config import Settings
+from mill.config import Settings
 
 from openai import OpenAI
 

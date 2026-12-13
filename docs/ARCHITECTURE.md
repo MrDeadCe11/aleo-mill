@@ -2,45 +2,46 @@
 
 **Aleo Mill** digests a local corpus (grain → flour) and exposes a query surface. Chat GUI/CLI is the first client; later Aleo tools (Binder, Proof, …) call the same `status` / `ingest` / `retrieve` / `ask` contract in the background. Product map: [ALEO.md](ALEO.md).
 
-Safety docs under `data/raw/` are the first grain. Package: `aleo_mill` (`aleo-mill` CLI).
+Safety docs under `data/raw/` are the first grain. Packages: `grain`, `mill`, `app` (`aleo-mill` CLI).
 
 ```
 data/raw/**/*.pdf
         │
         ▼
-   [1] load + chunk          ← ingest.py
+   [1] load + chunk          ← grain/ingest.py
         │
         ▼
-   [2] embed chunks          ← embeddings.py  (local model; not the chat LLM)
+   [2] embed chunks          ← grain/embeddings.py  (local; not the chat LLM)
         │
         ▼
-   [3] vector store          ← data/processed/…  (you choose: Chroma, Qdrant, …)
+   [3] vector store          ← data/processed/…
         │
  question
         │
         ▼
-   [4] vector top-k + exact token   ← query.py  (one call, no LLM)
+   [4] vector top-k + exact token   ← grain/retrieve.py
         │
         ▼
-   [5] prompt + cite         ← query.py / graph.py
+   [5] evidence graph + cite ← mill/graph.py + mill/ask.py
         │
         ▼
-   [6] chat LLM              ← llm.py
+   [6] chat LLM              ← mill/llm.py
         │
         ▼
-     answer (+ sources)  →  chat client | Binder | Proof | …
+     answer (+ sources)  →  app | Binder | Proof | …
 ```
 
-## Components (`src/aleo_mill/`)
+## Components (`src/grain`, `src/mill`, `src/app`)
 
-| Module | Job | You decide |
-|---|---|---|
-| `config.py` | Load settings from `.env` | Required keys, defaults |
-| `embeddings.py` | Turn text → vectors on-box | Model is pinned from [EMBEDDINGS.md](EMBEDDINGS.md); batch size and device follow the machine |
-| `llm.py` | Call OpenAI-compatible chat API | Model id, timeouts, max tokens |
-| `ingest.py` | Load files → chunk → embed → persist | Chunk size/overlap; PDF library; store |
-| `query.py` | Retrieve → build prompt → answer | Prompt; refuse policy; citation format |
-| `cli.py` | `ingest` / `ask` / `retrieve` / `doctor` | CLI library or plain argparse |
+| Package / module | Job |
+|---|---|
+| `mill/config.py` | Settings from `.env` |
+| `grain/embeddings.py` | Text → vectors on-box |
+| `grain/ingest.py` | Load → chunk → embed → persist |
+| `grain/retrieve.py` | Vector top-k + exact token (no LLM) |
+| `mill/llm.py` | Local OpenAI-compatible chat |
+| `mill/graph.py` + `ask.py` | Evidence-first turn + façade / exhaust |
+| `app/cli.py`, `app/gui.py` | Headless + chat clients |
 
 ## Hard constraints (product)
 

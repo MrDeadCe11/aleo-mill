@@ -6,13 +6,44 @@ Product map: [docs/ALEO.md](docs/ALEO.md). Workshop: [docs/PLAN.md](docs/PLAN.md
 
 Safety procedures under `data/raw/` are the first proof grain, not the product ceiling.
 
-## What’s here
+## Repo layout
 
-- `data/raw/osha` + `data/raw/niosh` — public-domain seed PDFs
-- `data/raw/custom/` — drop site-shaped manuals here
-- `evals/questions.jsonl` — grounded + must-refuse prompts
-- `scripts/fetch_seed_docs.py` — re-download seed pubs if needed
-- Package `aleo_mill` under `src/aleo_mill/`
+```
+mill/
+├── src/
+│   ├── grain/          # ingest + retrieve (no LLM)
+│   │   ├── ingest.py
+│   │   ├── embeddings.py
+│   │   └── retrieve.py
+│   ├── mill/           # evidence-first ask + exhaust
+│   │   ├── config.py
+│   │   ├── llm.py
+│   │   ├── prompts.py
+│   │   ├── evidence.py
+│   │   ├── budget.py
+│   │   ├── graph.py
+│   │   ├── ask.py
+│   │   └── runs.py
+│   └── app/            # CLI + chat GUI
+│       ├── cli.py
+│       └── gui.py
+├── data/
+│   ├── raw/            # grain on disk (osha, niosh, custom/)
+│   ├── processed/      # Chroma index (gitignored)
+│   └── runs/           # stamped turn exhaust (gitignored)
+├── evals/              # seed questions (Proof grades runs later)
+├── config/             # context windows, thinking budgets
+├── docs/
+└── scripts/            # fetch seed PDFs, etc.
+```
+
+| Package | Job |
+|---|---|
+| `grain` | Load → chunk → embed → index; `retrieve` returns spans only |
+| `mill` | `ask` graph (search → filter → pack → judge → assess → render); append `data/runs/` |
+| `app` | `aleo-mill` CLI and GUI over the same contract |
+
+Installable project name is still `aleo-mill`. Sibling Aleo products live under `~/Projects/ai-projects/aleo/` as separate repos — [docs/ALEO.md](docs/ALEO.md).
 
 ## Runtime
 
@@ -32,10 +63,13 @@ uv sync
 
 ```bash
 uv run aleo-mill gui
-uv run python -m aleo_mill
+uv run python -m app
 uv run python gui.py
 ```
 
-## Layout
+## Seed data
 
-Lives at `~/Projects/ai-projects/aleo/mill` (sibling repos under `aleo/`, not a monorepo). See [docs/ALEO.md](docs/ALEO.md).
+- `data/raw/osha` + `data/raw/niosh` — public-domain seed PDFs
+- `data/raw/custom/` — drop site-shaped manuals here
+- `evals/questions.jsonl` — grounded + must-refuse prompts
+- `scripts/fetch_seed_docs.py` — re-download seed pubs if needed

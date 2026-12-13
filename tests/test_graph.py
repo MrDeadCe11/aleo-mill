@@ -5,9 +5,9 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from aleo_mill.budget import ContextProfile, pack
-from aleo_mill.config import Settings
-from aleo_mill.evidence import (
+from mill.budget import ContextProfile, pack
+from mill.config import Settings
+from mill.evidence import (
     EvidenceStore,
     Span,
     detect_intent,
@@ -15,7 +15,7 @@ from aleo_mill.evidence import (
     resolve_span,
     search_query,
 )
-from aleo_mill.graph import after_assess, parse_decision, parse_judge, run_turn
+from mill.graph import after_assess, parse_decision, parse_judge, run_turn
 
 
 def _settings() -> Settings:
@@ -201,7 +201,7 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(result.answer, "Which machine is this for?")
 
     def test_corpus_status_bypasses_graph(self):
-        from aleo_mill.query import CORPUS_STATUS
+        from mill.ask import CORPUS_STATUS
 
         self.assertTrue(CORPUS_STATUS.search("how much of the corpus is ingested?"))
 

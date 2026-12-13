@@ -1,6 +1,6 @@
 """Chat window.
 
-Start with `uv run python gui.py`, `uv run python -m aleo_mill`, or `uv run aleo-mill gui`.
+Start with `uv run python gui.py`, `uv run python -m app`, or `uv run aleo-mill gui`.
 """
 
 from __future__ import annotations
@@ -9,8 +9,8 @@ import threading
 import tkinter as tk
 from tkinter import scrolledtext
 
-from aleo_mill.config import load_settings
-from aleo_mill.query import ask
+from mill.config import load_settings
+from mill.ask import ask
 
 # One box, turning through its four corners.
 SPINNER = ("▖", "▘", "▝", "▗")
