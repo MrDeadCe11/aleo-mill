@@ -54,7 +54,7 @@ class EpubTests(unittest.TestCase):
             root = Path(tmp)
             (root / "a.pdf").write_bytes(b"%PDF")
             (root / "b.epub").write_bytes(b"PK")
-            (root / "notes.txt").write_text("ignore", encoding="utf-8")
+            (root / "notes.bin").write_bytes(b"ignore")
             found = [p.name for p in corpus_files(root)]
         self.assertEqual(found, ["a.pdf", "b.epub"])
 

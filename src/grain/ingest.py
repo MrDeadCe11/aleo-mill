@@ -12,35 +12,29 @@ Prove: chunk count > 0 and store exists on disk (docs/PLAN.md step 4).
 
 from __future__ import annotations
 
-from html.parser import HTMLParser
-import posixpath
-import re
-import shutil
-import subprocess
-import tempfile
-from urllib.parse import unquote
-import xml.etree.ElementTree as ET
-import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import chromadb
 from chromadb.config import Settings as ChromaSettings
-from pypdf import PdfReader
 
 from mill.config import Settings
 from grain.embeddings import LocalEmbeddings
+from grain.readers import (
+    SUPPORTED_EXTENSIONS,
+    read_document,
+    read_epub,
+    read_pdf,
+)
 from grain.spans import normalize_source, span_id
-
-SUPPORTED_EXTENSIONS = frozenset({".pdf", ".epub"})
 
 
 def corpus_files(
     raw_docs_dir: Path,
     paths: Sequence[str | Path] | None = None,
 ) -> list[Path]:
-    """Every supported doc (.pdf, .epub) under `raw_docs_dir`, or just `paths`."""
+    """Every supported doc under `raw_docs_dir`, or just `paths`."""
     if not paths:
         return sorted(
             path
@@ -174,217 +168,6 @@ def _stored_sources(chroma_dir: Path, collection_name: str) -> set[Path]:
         path = Path(raw)
         sources.add(path.resolve() if path.is_absolute() else (root / path).resolve())
     return sources
-
-
-def _ocr_tools_available() -> bool:
-    return shutil.which("pdftoppm") is not None and shutil.which("tesseract") is not None
-
-
-def _ocr_page(path: Path, page_number: int) -> str:
-    """Rasterize one 1-based page and read it with Tesseract."""
-    with tempfile.TemporaryDirectory() as tmp:
-        prefix = str(Path(tmp) / "page")
-        subprocess.run(
-            [
-                "pdftoppm",
-                "-f",
-                str(page_number),
-                "-l",
-                str(page_number),
-                "-png",
-                "-r",
-                "200",
-                str(path),
-                prefix,
-            ],
-            check=True,
-            capture_output=True,
-        )
-        images = sorted(Path(tmp).glob("page*.png"))
-        if not images:
-            return ""
-        result = subprocess.run(
-            ["tesseract", str(images[0]), "stdout", "-l", "eng"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return result.stdout
-
-
-def read_pdf(path: Path) -> list[dict]:
-    """Pages from one PDF. Swap this function to change the PDF library.
-
-    Each page is ``{"path", "page_number", "content"}``. ``page_number`` is 1-based.
-    Empty pages are omitted. A page with no embedded text is read with Tesseract
-    when ``pdftoppm`` and ``tesseract`` are on ``PATH``.
-    """
-    reader = PdfReader(str(path))
-    pages = []
-    ocr_available = _ocr_tools_available()
-    warned = False
-    for index, page in enumerate(reader.pages):
-        text = page.extract_text() or ""
-        page_number = index + 1
-        if not text.strip():
-            if not ocr_available:
-                if not warned:
-                    print(f"skip ocr {path}: pdftoppm or tesseract not installed")
-                    warned = True
-                continue
-            try:
-                text = _ocr_page(path, page_number)
-            except (OSError, subprocess.CalledProcessError) as exc:
-                print(f"skip ocr {path} page {page_number}: {exc}")
-                continue
-        if not text.strip():
-            continue
-        pages.append({
-            "path": normalize_source(path),
-            "page_number": page_number,
-            "content": text,
-        })
-    return pages
-
-
-_BLOCK_TAGS = frozenset(
-    {
-        "p",
-        "div",
-        "section",
-        "article",
-        "blockquote",
-        "li",
-        "tr",
-        "br",
-        "hr",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-    }
-)
-_SKIP_TAGS = frozenset({"script", "style", "head"})
-
-
-class _XHTMLTextExtractor(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self._chunks: list[str] = []
-        self._skip_depth = 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        t = tag.lower()
-        if t in _SKIP_TAGS:
-            self._skip_depth += 1
-        elif self._skip_depth == 0 and t in _BLOCK_TAGS:
-            self._chunks.append("\n\n")
-
-    def handle_endtag(self, tag: str) -> None:
-        t = tag.lower()
-        if t in _SKIP_TAGS and self._skip_depth > 0:
-            self._skip_depth -= 1
-        elif self._skip_depth == 0 and t in _BLOCK_TAGS:
-            self._chunks.append("\n\n")
-
-    def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0:
-            self._chunks.append(data)
-
-    def text(self) -> str:
-        raw = "".join(self._chunks)
-        paragraphs = [
-            re.sub(r"[ \t]+", " ", part).strip()
-            for part in re.split(r"\n{2,}", raw)
-        ]
-        return "\n\n".join(p for p in paragraphs if p)
-
-
-def _xhtml_to_text(raw: str) -> str:
-    parser = _XHTMLTextExtractor()
-    parser.feed(raw)
-    parser.close()
-    return parser.text()
-
-
-def _epub_spine_members(zf: zipfile.ZipFile) -> list[str]:
-    names = set(zf.namelist())
-    opf_path: str | None = None
-    if "META-INF/container.xml" in names:
-        try:
-            root = ET.fromstring(zf.read("META-INF/container.xml"))
-            for elem in root.iter():
-                if elem.tag.endswith("rootfile") and elem.attrib.get("full-path"):
-                    opf_path = elem.attrib["full-path"]
-                    break
-        except ET.ParseError:
-            opf_path = None
-    if opf_path is None:
-        opf_path = next((n for n in sorted(names) if n.lower().endswith(".opf")), None)
-
-    members: list[str] = []
-    if opf_path and opf_path in names:
-        try:
-            opf = ET.fromstring(zf.read(opf_path))
-            opf_dir = posixpath.dirname(opf_path)
-            manifest: dict[str, tuple[str, str]] = {}
-            for elem in opf.iter():
-                if elem.tag.endswith("item"):
-                    item_id = elem.attrib.get("id")
-                    href = elem.attrib.get("href")
-                    media = elem.attrib.get("media-type", "")
-                    if item_id and href:
-                        manifest[item_id] = (href, media)
-            for elem in opf.iter():
-                if elem.tag.endswith("itemref"):
-                    idref = elem.attrib.get("idref")
-                    if not idref or idref not in manifest:
-                        continue
-                    href, media = manifest[idref]
-                    if media and "html" not in media and "xml" not in media:
-                        continue
-                    rel = unquote(href.split("#", 1)[0])
-                    member = posixpath.normpath(posixpath.join(opf_dir, rel)).lstrip("/")
-                    if member in names and member not in members:
-                        members.append(member)
-        except ET.ParseError:
-            members = []
-
-    if not members:
-        members = sorted(
-            n for n in names if n.lower().endswith((".xhtml", ".html", ".htm"))
-        )
-    return members
-
-
-def read_epub(path: Path) -> list[dict]:
-    """Chapters from one EPUB. `page_number` is the 1-based spine chapter index."""
-    source = normalize_source(path)
-    pages: list[dict] = []
-    with zipfile.ZipFile(path, "r") as zf:
-        for chapter_num, member in enumerate(_epub_spine_members(zf), 1):
-            raw = zf.read(member).decode("utf-8", errors="replace")
-            text = _xhtml_to_text(raw)
-            if not text:
-                continue
-            pages.append({
-                "path": source,
-                "page_number": chapter_num,
-                "content": text,
-            })
-    return pages
-
-
-def read_document(path: Path) -> list[dict]:
-    """Dispatch document extraction by file extension."""
-    ext = path.suffix.lower()
-    if ext == ".pdf":
-        return read_pdf(path)
-    if ext == ".epub":
-        return read_epub(path)
-    raise ValueError(f"Unsupported document type: {path.suffix}")
 
 
 class Ingestor:

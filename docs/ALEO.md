@@ -35,7 +35,7 @@ Sibling repos under `~/Projects/ai-projects/aleo/` — **not a monorepo**.
 |---|---|---|
 | Family folder | `~/Projects/ai-projects/aleo/` | not a git root |
 | This product | `~/Projects/ai-projects/aleo/mill/` | this repo |
-| Later | `aleo/sieve/`, `aleo/binder/`, `aleo/proof/`, … | separate repos when started |
+| Later | `aleo/sieve/`, `aleo/binder/`, `aleo/proof/`, `aleo/patristic/` (or similar), … | separate repos when started |
 
 Extract **Millstone** (shared runtime/client) only when two tools need weekly lockstep shared types, or a third repo would copy the same plumbing.
 
@@ -48,7 +48,7 @@ Extract **Millstone** (shared runtime/client) only when two tools need weekly lo
 | `retrieve(question, k)` | Spans only, no LLM |
 | `ask(question)` | Evidence-first graph → cited answer or refuse |
 
-**Flour shapes:** `Span` (id, source, page, text, score); `Answer` (question, text, outcome in `ready|partial|refuse|clarify`, citations, contexts); append-only exhaust under `data/runs/YYYYMMDD.jsonl` stamped with `retrieval_backend`, `embedding_model`, `llm_model`.
+**Flour shapes:** `Span` (id, source, page, text, score; optional `bbox`, `alts`, `quality` after OCR-aware Slice C); `Answer` (question, text, outcome in `ready|partial|refuse|clarify`, citations, contexts); append-only exhaust under `data/runs/YYYYMMDD.jsonl` stamped with `retrieval_backend`, `embedding_model`, `llm_model`.
 
 **Execution stages**
 
@@ -86,17 +86,20 @@ Background callers get the same refuse and citation rules as chat. Mill never in
 |---|---|
 | Measurement loop / exhaust | Mill hooks → **Proof** |
 | Slice A — cited Q&A, bounded second search, budget | **Mill** core |
+| Slice C — OCR alts, OCR-aware fuzzy, page boxes, quality flags, **English form handwriting** | **Mill** core (generic flour; required for JSA uploads) |
+| Plugin seams — reader, OCR/HTR, embedder, vector store, lexical/fuzzy, needles, rerank | **Mill** core (defaults in-tree; packs register) |
 | Slice B — JSA outline / procedure Q&A | **Mill** (first grain) |
-| Slice C — site JSA templates + review | **Binder** (consumes Mill) |
-| Slice D — gated weather | Optional external tool; observation ≠ rule (pattern for **Scale**) |
+| Site JSA templates + review (was plan Slice C) | **Binder** (consumes Mill) |
+| Gated weather (was plan Slice D) | Optional external tool; observation ≠ rule (pattern for **Scale**) |
+| Greek HTR / patristic pack (future) | Sibling under `aleo/` — registers HTR/normalizer plugins; not Mill core |
 
 ## Roadmap
 
 ### Phase 1 — Mill (this repo)
 
-Finish Slice A (exhaust + Retriever stamp; `embeddings` default, `pageindex` later). Wire CLI for headless use. Finish Slice B on the safety corpus. GUI remains the first interactive client over the same `ask()` contract.
+Finish Slice A (exhaust + Retriever stamp; `embeddings` default, `pageindex` later). Wire CLI for headless use. Ship Slice C (OCR alternatives, OCR-aware fuzzy, page boxes, honest quality flags, **English form-handwriting OCR/HTR**) and expose plugin seams for reader / OCR-HTR / embedder / vector store / lexical / needles / rerank (built-in defaults; external packs register). Finish Slice B on the safety corpus. GUI remains the first interactive client over the same `ask()` contract.
 
-**Done when:** point at a corpus; chat or headless `ask` returns cited answers or a clean refuse; every turn writes a stamped run record.
+**Done when:** point at a corpus; chat or headless `ask` returns cited answers or a clean refuse; every turn writes a stamped run record; scanned grain (including filled English forms) can be retrieved via alts/boxes/quality/handwriting without a domain plugin; a stage can be swapped without forking Mill.
 
 ### Phase 2 — Sieve (`aleo/sieve`)
 
@@ -113,6 +116,17 @@ Score runs by backend/model stamp; explicit offline promotion into `evals/`. Sta
 ### Later
 
 Starter → Tin → Scale → Formula → Score; then Millstone / Bakelog when a second tool would otherwise duplicate runtime or audit.
+
+**English form handwriting (current Mill stack):** part of Slice C / OCR-HTR defaults — local engine for filled JSA and site-form scans (blanks + print), with boxes and blank-vs-unreadable quality. Required for Binder upload analysis; not deferred.
+
+**Greek HTR / patristic (future sibling):** after Mill plugin seams + Slice C — a pack that trains/runs Greek manuscript (or print) HTR, normalizes polytonic text, supplies a Greek confusion table, and optionally a facsimile viewer. Registers into Mill’s OCR/HTR slots; Mill stays language-agnostic. Independent of Binder/JSA English handwriting. No public MiDRASH twin for Greek MSS yet.
+
+Open resources (detail + table in [PLAN.md](PLAN.md) Greek handoff):
+
+- **Train print OCR:** Patrologia Graeca OCR GT — [Zenodo](https://zenodo.org/records/20008699) (CC BY 4.0), [GitHub](https://github.com/calfa-co/Patrologia-Graeca).
+- **Mill grain (print / editions):** PG OCRized texts — [Zenodo](https://zenodo.org/records/15780625), [gregoriproject.com](https://gregoriproject.com); PTA XML — [pta.bbaw.de](https://pta.bbaw.de/en/project/data).
+- **Train manuscript HTR:** [PTA/GreekHTR](https://github.com/PatristicTextArchive/GreekHTR); Palatine Anthology GT ([HTR-United](https://htr-united.github.io/share.html?id=548220461), [Zenodo model](https://zenodo.org/records/10932742)); [NOMIKOS](https://huggingface.co/datasets/nomikos-project/greek-manuscript-htr); [Vat.gr / Phil.gr GT](https://zenodo.org/records/19425687). Prefer + own line transcripts. Check IIIF/image rights separately from annotation licenses.
+- **Not training corpora:** Pinakes (catalog); TLG (licensed).
 
 ## Sticky constraints
 
