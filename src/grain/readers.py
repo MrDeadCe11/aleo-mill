@@ -81,8 +81,51 @@ def _ocr_page(path: Path, page_number: int) -> str:
         return _tesseract_file(images[0])
 
 
+def _page_image_count(page: object) -> int:
+    try:
+        images = getattr(page, "images", None)
+        if images is not None:
+            return len(list(images))
+    except Exception:
+        pass
+    try:
+        resources = page["/Resources"].get_object()  # type: ignore[index]
+        xobject = resources.get("/XObject")
+        if xobject is None:
+            return 0
+        xobject = xobject.get_object()
+        return sum(
+            1
+            for key in xobject
+            if xobject[key].get_object().get("/Subtype") == "/Image"
+        )
+    except Exception:
+        return 0
+
+
+def _page_needs_ocr(page: object, text: str) -> bool:
+    """True for blank pages and mixed native+image pages with thin text."""
+    stripped = text.strip()
+    if not stripped:
+        return True
+    images = _page_image_count(page)
+    if images <= 0:
+        return False
+    # Embedded images with little extractable text → rasterize + OCR.
+    if len(stripped) < 120:
+        return True
+    try:
+        box = page.mediabox  # type: ignore[attr-defined]
+        area = float(box.width) * float(box.height)
+        if area > 0 and (len(stripped) / area) < 0.00035:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def read_pdf(path: Path) -> list[dict]:
-    """Pages from one PDF. Falls back to Tesseract OCR for image-only pages."""
+    """Pages from one PDF. OCR blank pages and mixed native+image pages."""
     reader = PdfReader(str(path))
     source = normalize_source(path)
     pages = []
@@ -91,17 +134,26 @@ def read_pdf(path: Path) -> list[dict]:
     for index, page in enumerate(reader.pages):
         text = page.extract_text() or ""
         page_number = index + 1
-        if not text.strip():
+        if _page_needs_ocr(page, text):
             if not ocr_available:
-                if not warned:
-                    print(f"skip ocr {path}: pdftoppm or tesseract not installed")
-                    warned = True
-                continue
-            try:
-                text = _ocr_page(path, page_number)
-            except (OSError, subprocess.CalledProcessError) as exc:
-                print(f"skip ocr {path} page {page_number}: {exc}")
-                continue
+                if not text.strip():
+                    if not warned:
+                        print(f"skip ocr {path}: pdftoppm or tesseract not installed")
+                        warned = True
+                    continue
+                # Keep thin native text when OCR tools are missing.
+            else:
+                try:
+                    ocr_text = _ocr_page(path, page_number)
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    print(f"skip ocr {path} page {page_number}: {exc}")
+                    ocr_text = ""
+                if ocr_text.strip():
+                    # Prefer OCR when native extract was empty/thin on image pages.
+                    if not text.strip() or len(ocr_text.strip()) >= len(text.strip()):
+                        text = ocr_text
+                    else:
+                        text = f"{text.rstrip()}\n\n{ocr_text.strip()}"
         if not text.strip():
             continue
         pages.append({
@@ -259,12 +311,23 @@ def read_epub(path: Path) -> list[dict]:
     return pages
 
 
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
 def _xml_text(elem: ET.Element, text_tag_suffix: str) -> str:
-    parts = [
-        node.text
-        for node in elem.iter()
-        if node.tag.endswith(text_tag_suffix) and node.text
-    ]
+    """Collect text nodes, skipping tracked deletions (`w:del` / `w:moveFrom`)."""
+    parts: list[str] = []
+
+    def walk(node: ET.Element) -> None:
+        if _local_tag(node.tag) in {"del", "moveFrom"}:
+            return
+        if node.tag.endswith(text_tag_suffix) and node.text:
+            parts.append(node.text)
+        for child in node:
+            walk(child)
+
+    walk(elem)
     return "".join(parts).strip()
 
 
@@ -278,19 +341,19 @@ def read_docx(path: Path) -> list[dict]:
         root = ET.fromstring(zf.read("word/document.xml"))
         body = next((el for el in root if el.tag.endswith("}body") or el.tag == "body"), root)
         for child in body:
-            tag = child.tag.rsplit("}", 1)[-1]
+            tag = _local_tag(child.tag)
             if tag == "p":
                 line = _xml_text(child, "}t")
                 if line:
                     blocks.append(line)
             elif tag == "tbl":
                 for row in child:
-                    if row.tag.rsplit("}", 1)[-1] != "tr":
+                    if _local_tag(row.tag) != "tr":
                         continue
                     cells = [
                         _xml_text(cell, "}t")
                         for cell in row
-                        if cell.tag.rsplit("}", 1)[-1] == "tc"
+                        if _local_tag(cell.tag) == "tc"
                     ]
                     row_text = " | ".join(c for c in cells if c)
                     if row_text:

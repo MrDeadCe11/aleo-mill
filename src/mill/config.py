@@ -21,6 +21,7 @@ DEFAULT_OPENAI_BASE_URL = "http://127.0.0.1:8888/v1"
 DEFAULT_RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 DEFAULT_STORE_BACKEND = "lance"
 VALID_STORE_BACKENDS = frozenset({"lance"})
+DEFAULT_INGEST_BATCH_SIZE = 128
 # Short list for optional discovery — never a 10k–65k port scan.
 COMMON_CHAT_PORTS = (8888, 8000, 8080, 11434, 1234, 5000)
 
@@ -49,6 +50,9 @@ class Settings:
     llm_stages: tuple[str, ...] = ()  # opt-in: "rewrite", "assess"
     store_backend: str = DEFAULT_STORE_BACKEND  # registered in grain.store.open_store
     lance_dir: Path = ROOT / "data" / "processed" / "lance"
+    ingest_batch_size: int = DEFAULT_INGEST_BATCH_SIZE
+    retrieve_max_per_source: int = 3  # 0 disables per-source diversity cap
+    ingest_max_file_bytes: int = 0  # 0 = no cap; else fail oversized files explicitly
 
     @property
     def store_dir(self) -> Path:
@@ -329,6 +333,16 @@ def load_settings(*, dotenv_path: Path | None = None) -> Settings:
         min_cosine=float(os.getenv("MIN_COSINE", "0.25")),
         chunk_size=int(os.getenv("CHUNK_SIZE", "800")),
         chunk_overlap=int(os.getenv("CHUNK_OVERLAP", "120")),
+        ingest_batch_size=max(
+            1,
+            min(1024, int(os.getenv("INGEST_BATCH_SIZE", str(DEFAULT_INGEST_BATCH_SIZE)))),
+        ),
+        retrieve_max_per_source=max(
+            0, int(os.getenv("RETRIEVE_MAX_PER_SOURCE", "3"))
+        ),
+        ingest_max_file_bytes=max(
+            0, int(os.getenv("INGEST_MAX_FILE_BYTES", "0"))
+        ),
         llm_temperature=float(os.getenv("LLM_TEMPERATURE", "0.1")),
         llm_max_tokens=int(os.getenv("LLM_MAX_TOKENS", "512")),
         llm_thinking_budget=thinking_budget_for(llm_model),

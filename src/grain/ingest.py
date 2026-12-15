@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from grain.embeddings import LocalEmbeddings
+from grain.hygiene import (
+    infer_role,
+    is_hidden_or_lockfile,
+    normalize_text,
+    resolve_under_root,
+    strip_running_headers_footers,
+)
+from grain.needle_review import load_needle_policy, needles_for_chunk_dicts
 from grain.readers import (
     SUPPORTED_EXTENSIONS,
     read_document,
@@ -14,21 +25,48 @@ from grain.readers import (
     read_pdf,
 )
 from grain.spans import normalize_source, span_id
-from grain.store import SpanStore, open_store
+from grain.store import (
+    MANIFEST_STATUS_DUPLICATE,
+    MANIFEST_STATUS_FAILED,
+    MANIFEST_STATUS_OK,
+    FileManifest,
+    SpanStore,
+    open_store,
+)
 from mill.config import Settings
+from mill.stamp import index_stamp_for
+
+
+class StampMismatchError(RuntimeError):
+    """Index stamp does not match current settings; ingest requires `--rebuild`."""
+
+
+def _accept_corpus_path(path: Path, raw_docs_dir: Path) -> Path | None:
+    if not path.is_file():
+        return None
+    if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        return None
+    if is_hidden_or_lockfile(path, root=raw_docs_dir):
+        return None
+    return resolve_under_root(path, raw_docs_dir)
 
 
 def corpus_files(
     raw_docs_dir: Path,
     paths: Sequence[str | Path] | None = None,
 ) -> list[Path]:
-    """Every supported doc under `raw_docs_dir`, or just `paths`."""
+    """Every supported doc under `raw_docs_dir`, or just `paths`.
+
+    Skips hidden paths, Office lockfiles, and symlinks that resolve outside the corpus root.
+    """
+    root = raw_docs_dir.resolve()
     if not paths:
-        return sorted(
-            path
-            for path in raw_docs_dir.glob("**/*")
-            if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS
-        )
+        found: list[Path] = []
+        for path in raw_docs_dir.glob("**/*"):
+            accepted = _accept_corpus_path(path, root)
+            if accepted is not None:
+                found.append(accepted)
+        return sorted(set(found))
     files: list[Path] = []
     for raw in paths:
         path = Path(raw)
@@ -36,7 +74,10 @@ def corpus_files(
         match = next((candidate for candidate in candidates if candidate.is_file()), None)
         if match is None:
             raise FileNotFoundError(raw)
-        files.append(match)
+        accepted = _accept_corpus_path(match, root)
+        if accepted is None:
+            raise FileNotFoundError(f"refusing path outside corpus or locked/hidden: {raw}")
+        files.append(accepted)
     return files
 
 
@@ -46,6 +87,8 @@ class CorpusCoverage:
     ingested: list[Path]
     missing: list[Path]
     extra: list[Path]
+    failed: list[Path]
+    duplicates: list[Path]
 
 
 def corpus_coverage(
@@ -53,16 +96,46 @@ def corpus_coverage(
     *,
     store: SpanStore | None = None,
 ) -> CorpusCoverage:
-    """Files on disk compared with `source` paths stored in the active index."""
+    """Files on disk compared with the files manifest (O(files), not O(chunks))."""
     corpus = sorted(path.resolve() for path in corpus_files(raw_docs_dir))
-    stored = store.list_sources() if store is not None else set()
     corpus_set = set(corpus)
-    ingested = sorted(corpus_set & stored)
+    if store is None:
+        return CorpusCoverage(
+            corpus=corpus,
+            ingested=[],
+            missing=corpus,
+            extra=[],
+            failed=[],
+            duplicates=[],
+        )
+
+    ok: set[Path] = set()
+    failed: set[Path] = set()
+    duplicates: set[Path] = set()
+    known: set[Path] = set()
+    for entry in store.list_manifest():
+        path = Path(entry.source).resolve()
+        known.add(path)
+        if entry.status == MANIFEST_STATUS_OK:
+            ok.add(path)
+        elif entry.status == MANIFEST_STATUS_FAILED:
+            failed.add(path)
+        elif entry.status == MANIFEST_STATUS_DUPLICATE:
+            duplicates.add(path)
+
+    # Indexes written before the files table: fall back to span sources.
+    if not known:
+        known = store.list_sources()
+        ok = set(known)
+
+    covered = ok | duplicates
     return CorpusCoverage(
         corpus=corpus,
-        ingested=ingested,
-        missing=sorted(corpus_set - stored),
-        extra=sorted(stored - corpus_set),
+        ingested=sorted(corpus_set & covered),
+        missing=sorted(corpus_set - covered - failed),
+        extra=sorted(known - corpus_set),
+        failed=sorted(corpus_set & failed),
+        duplicates=sorted(corpus_set & duplicates),
     )
 
 
@@ -83,7 +156,12 @@ def format_coverage(coverage: CorpusCoverage) -> str:
     if coverage.missing:
         lines.append(f"{len(coverage.missing)} have not been ingested.")
     else:
-        lines.append("Every corpus file has at least one stored chunk.")
+        lines.append("Every corpus file has at least one stored chunk or duplicate marker.")
+    if coverage.failed:
+        lines.append(f"{len(coverage.failed)} failed:")
+        lines.extend(f"- {_display_path(path)}" for path in coverage.failed[:12])
+    if coverage.duplicates:
+        lines.append(f"{len(coverage.duplicates)} exact duplicates of another indexed file.")
     if coverage.ingested:
         lines.append("Ingested:")
         lines.extend(f"- {_display_path(path)}" for path in coverage.ingested)
@@ -94,6 +172,20 @@ def format_coverage(coverage: CorpusCoverage) -> str:
         lines.append("Indexed paths no longer in the corpus:")
         lines.extend(f"- {_display_path(path)}" for path in coverage.extra)
     return "\n".join(lines)
+
+
+def file_fingerprint(path: Path) -> tuple[str, float, int]:
+    """Return `(sha256_hex, mtime, size)` for a corpus file."""
+    resolved = path.resolve()
+    digest = hashlib.sha256()
+    with resolved.open("rb") as fh:
+        while True:
+            block = fh.read(1024 * 1024)
+            if not block:
+                break
+            digest.update(block)
+    stat = resolved.stat()
+    return digest.hexdigest(), float(stat.st_mtime), int(stat.st_size)
 
 
 def pack_blocks(blocks: list[str], size: int, overlap: int) -> list[str]:
@@ -168,20 +260,14 @@ class Ingestor:
         self.store: SpanStore = (
             store if store is not None else open_store(settings)
         )
-
-    def load_documents(self) -> list[dict]:
-        documents = []
-        for file in corpus_files(self.settings.raw_docs_dir, self.paths):
-            try:
-                documents.extend(self.reader(file))
-            except Exception as exc:
-                print(f"skip {file}: {exc}")
-                continue
-        return documents
+        self._stamp = json.dumps(
+            index_stamp_for(settings), sort_keys=True, default=str
+        )
+        self._needle_policy = None
 
     def chunk_page(self, page: dict) -> list[dict] | None:
         """Pack the page into windows. None means a line never landed in a chunk."""
-        content = page["content"]
+        content = normalize_text(str(page.get("content") or ""))
         blocks = [block.strip() for block in content.split("\n\n") if block.strip()]
         texts = pack_blocks(
             blocks, self.settings.chunk_size, self.settings.chunk_overlap
@@ -203,13 +289,14 @@ class Ingestor:
                 "page_number": page["page_number"],
                 "ordinal": ordinal,
                 "chunk": text,
+                "role": infer_role(text),
                 "id": span_id(source, page["page_number"], ordinal, text),
             }
             for ordinal, text in enumerate(texts)
         ]
 
     def upsert(self, chunks: list[dict]) -> int:
-        """Embed and write chunks. Skip ids already present (dedup)."""
+        """Embed and write chunks in fixed batches. Skip ids already present (dedup)."""
         if not chunks:
             return 0
         ids = [chunk["id"] for chunk in chunks]
@@ -217,8 +304,15 @@ class Ingestor:
         fresh = [chunk for chunk in chunks if chunk["id"] not in existing]
         if not fresh:
             return 0
-        vectors = self.embeddings.embed_documents([chunk["chunk"] for chunk in fresh])
-        return self.store.upsert(fresh, vectors)
+        batch_size = max(1, int(self.settings.ingest_batch_size))
+        written = 0
+        for start in range(0, len(fresh), batch_size):
+            batch = fresh[start : start + batch_size]
+            vectors = self.embeddings.embed_documents(
+                [chunk["chunk"] for chunk in batch]
+            )
+            written += self.store.upsert(batch, vectors)
+        return written
 
     def sync_file(self, chunks: list[dict]) -> int:
         """Drop orphaned ids for this source, then upsert only new hashed ids."""
@@ -229,7 +323,111 @@ class Ingestor:
         orphans = [cid for cid in self.store.ids_for_source(source) if cid not in new_ids]
         if orphans:
             self.store.delete_ids(orphans)
-        return self.upsert(chunks)
+        written = self.upsert(chunks)
+        self._refresh_needles(chunks)
+        return written
+
+    def _needle_policy_cached(self):
+        """Load discover/override policy once per ingest run."""
+        if self._needle_policy is None:
+            self._needle_policy = load_needle_policy(self.settings)
+        return self._needle_policy
+
+    def _refresh_needles(self, chunks: list[dict]) -> None:
+        """Replace needles for this source using the same builder as `needles apply`."""
+        if not chunks:
+            return
+        source = str(chunks[0]["path"])
+        self.store.delete_needles_for_source(source)
+        self.store.upsert_needles(
+            needles_for_chunk_dicts(chunks, self._needle_policy_cached())
+        )
+
+    def _duplicate_still_valid(self, entry: FileManifest, sha256: str) -> bool:
+        """True when a duplicate row still points at an ok canonical with the same hash."""
+        if entry.status != MANIFEST_STATUS_DUPLICATE:
+            return False
+        if not entry.duplicate_of:
+            return False
+        canonical = self.store.get_manifest(entry.duplicate_of)
+        return (
+            canonical is not None
+            and canonical.status == MANIFEST_STATUS_OK
+            and canonical.sha256 == sha256
+            and canonical.sha256 == entry.sha256
+        )
+
+    def _require_matching_stamp(self) -> None:
+        """Refuse to mutate an existing index when settings stamp drifted."""
+        if self.store.count() <= 0:
+            return
+        existing = self.store.read_stamp()
+        if existing == self._stamp:
+            return
+        if existing is None:
+            raise StampMismatchError(
+                "Index has no stamp; re-run with --rebuild to re-embed and stamp."
+            )
+        raise StampMismatchError(
+            "Index stamp does not match current settings "
+            f"(index stamp differs). Re-run with --rebuild."
+        )
+
+    def _clear_source_content(self, source: str) -> None:
+        """Drop spans + needles for a source (used before failed/duplicate markers)."""
+        prior = self.store.ids_for_source(source)
+        if prior:
+            self.store.delete_ids(prior)
+        self.store.delete_needles_for_source(source)
+
+    def _write_manifest(
+        self,
+        *,
+        source: str,
+        sha256: str,
+        mtime: float,
+        size: int,
+        status: str,
+        chunk_count: int = 0,
+        duplicate_of: str = "",
+        error: str = "",
+        doc_date: str = "",
+    ) -> None:
+        self.store.upsert_manifest(
+            FileManifest(
+                source=source,
+                sha256=sha256,
+                mtime=mtime,
+                size=size,
+                chunk_count=chunk_count,
+                doc_date=doc_date,
+                status=status,
+                duplicate_of=duplicate_of,
+                stamp=self._stamp,
+                error=error,
+            )
+        )
+
+    def _mark_failed(
+        self,
+        *,
+        source: str,
+        sha256: str,
+        mtime: float,
+        size: int,
+        error: str,
+        label: str,
+    ) -> None:
+        print(f"skip {label}: {error}")
+        self._clear_source_content(source)
+        self._write_manifest(
+            source=source,
+            sha256=sha256,
+            mtime=mtime,
+            size=size,
+            status=MANIFEST_STATUS_FAILED,
+            error=error,
+        )
 
     def run(
         self,
@@ -237,30 +435,132 @@ class Ingestor:
         on_status: Callable[[str], None] | None = None,
     ) -> int:
         files = corpus_files(self.settings.raw_docs_dir, self.paths)
+        self._needle_policy = None
         if rebuild:
             self.store.rebuild()
+        else:
+            self._require_matching_stamp()
         written = 0
         for index, file in enumerate(files, 1):
             if on_status is not None:
                 on_status(f"Ingesting {index} of {len(files)}: {file.name}")
+            source = normalize_source(file)
             try:
-                pages = self.reader(
-                    file.resolve() if hasattr(file, "resolve") else file
-                )
+                sha256, mtime, size = file_fingerprint(file)
             except Exception as exc:
-                print(f"skip {file}: {exc}")
+                self._mark_failed(
+                    source=source,
+                    sha256="",
+                    mtime=0.0,
+                    size=0,
+                    error=f"fingerprint: {exc}",
+                    label=str(file),
+                )
                 continue
+
+            max_bytes = int(getattr(self.settings, "ingest_max_file_bytes", 0) or 0)
+            if max_bytes > 0 and size > max_bytes:
+                self._mark_failed(
+                    source=source,
+                    sha256=sha256,
+                    mtime=mtime,
+                    size=size,
+                    error=f"file too large: {size} bytes > {max_bytes}",
+                    label=str(file),
+                )
+                continue
+
+            existing = self.store.get_manifest(source)
+            # Skip unchanged ok / still-valid duplicates. Failed rows always retry.
+            if (
+                existing is not None
+                and existing.sha256 == sha256
+                and existing.stamp == self._stamp
+            ):
+                if existing.status == MANIFEST_STATUS_OK:
+                    continue
+                if existing.status == MANIFEST_STATUS_DUPLICATE and self._duplicate_still_valid(
+                    existing, sha256
+                ):
+                    continue
+
+            canonical = self.store.find_manifest_by_sha256(sha256)
+            if canonical is not None and canonical.source != source:
+                self._clear_source_content(source)
+                self._write_manifest(
+                    source=source,
+                    sha256=sha256,
+                    mtime=mtime,
+                    size=size,
+                    status=MANIFEST_STATUS_DUPLICATE,
+                    duplicate_of=canonical.source,
+                    doc_date=datetime.fromtimestamp(mtime, tz=timezone.utc).date().isoformat(),
+                )
+                continue
+
+            try:
+                pages = self.reader(Path(source))
+            except Exception as exc:
+                self._mark_failed(
+                    source=source,
+                    sha256=sha256,
+                    mtime=mtime,
+                    size=size,
+                    error=f"read: {exc}",
+                    label=str(file),
+                )
+                continue
+
+            pages = strip_running_headers_footers(pages)
             packaged: list[dict] = []
+            packaging_failed = False
             for page in pages:
+                if not str(page.get("content") or "").strip():
+                    continue
                 chunks = self.chunk_page(page)
                 if chunks is None:
+                    packaging_failed = True
                     packaged = []
                     break
                 packaged.extend(chunks)
-            if not packaged:
+            if packaging_failed:
+                self._mark_failed(
+                    source=source,
+                    sha256=sha256,
+                    mtime=mtime,
+                    size=size,
+                    error="chunk packaging dropped lines",
+                    label=str(file),
+                )
                 continue
-            written += self.sync_file(packaged)
+
+            try:
+                wrote = self.sync_file(packaged) if packaged else 0
+                if not packaged:
+                    self._clear_source_content(source)
+                written += wrote
+            except Exception as exc:
+                self._mark_failed(
+                    source=source,
+                    sha256=sha256,
+                    mtime=mtime,
+                    size=size,
+                    error=f"upsert: {exc}",
+                    label=str(file),
+                )
+                continue
+
+            self._write_manifest(
+                source=source,
+                sha256=sha256,
+                mtime=mtime,
+                size=size,
+                status=MANIFEST_STATUS_OK,
+                chunk_count=len(packaged),
+                doc_date=datetime.fromtimestamp(mtime, tz=timezone.utc).date().isoformat(),
+            )
         self.store.finalize_ingest()
+        self.store.write_stamp(self._stamp)
         return written
 
 

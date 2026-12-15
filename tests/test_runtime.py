@@ -132,7 +132,7 @@ class RuntimeTests(unittest.TestCase):
                 }
             ]
             fake_store.lexical_search.return_value = []
-            fake_store.exact_search.return_value = []
+            fake_store.needle_search.return_value = []
             mill._embeddings = fake_emb
             mill._store = fake_store
 

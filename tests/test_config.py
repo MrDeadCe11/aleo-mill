@@ -29,6 +29,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.llm_model, "auto")
         self.assertEqual(settings.collection_name, "corpus")
         self.assertEqual(settings.store_backend, "lance")
+        self.assertEqual(settings.ingest_batch_size, 128)
         self.assertEqual(settings.top_k, 10)
 
     def test_load_settings_invalid_store_backend_raises(self):

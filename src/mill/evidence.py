@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from grain.hygiene import infer_role, role_penalty, tokenize
+
 
 @dataclass(frozen=True)
 class Span:
@@ -163,57 +165,44 @@ def hits_for_ids(store: EvidenceStore, ids: list[str]) -> list[dict]:
     return out
 
 
-_STOP = {
-    "a",
-    "an",
-    "the",
-    "and",
-    "or",
-    "for",
-    "to",
-    "of",
-    "in",
-    "on",
-    "my",
-    "our",
-    "what",
-    "should",
-    "write",
-    "about",
-    "with",
-    "from",
-    "this",
-    "that",
-    "jsa",
-    "jha",
-}
+# Extra query-only stops beyond grain.hygiene's shared list.
+_QUERY_STOP = frozenset({"should", "write", "about", "jsa", "jha"})
 
 
 def query_terms(query: str) -> set[str]:
     return {
         token
-        for token in re.findall(r"[a-z0-9]+", query.casefold())
-        if len(token) > 2 and token not in _STOP
+        for token in tokenize(query)
+        if len(token) > 2 and token not in _QUERY_STOP
     }
 
 
 def filter_score(sid: str, store: EvidenceStore, query: str) -> float:
-    """Corpus-agnostic candidate score: vector similarity + lexical overlap."""
+    """Corpus-agnostic candidate score: vector similarity + lexical overlap + role."""
     span = store.spans[sid]
     hit = store.chunks[span.chunk_id]
-    text = (hit.get("text") or "").casefold()
-    source = Path(str((hit.get("metadata") or {}).get("source") or "")).name.casefold()
-    if hit.get("cosine") is not None:
+    text = hit.get("text") or ""
+    text_cf = text.casefold()
+    meta = hit.get("metadata") or {}
+    source = Path(str(meta.get("source") or "")).name.casefold()
+    if hit.get("needle") or (
+        hit.get("distance") is None and hit.get("cosine") is None
+    ):
+        # Exact needle / identifier match: keep high regardless of vector rank.
+        score = 1.0
+    elif hit.get("cosine") is not None:
         score = float(hit["cosine"])
     elif hit.get("distance") is None:
-        # Exact identifier ($contains) match has no vector distance; keep it high.
         score = 1.0
     else:
         score = 0.0
     terms = query_terms(query)
     if terms:
-        score += 0.55 * (sum(1 for t in terms if t in text or t in source) / len(terms))
-    return score
+        score += 0.55 * (
+            sum(1 for t in terms if t in text_cf or t in source) / len(terms)
+        )
+    role = str(meta.get("role") or "") or infer_role(text)
+    return score * role_penalty(role)
 
 
 def filter_candidates(

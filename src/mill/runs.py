@@ -12,23 +12,22 @@ from typing import Any
 from uuid import uuid4
 
 from mill.config import ROOT, Settings
+from mill.stamp import index_stamp_for, stamp_for
 
 RUNS_DIR = ROOT / "data" / "runs"
+
+__all__ = [
+    "RUNS_DIR",
+    "append_run",
+    "citations_from_contexts",
+    "index_stamp_for",
+    "new_run_id",
+    "stamp_for",
+]
 
 
 def new_run_id() -> str:
     return str(uuid4())
-
-
-def stamp_for(settings: Settings) -> dict[str, Any]:
-    return {
-        "store_backend": settings.store_backend,
-        "retrieval_backend": "embeddings",
-        "embedding_model": settings.embedding_model,
-        "reranker_model": settings.reranker_model,
-        "llm_stages": list(settings.llm_stages),
-        "llm_model": settings.llm_model if settings.llm_stages else None,
-    }
 
 
 def citations_from_contexts(contexts: list[dict]) -> list[dict[str, Any]]:

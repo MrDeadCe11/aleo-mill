@@ -3,6 +3,7 @@
   aleo-mill doctor [--chat] [--discover]
   aleo-mill status [--json]
   aleo-mill ingest [--rebuild]
+  aleo-mill needles discover|apply
   aleo-mill query "…" [--k N] [--top-n N] [--full] [--llm-stages S] [--json]
   aleo-mill retrieve "…" [--k N] [--full] [--json]
   aleo-mill resolve ID [ID…] [--json]
@@ -55,6 +56,14 @@ def doctor(
     )
     typer.echo(f"embeddings: {settings.embedding_model}")
     typer.echo(f"reranker: {settings.reranker_model or '(disabled)'}")
+    typer.echo(f"ingest_batch_size: {settings.ingest_batch_size}")
+    try:
+        from grain.store import open_store
+
+        stamp = open_store(settings).read_stamp()
+        typer.echo(f"index_stamp: {stamp or '(none)'}")
+    except Exception as exc:
+        typer.echo(f"index_stamp: (unavailable: {exc})")
     typer.echo(
         f"llm_stages: {', '.join(settings.llm_stages) if settings.llm_stages else '(none — LLM-free)'}"
     )
@@ -87,6 +96,8 @@ def status_cmd(
             "ingested": len(coverage.ingested),
             "missing": [str(p) for p in coverage.missing],
             "extra": [str(p) for p in coverage.extra],
+            "failed": [str(p) for p in coverage.failed],
+            "duplicates": [str(p) for p in coverage.duplicates],
         }
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         return
@@ -110,7 +121,13 @@ def ingest_cmd(
         typer.echo("; ".join(report.errors) or "embeddings failed", err=True)
         raise typer.Exit(code=1)
 
-    written = mill.ingest(rebuild=rebuild, on_status=_status_err)
+    from grain.ingest import StampMismatchError
+
+    try:
+        written = mill.ingest(rebuild=rebuild, on_status=_status_err)
+    except StampMismatchError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
     coverage = corpus_coverage_for(mill.settings, store=mill.store)
     typer.echo(f"Wrote {written} chunks.")
     typer.echo(format_coverage(coverage))
@@ -258,6 +275,76 @@ def resolve_cmd(
     if missing:
         typer.echo(f"missing: {', '.join(missing)}", err=True)
         raise typer.Exit(code=1)
+
+
+needles_app = typer.Typer(
+    help="Discover and apply needles (HITL identifier index).",
+    no_args_is_help=True,
+)
+app.add_typer(needles_app, name="needles")
+
+
+@needles_app.command("discover")
+def needles_discover_cmd(
+    min_df: int = typer.Option(2, "--min-df", help="Min docs for Layer-2 candidates."),
+    max_df_fraction: float = typer.Option(
+        0.2, "--max-df-fraction", help="Max doc fraction for Layer-2 (drop boilerplate)."
+    ),
+) -> None:
+    """Scan the index; write needles.discovered.yaml (does not touch needles.yaml)."""
+    from grain.needles import overrides_path
+
+    mill, report = open_mill(
+        warmup=True,
+        chat=False,
+        embeddings=False,
+        reranker=False,
+        index=True,
+        on_status=_status_err,
+    )
+    if report is not None and not report.index_ok:
+        typer.echo("; ".join(report.errors) or "index failed", err=True)
+        raise typer.Exit(code=1)
+    if mill.store.count() == 0:
+        typer.echo("Index is empty — ingest first.", err=True)
+        raise typer.Exit(code=1)
+    candidates, path = mill.needles_discover(
+        min_df=min_df, max_df_fraction=max_df_fraction
+    )
+    layer1 = sum(1 for c in candidates if c.layer == 1)
+    layer2 = sum(1 for c in candidates if c.layer == 2)
+    typer.echo(f"Wrote {path}")
+    typer.echo(f"candidates: {len(candidates)} (layer1={layer1}, layer2={layer2})")
+    typer.echo(f"Edit overrides at {overrides_path(mill.settings)}, then: aleo-mill needles apply")
+
+
+@needles_app.command("apply")
+def needles_apply_cmd() -> None:
+    """Rebuild needles table from spans + discovered + config/needles.yaml (no re-embed)."""
+    from grain.needles import overrides_path
+
+    mill, report = open_mill(
+        warmup=True,
+        chat=False,
+        embeddings=False,
+        reranker=False,
+        index=True,
+        on_status=_status_err,
+    )
+    if report is not None and not report.index_ok:
+        typer.echo("; ".join(report.errors) or "index failed", err=True)
+        raise typer.Exit(code=1)
+    if mill.store.count() == 0:
+        typer.echo("Index is empty — ingest first.", err=True)
+        raise typer.Exit(code=1)
+
+    stats = mill.needles_apply()
+    typer.echo(
+        "Applied needles: "
+        f"spans={stats['spans']} written={stats['needles_written']} "
+        f"layer2_keys={stats['layer2_keys']} include_keys={stats['include_keys']}"
+    )
+    typer.echo(f"overrides: {overrides_path(mill.settings)}")
 
 
 @app.command("gui")

@@ -119,8 +119,6 @@ Docling (MIT document parser) and haiku.rag (embedded local digester on LanceDB 
 | **Default query path** | **LLM-free** (hybrid + rerank; LLM opt-in) | Agentic LLM RAG | Keep Mill's LLM-free default; downstream apps own chat/prose. |
 | **OCR uncertainty & forms** | Planned below: `alts`, confusion fuzzy, `quality`, form handwriting | Single-string OCR; no confusion table or form blank-vs-failed semantics | Build Mill's OCR-aware flour — this is the gap standard RAG misses. |
 
-**Docling integration rule:** ship Docling as an optional extra behind `grain/readers.py` (so lightweight installs stay lean and fast), translate into Mill's canonical document model at the boundary, and support air-gapped execution via prefetched weights (`docling-tools models download` + `DOCLING_ARTIFACTS_PATH`).
-
 ## Storage & scale plan (DB upgrade)
 
 Six bottlenecks in the current stack will break on large corpora (10k+ files / 1M+ chunks) or block OCR-aware metadata:
@@ -137,10 +135,12 @@ Six bottlenecks in the current stack will break on large corpora (10k+ files / 1
 1. **Extract `SpanStore` interface (`grain/store.py`) + `LanceStore` (done):**
    - `vector_search` · `lexical_search` (disk-backed Lance native FTS) · `exact_search` (bounded) · `resolve` · `upsert` · `delete_ids`/`delete_source` · `list_sources` · `count` · `rebuild` · `finalize_ingest`.
    - Selected via `STORE_BACKEND=lance` (`open_store()` registry leaves room for future local backends without touching `ingest`, `retrieve`, or `Mill`).
-2. **File manifest + batched ingest + hygiene + `needles` table (next):**
-   - Add `files` manifest table (`source → {sha256, mtime, size, chunk_count, doc_date, status, duplicate_of, stamp}`) so unchanged files skip open/OCR and `status` is O(files).
-   - Embed & upsert in fixed batches (64–256 chunks); store index stamp.
-   - Add nested metadata (`headings`, `bbox`, `alts`, `quality`, `doc_item_refs`), `documents` structure sidecar table, and `needles` table inside `LanceStore` (`data/processed/lance/`).
+2. **File manifest + batched ingest + hygiene + `needles` table (done):**
+   - **File manifest:** `{collection}__files` (`sha256`, `mtime`, `size`, `chunk_count`, `doc_date`, `status`, `duplicate_of`, index `stamp`, `error`); unchanged ok/duplicate skip; failed rows retry; coverage is O(files).
+   - **Batched ingest + index stamp:** `INGEST_BATCH_SIZE`; `{collection}__meta` holds **index stamp** (embedder, chunk knobs, hygiene/normalizer versions) separate from Run stamp (reranker / LLM stages).
+   - **Hygiene:** path guards, mixed PDF OCR, DOCX `w:del` skip, NFKC/ligature/safe de-hyphen, Unicode tokenize, margin header/footer strip, roles, per-source diversity after filter.
+   - **Needles:** `grain/needles/` Layer-1 + Layer-2 discover/apply + `config/needles.yaml` HITL; retrieve uses `needle_search`. Nested metadata / structure sidecars → Step 4.
+
 
 ## Needles table & two-layer discovery (human-in-the-loop)
 
@@ -218,9 +218,9 @@ Generic upgrades for any scanned, photographed, or mixed-print/handwriting corpu
 
 ## Build order
 
-1. **Baseline replay** — run current `query` pipeline over `evals/questions.jsonl` to freeze recall, refusal, and latency in stamped `data/runs/` before changing storage.
-2. **Storage, scale & ingest hygiene** — (`SpanStore` + `LanceStore` wired) add file manifest (`sha256`, `failed`, `duplicate_of`, dates) + batched embed/upsert + immediate hygiene fixes (hidden/symlink guards, Unicode tokenizer, mixed native+image PDF OCR, skip DOCX `w:del`, NFKC/de-hyphenation, header/footer strip, chunk `role` tags, per-source diversity cap) + nested metadata + `needles` table in `LanceStore`.
-3. **Needles & HITL review** — build Layer-1 + Layer-2 programmatic needle discovery, `needles.discovered.yaml` / `needles.yaml` override loop, and `aleo-mill needles discover|apply`.
+1. **Baseline replay** — (blocked) Lance index empty as of 2026-12-15; see `data/runs/BASELINE.md`. After `aleo-mill ingest`, replay `evals/questions.jsonl` into stamped `data/runs/` and record outcomes there.
+2. **Storage, scale & ingest hygiene** — (done) `SpanStore` + `LanceStore`, file manifest, batched embed/upsert, hygiene, Layer-1 needles table. Nested metadata / structure sidecars still with Step 4.
+3. **Needles & HITL review** — (done) Layer-1 + Layer-2 discovery, `needles.discovered.yaml` / `config/needles.yaml`, `aleo-mill needles discover|apply`, query-time phrase/override matcher.
 4. **Provenance & structure** — persist per-source structure sidecars, add heading breadcrumbs + structure-aware chunking + `resolve(..., expand=True)` + on-demand `bbox` resolution, and wire the optional Docling reader plugin (behind Mill's adapter, air-gap ready).
 5. **OCR-aware flour** — `alts`, confusion-table fuzzy lookup, `quality.tier` gating, and the local **English form-handwriting** engine (exposing OCR/HTR + confusion plugin seams).
 6. **Later** — `pageindex` retrieval backend; sibling packs (Sieve, Binder, Proof, Greek HTR, archive/email/XLSX readers as real grain demands them).

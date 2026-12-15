@@ -1,0 +1,20 @@
+# Human needle overrides. Never overwritten by `aleo-mill needles discover`.
+#
+# Workflow:
+#   1. aleo-mill needles discover
+#   2. Review data/processed/lance/needles.discovered.yaml
+#   3. Edit this file (include / exclude / aliases)
+#   4. aleo-mill needles apply   # rebuilds needles table, no re-embed
+
+include:
+  # - raw: lockout tagout
+  #   key: loto
+  #   kind: custom
+  #   aliases: [LOTO, "lock out / tag out"]
+
+exclude:
+  # - API
+  # - RFC
+
+# Optional top-level alias map (variant -> canonical key)
+aliases: {}

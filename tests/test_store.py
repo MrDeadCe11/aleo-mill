@@ -8,7 +8,14 @@ import unittest
 from pathlib import Path
 
 from grain.ingest import Ingestor, corpus_coverage_for
-from grain.store import LanceStore, open_store
+from grain.store import (
+    MANIFEST_STATUS_DUPLICATE,
+    MANIFEST_STATUS_FAILED,
+    MANIFEST_STATUS_OK,
+    FileManifest,
+    LanceStore,
+    open_store,
+)
 from mill.config import Settings
 from mill.runtime import Mill
 
@@ -71,6 +78,10 @@ class LanceStoreTests(unittest.TestCase):
             self.assertEqual(store.existing_ids(["a", "b"]), set())
             self.assertEqual(store.ids_for_source("/nope.txt"), [])
             self.assertEqual(store.list_sources(), set())
+            self.assertIsNone(store.get_manifest("/nope.txt"))
+            self.assertEqual(store.list_manifest(), [])
+            self.assertIsNone(store.find_manifest_by_sha256("deadbeef"))
+            self.assertIsNone(store.read_stamp())
             self.assertEqual(store.vector_search([1.0, 0.0], k=3, min_cosine=0.0), [])
             self.assertEqual(store.lexical_search("lockout", k=3), [])
             self.assertEqual(store.exact_search("1910.147", limit=5), [])
@@ -184,8 +195,14 @@ class LanceStoreTests(unittest.TestCase):
             cov = corpus_coverage_for(settings, store=store)
             self.assertEqual(len(cov.missing), 0)
             self.assertEqual(len(cov.ingested), 1)
+            entry = store.get_manifest(str(doc.resolve()))
+            self.assertIsNotNone(entry)
+            assert entry is not None
+            self.assertEqual(entry.status, MANIFEST_STATUS_OK)
+            self.assertGreater(entry.chunk_count, 0)
+            self.assertEqual(store.read_stamp(), ingestor._stamp)
 
-            # Second incremental ingest skips already-embedded spans.
+            # Second incremental ingest skips via files manifest (no re-read/embed).
             written_again = ingestor.run()
             self.assertEqual(written_again, 0)
 
@@ -197,6 +214,164 @@ class LanceStoreTests(unittest.TestCase):
             resolved = mill.resolve([hits[0]["id"]])
             self.assertEqual(len(resolved), 1)
             self.assertIn("1910.147", resolved[0]["text"])
+
+    def test_file_manifest_skip_duplicate_failed_and_rebuild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = _settings(root)
+            settings.raw_docs_dir.mkdir(parents=True)
+            a = settings.raw_docs_dir / "a.txt"
+            b = settings.raw_docs_dir / "b.txt"
+            bad = settings.raw_docs_dir / "bad.txt"
+            body = "OSHA 29 CFR 1910.147 lockout tagout energy isolation procedure."
+            a.write_text(body, encoding="utf-8")
+            b.write_text(body, encoding="utf-8")  # exact duplicate of a
+            bad.write_text("unreachable", encoding="utf-8")
+
+            emb = _FakeEmbeddings()
+            store = open_store(settings)
+
+            def reader(path: Path) -> list[dict]:
+                if path.name == "bad.txt":
+                    raise RuntimeError("corrupt")
+                text = path.read_text(encoding="utf-8")
+                return [{"path": str(path.resolve()), "page_number": 1, "content": text}]
+
+            calls: list[str] = []
+
+            def counting_reader(path: Path) -> list[dict]:
+                calls.append(path.name)
+                return reader(path)
+
+            ingestor = Ingestor(
+                settings, embeddings=emb, store=store, reader=counting_reader
+            )
+            written = ingestor.run()
+            self.assertGreaterEqual(written, 1)
+            self.assertEqual(sorted(calls), ["a.txt", "bad.txt"])  # b skipped as duplicate
+
+            cov = corpus_coverage_for(settings, store=store)
+            self.assertEqual(len(cov.ingested), 2)  # a ok + b duplicate
+            self.assertEqual(len(cov.missing), 0)
+            self.assertEqual(len(cov.failed), 1)
+            self.assertEqual(len(cov.duplicates), 1)
+
+            a_entry = store.get_manifest(str(a.resolve()))
+            b_entry = store.get_manifest(str(b.resolve()))
+            bad_entry = store.get_manifest(str(bad.resolve()))
+            self.assertEqual(a_entry and a_entry.status, MANIFEST_STATUS_OK)
+            self.assertEqual(b_entry and b_entry.status, MANIFEST_STATUS_DUPLICATE)
+            self.assertEqual(b_entry and b_entry.duplicate_of, str(a.resolve()))
+            self.assertEqual(bad_entry and bad_entry.status, MANIFEST_STATUS_FAILED)
+            self.assertIn("corrupt", (bad_entry.error if bad_entry else ""))
+
+            # Unchanged ok/duplicate skip; failed rows always retry.
+            calls.clear()
+            self.assertEqual(ingestor.run(), 0)
+            self.assertEqual(calls, ["bad.txt"])
+
+            # Stamp mismatch refuses without --rebuild (avoids restamping stale vectors).
+            from grain.ingest import StampMismatchError
+
+            calls.clear()
+            prior_stamp = ingestor._stamp
+            ingestor._stamp = '{"embedding_model":"other"}'
+            with self.assertRaises(StampMismatchError):
+                ingestor.run()
+            self.assertEqual(calls, [])
+            self.assertEqual(store.read_stamp(), prior_stamp)
+
+            # Rebuild clears spans + files manifest + index stamp.
+            store.rebuild()
+            self.assertEqual(store.count(), 0)
+            self.assertEqual(store.list_manifest(), [])
+            self.assertEqual(store.list_sources(), set())
+            self.assertIsNone(store.read_stamp())
+
+    def test_upsert_batches_embed_and_store(self):
+        from dataclasses import replace
+        from unittest.mock import MagicMock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(_settings(Path(tmp)), ingest_batch_size=3)
+            emb = MagicMock()
+            emb.embed_documents.side_effect = lambda texts: [
+                _unit([float(i + 1), 0.0, 0.0, 0.0]) for i, _ in enumerate(texts)
+            ]
+            store = MagicMock()
+            store.existing_ids.return_value = set()
+            store.upsert.side_effect = lambda chunks, vectors: len(chunks)
+            ingestor = Ingestor(settings, embeddings=emb, store=store)
+            chunks = [
+                {
+                    "id": f"c{i}",
+                    "path": "/doc.txt",
+                    "page_number": 1,
+                    "ordinal": i,
+                    "chunk": f"chunk {i}",
+                }
+                for i in range(7)
+            ]
+            written = ingestor.upsert(chunks)
+            self.assertEqual(written, 7)
+            self.assertEqual(emb.embed_documents.call_count, 3)
+            self.assertEqual(
+                [len(call.args[0]) for call in emb.embed_documents.call_args_list],
+                [3, 3, 1],
+            )
+            self.assertEqual(store.upsert.call_count, 3)
+            self.assertEqual(
+                [len(call.args[0]) for call in store.upsert.call_args_list],
+                [3, 3, 1],
+            )
+
+    def test_index_stamp_roundtrip_and_rebuild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LanceStore(Path(tmp) / "lance", "corpus")
+            self.assertIsNone(store.read_stamp())
+            store.write_stamp('{"embedding_model":"x"}')
+            self.assertEqual(store.read_stamp(), '{"embedding_model":"x"}')
+            store.write_stamp('{"embedding_model":"y"}')
+            self.assertEqual(store.read_stamp(), '{"embedding_model":"y"}')
+            store.rebuild()
+            self.assertIsNone(store.read_stamp())
+
+    def test_manifest_crud_and_list_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LanceStore(Path(tmp) / "lance", "corpus")
+            entry = FileManifest(
+                source="/docs/a.txt",
+                sha256="abc",
+                mtime=1.0,
+                size=10,
+                chunk_count=2,
+                status=MANIFEST_STATUS_OK,
+                stamp='{"k":1}',
+            )
+            store.upsert_manifest(entry)
+            got = store.get_manifest("/docs/a.txt")
+            self.assertEqual(got, entry)
+            self.assertEqual(store.find_manifest_by_sha256("abc"), entry)
+            self.assertEqual(store.list_sources(), {Path("/docs/a.txt")})
+
+            store.upsert_manifest(
+                FileManifest(
+                    source="/docs/copy.txt",
+                    sha256="abc",
+                    mtime=1.0,
+                    size=10,
+                    status=MANIFEST_STATUS_DUPLICATE,
+                    duplicate_of="/docs/a.txt",
+                    stamp='{"k":1}',
+                )
+            )
+            self.assertEqual(
+                store.list_sources(),
+                {Path("/docs/a.txt"), Path("/docs/copy.txt")},
+            )
+            store.delete_source("/docs/a.txt")
+            self.assertIsNone(store.get_manifest("/docs/a.txt"))
+            self.assertEqual(store.list_sources(), {Path("/docs/copy.txt")})
 
 
 if __name__ == "__main__":

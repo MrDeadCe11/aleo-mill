@@ -1,0 +1,57 @@
+"""Needles: Layer-1 extractors, Layer-2 discovery, HITL overrides, apply/match."""
+
+from grain.needles.extract import (
+    Extractor,
+    extract_needles,
+    keys_from_query,
+    needles_for_chunks,
+    register_extractor,
+)
+from grain.needles.model import Needle, normalize_needle, phrase_in_text
+from grain.needles.review import (
+    DiscoveredCandidate,
+    NeedleOverrides,
+    NeedlePolicy,
+    apply_needles,
+    discover_needles,
+    discovered_path,
+    keys_from_query_with_overrides,
+    load_applied_phrases,
+    load_discovered,
+    load_needle_policy,
+    load_overrides,
+    needles_for_chunk_dicts,
+    needles_for_span,
+    overrides_path,
+    phrases_path,
+    save_applied_phrases,
+    write_discovered,
+)
+
+__all__ = [
+    "DiscoveredCandidate",
+    "Extractor",
+    "Needle",
+    "NeedleOverrides",
+    "NeedlePolicy",
+    "apply_needles",
+    "discover_needles",
+    "discovered_path",
+    "extract_needles",
+    "keys_from_query",
+    "keys_from_query_with_overrides",
+    "load_applied_phrases",
+    "load_discovered",
+    "load_needle_policy",
+    "load_overrides",
+    "needles_for_chunk_dicts",
+    "needles_for_chunks",
+    "needles_for_span",
+    "normalize_needle",
+    "overrides_path",
+    "phrase_in_text",
+    "phrases_path",
+    "register_extractor",
+    "save_applied_phrases",
+    "write_discovered",
+]

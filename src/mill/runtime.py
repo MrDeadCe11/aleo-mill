@@ -12,6 +12,15 @@ from dataclasses import dataclass, field
 from openai import OpenAI
 
 from grain.embeddings import LocalEmbeddings
+from grain.needles import (
+    NeedleOverrides,
+    apply_needles,
+    discover_needles,
+    load_applied_phrases,
+    load_overrides,
+    overrides_path,
+    write_discovered,
+)
 from grain.rerank import LocalReranker
 from grain.store import SpanStore, open_store
 from mill.budget import ContextProfile, context_profile_for
@@ -59,6 +68,8 @@ class Mill:
         self._profile: ContextProfile | None = None
         self._profile_resolved = False
         self._chat_probed = False
+        self._needle_overrides: NeedleOverrides | None = None
+        self._needle_phrases: list[str] | None = None
 
     @property
     def settings(self) -> Settings:
@@ -216,8 +227,43 @@ class Mill:
     def llm(self) -> OpenAI:
         return self.ensure_chat()
 
+    def needle_overrides(self) -> NeedleOverrides:
+        if self._needle_overrides is None:
+            self._needle_overrides = load_overrides(overrides_path(self.settings))
+        return self._needle_overrides
+
+    def needle_phrases(self) -> list[str]:
+        if self._needle_phrases is None:
+            self._needle_phrases = load_applied_phrases(self.settings)
+        return self._needle_phrases
+
+    def refresh_needle_cache(self) -> None:
+        """Drop cached overrides/phrases (call after needles apply)."""
+        self._needle_overrides = None
+        self._needle_phrases = None
+
+    def needles_discover(
+        self,
+        *,
+        min_df: int = 2,
+        max_df_fraction: float = 0.2,
+    ):
+        """Scan index; write needles.discovered.yaml."""
+        candidates = discover_needles(
+            self.store, min_df=min_df, max_df_fraction=max_df_fraction
+        )
+        path = write_discovered(self.settings, candidates)
+        return candidates, path
+
+    def needles_apply(self, *, overrides: NeedleOverrides | None = None):
+        """Rebuild needles table from discovered + overrides (no re-embed)."""
+        ov = overrides if overrides is not None else self.needle_overrides()
+        stats = apply_needles(self.store, self.settings, overrides=ov)
+        self.refresh_needle_cache()
+        return stats
+
     def retrieve(self, question: str, *, k: int | None = None) -> list[dict]:
-        """Raw hybrid retrieval hits (vector + FTS/BM25 + exact tokens), before rerank."""
+        """Raw hybrid retrieval hits (vector + FTS + needles), before filter/rerank."""
         from grain.retrieve import retrieve
 
         return retrieve(
@@ -226,6 +272,8 @@ class Mill:
             k=k,
             embeddings=self.embeddings,
             store=self.store,
+            needle_phrases=self.needle_phrases(),
+            needle_overrides=self.needle_overrides(),
         )
 
     def query(

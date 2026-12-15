@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from grain.hygiene import diversify_ids_by_source
 from grain.spans import to_span_ref
 from mill.budget import count_messages, pack
 from mill.evidence import EvidenceStore, filter_candidates, format_offered, search_query
@@ -144,9 +145,24 @@ def run_query(
             return []
 
         trace.append("filter")
-        limit = max(k or settings.top_k, 12) if settings.reranker_model else max_results
-        filtered = filter_candidates(new_ids, store, q, limit=limit)
+        # Over-fetch before per-source cap so high-scoring needle hits survive.
+        base_limit = max(k or settings.top_k, 12) if settings.reranker_model else max_results
+        pre_cap = max(base_limit * 3, base_limit)
+        filtered = filter_candidates(new_ids, store, q, limit=pre_cap)
         status(f"Filtered to {len(filtered)} passages.")
+        if not filtered:
+            return []
+
+        def _source_for(sid: str) -> str:
+            hit = store.chunks[store.spans[sid].chunk_id]
+            return str((hit.get("metadata") or {}).get("source") or "")
+
+        filtered = diversify_ids_by_source(
+            filtered,
+            _source_for,
+            max_per_source=settings.retrieve_max_per_source,
+        )
+        filtered = filtered[:base_limit]
         if not filtered:
             return []
 

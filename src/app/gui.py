@@ -174,9 +174,15 @@ def main() -> None:
     def refresh_coverage_text(mill: Mill) -> str:
         cov = corpus_coverage_for(mill.settings, store=mill.store)
         chunks = mill.store.count() if mill.index_ready else 0
+        extras = []
+        if cov.failed:
+            extras.append(f"{len(cov.failed)} failed")
+        if cov.duplicates:
+            extras.append(f"{len(cov.duplicates)} dup")
+        suffix = f" · {', '.join(extras)}" if extras else ""
         return (
             f"{len(cov.ingested)}/{len(cov.corpus)} files indexed · "
-            f"{chunks} chunks ({mill.settings.store_backend})"
+            f"{chunks} chunks ({mill.settings.store_backend}){suffix}"
         )
 
     def boot() -> None:

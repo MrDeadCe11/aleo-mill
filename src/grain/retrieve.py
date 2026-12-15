@@ -1,16 +1,19 @@
-"""Hybrid retrieval: vector top-k + FTS top-k + bounded exact-token hits. No LLM."""
+"""Hybrid retrieval: vector top-k + FTS top-k + needle lookup. No LLM."""
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from grain.embeddings import LocalEmbeddings
+from grain.needles import (
+    NeedleOverrides,
+    keys_from_query_with_overrides,
+    load_applied_phrases,
+    load_overrides,
+    overrides_path,
+)
 from grain.store import SpanStore, open_store
 from mill.config import Settings
-
-# 1910.147 and 50-00-0. Replaced by the needles table + extractors in Step 2.
-IDENTIFIERS = re.compile(r"\b\d{3,4}\.\d{1,4}\b|\b\d{2,7}-\d{2}-\d\b")
 
 
 def retrieve(
@@ -20,11 +23,16 @@ def retrieve(
     k: int | None = None,
     embeddings: LocalEmbeddings | None = None,
     store: SpanStore | None = None,
+    needle_phrases: list[str] | None = None,
+    needle_overrides: NeedleOverrides | None = None,
 ) -> list[dict]:
-    """Hybrid retrieval: vector top-k + FTS top-k + exact-token hits.
+    """Hybrid retrieval: vector top-k + FTS top-k + indexed needle hits.
 
-    Pass warmed `embeddings` / `store` from a Mill runtime to avoid reloading
-    models or reopening index handles per call.
+    Per-source diversity is applied later (after filter) so exact needle hits
+    are not dropped by the raw retrieve merge order.
+
+    Pass warmed `embeddings` / `store` / needle overrides from a Mill runtime
+    to avoid reloading models, reopening indexes, or re-parsing YAML per call.
     """
     emb = embeddings if embeddings is not None else LocalEmbeddings(settings)
     active = store if store is not None else open_store(settings)
@@ -49,13 +57,35 @@ def retrieve(
         seen.add(cid)
         hits.append(hit)
 
-    exact_limit = max(n_results * 3, 25)
-    for token in IDENTIFIERS.findall(question):
-        for hit in active.exact_search(token, limit=exact_limit):
+    phrases = (
+        needle_phrases
+        if needle_phrases is not None
+        else load_applied_phrases(settings)
+    )
+    overrides = (
+        needle_overrides
+        if needle_overrides is not None
+        else load_overrides(overrides_path(settings))
+    )
+    needle_keys = keys_from_query_with_overrides(
+        question,
+        phrases=phrases,
+        overrides=overrides,
+    )
+    if needle_keys:
+        needle_limit = max(n_results * 3, 25)
+        by_id = {h["id"]: h for h in hits}
+        for hit in active.needle_search(needle_keys, limit=needle_limit):
             cid = hit["id"]
             if cid in seen:
+                # Exact needle match upgrades an earlier vector/FTS hit.
+                prior = by_id.get(cid)
+                if prior is not None:
+                    prior["needle"] = True
+                    prior["distance"] = None
                 continue
             seen.add(cid)
+            by_id[cid] = hit
             hits.append(hit)
 
     return hits

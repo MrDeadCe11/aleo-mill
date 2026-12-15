@@ -15,6 +15,18 @@ def main() -> None:
     print(f"missing {len(coverage.missing)}")
     for path in coverage.missing:
         print(f"missing_file {path.relative_to(ROOT)}")
+    print(f"failed {len(coverage.failed)}")
+    for path in coverage.failed:
+        try:
+            print(f"failed_file {path.relative_to(ROOT)}")
+        except ValueError:
+            print(f"failed_file {path}")
+    print(f"duplicates {len(coverage.duplicates)}")
+    for path in coverage.duplicates:
+        try:
+            print(f"duplicate_file {path.relative_to(ROOT)}")
+        except ValueError:
+            print(f"duplicate_file {path}")
     print(f"extra {len(coverage.extra)}")
     for path in coverage.extra:
         try:

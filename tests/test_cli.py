@@ -106,7 +106,14 @@ class CliTests(unittest.TestCase):
                     return_value=type(
                         "C",
                         (),
-                        {"corpus": [], "ingested": [], "missing": [], "extra": []},
+                        {
+                            "corpus": [],
+                            "ingested": [],
+                            "missing": [],
+                            "extra": [],
+                            "failed": [],
+                            "duplicates": [],
+                        },
                     )(),
                 ),
             ):
