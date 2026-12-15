@@ -11,7 +11,7 @@ Docs: [docs/ALEO.md](docs/ALEO.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.m
 ```
 mill/
 ├── src/
-│   ├── grain/          # readers, ingest, embeddings, BM25 lexical, reranker, spans, retrieve
+│   ├── grain/          # readers, ingest, embeddings, LanceDB store + FTS, reranker, spans, retrieve
 │   ├── mill/           # config, Mill runtime, query pipeline, optional LLM client, runs
 │   └── app/            # CLI + Config & Corpus Workbench GUI
 ├── data/

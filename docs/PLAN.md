@@ -12,7 +12,7 @@ This repo is **Aleo Mill** — a generalized, local-only document digester. Poin
 | `status`, `ingest`, `retrieve`, `query`, `resolve` | Offline eval scoring & promotion (**Proof**) |
 | Hybrid retrieval (vector + FTS + needles) + local rerank + opt-in LLM stages | Form templates, field mapping, review UI (**Binder**) |
 | Append-only stamped `Run` exhaust (`data/runs/`) | Upstream PII/retention redaction (**Sieve**) |
-| Scalable local `SpanStore` (`ChromaStore` → `LanceStore`) | Shared runtime package (**Millstone**, later) |
+| Scalable local `SpanStore` (`LanceStore` + future backends) | Shared runtime package (**Millstone**, later) |
 | Pluggable stage interfaces + built-in defaults | Audit trail product (**Bakelog**, later) |
 | OCR-aware flour (`bbox`, `alts`, `quality`, English form handwriting) | Domain packs / script-specific HTR / facsimile UIs (siblings) |
 
@@ -82,7 +82,7 @@ Mill core stays domain- and script-blind. Heavy stages sit behind replaceable in
 | **Confusion / fuzzy table** | Generic OCR confusion hook (Slice C) | Per-script OCR/HTR confusion weights |
 | **Chunker** | Structure-aware heading/item split with window fallback | Domain chunkers (forms, tables, TEI, manuscript lines) |
 | **Embedder** | Local SentenceTransformer (`EMBEDDING_MODEL`) | Alternate local embedding backends |
-| **SpanStore (vector + FTS)** | Chroma → **LanceDB** (`STORE_BACKEND`) | Alternate local stores behind `SpanStore` |
+| **SpanStore (vector + FTS)** | **LanceDB** (`LanceStore` via `STORE_BACKEND`) | Alternate local stores behind `SpanStore` |
 | **Exact / needles** | Two-layer programmatic discovery + `needles` table + `needles.yaml` | Domain needle extractors (codes, tags, shelfmarks, citations) |
 | **Reranker** | Local CrossEncoder (`RERANKER_MODEL`) | Alternate local rerankers |
 | **Retrieval backend** | `embeddings` (later `pageindex`) | Alternate candidate generators behind the same post-retrieve path |
@@ -134,16 +134,13 @@ Six bottlenecks in the current stack will break on large corpora (10k+ files / 1
 
 ### Upgrade steps
 
-1. **Extract `SpanStore` interface (`grain/store.py`)** — remove direct `chromadb.Collection` coupling from `runtime`, `ingest`, `retrieve`, and `lexical`:
-   - `vector_search(qvec, k, filters)` · `lexical_search(query, k, filters)` · `needle_search(keys, limit)` · `resolve(ids)`
-   - `upsert_batch(chunks)` · `delete_source(source)` · `list_sources()` · `count()`
-   - `get_manifest()` · `upsert_manifest(entry)` · `delete_manifest(source)`
-   - `read_stamp()` · `write_stamp(stamp)`
-2. **File manifest + batched ingest + bounded exact lookup** — store `source → {sha256, mtime, size, chunk_count, doc_date, status, duplicate_of, stamp}` so unchanged files skip open/OCR and `status` is O(files); embed & upsert in fixed batches (64–256 chunks).
-3. **Wrap Chroma as `ChromaStore`** — proves the seam without breaking existing indexes.
-4. **Implement `LanceStore` (LanceDB under `data/processed/lance/`)**:
-   - Single embedded directory (no daemon): Arrow columnar vectors + disk-backed **Tantivy Unicode BM25 FTS** + native nested structs/lists (`headings`, `bbox`, `alts`, `quality`, `doc_item_refs`) + `files` manifest table + `documents` structure sidecar table + `needles` table + MVCC snapshots/vacuum.
-   - Select via `STORE_BACKEND=lance|chroma` (defaulting to `lance` once proven; stamped on index + `Run`).
+1. **Extract `SpanStore` interface (`grain/store.py`) + `LanceStore` (done):**
+   - `vector_search` · `lexical_search` (disk-backed Lance native FTS) · `exact_search` (bounded) · `resolve` · `upsert` · `delete_ids`/`delete_source` · `list_sources` · `count` · `rebuild` · `finalize_ingest`.
+   - Selected via `STORE_BACKEND=lance` (`open_store()` registry leaves room for future local backends without touching `ingest`, `retrieve`, or `Mill`).
+2. **File manifest + batched ingest + hygiene + `needles` table (next):**
+   - Add `files` manifest table (`source → {sha256, mtime, size, chunk_count, doc_date, status, duplicate_of, stamp}`) so unchanged files skip open/OCR and `status` is O(files).
+   - Embed & upsert in fixed batches (64–256 chunks); store index stamp.
+   - Add nested metadata (`headings`, `bbox`, `alts`, `quality`, `doc_item_refs`), `documents` structure sidecar table, and `needles` table inside `LanceStore` (`data/processed/lance/`).
 
 ## Needles table & two-layer discovery (human-in-the-loop)
 
@@ -222,7 +219,7 @@ Generic upgrades for any scanned, photographed, or mixed-print/handwriting corpu
 ## Build order
 
 1. **Baseline replay** — run current `query` pipeline over `evals/questions.jsonl` to freeze recall, refusal, and latency in stamped `data/runs/` before changing storage.
-2. **Storage, scale & ingest hygiene** — extract `SpanStore`, add file manifest (`sha256`, `failed`, `duplicate_of`, dates) + batched embed/upsert + immediate hygiene fixes (hidden/symlink guards, Unicode tokenizer, mixed native+image PDF OCR, skip DOCX `w:del`, NFKC/de-hyphenation, header/footer strip, chunk `role` tags, per-source diversity cap), wrap `ChromaStore`, then land `LanceStore` (LanceDB vectors + Tantivy FTS + nested metadata + manifest/structure/`needles` tables) behind `STORE_BACKEND`.
+2. **Storage, scale & ingest hygiene** — (`SpanStore` + `LanceStore` wired) add file manifest (`sha256`, `failed`, `duplicate_of`, dates) + batched embed/upsert + immediate hygiene fixes (hidden/symlink guards, Unicode tokenizer, mixed native+image PDF OCR, skip DOCX `w:del`, NFKC/de-hyphenation, header/footer strip, chunk `role` tags, per-source diversity cap) + nested metadata + `needles` table in `LanceStore`.
 3. **Needles & HITL review** — build Layer-1 + Layer-2 programmatic needle discovery, `needles.discovered.yaml` / `needles.yaml` override loop, and `aleo-mill needles discover|apply`.
 4. **Provenance & structure** — persist per-source structure sidecars, add heading breadcrumbs + structure-aware chunking + `resolve(..., expand=True)` + on-demand `bbox` resolution, and wire the optional Docling reader plugin (behind Mill's adapter, air-gap ready).
 5. **OCR-aware flour** — `alts`, confusion-table fuzzy lookup, `quality.tier` gating, and the local **English form-handwriting** engine (exposing OCR/HTR + confusion plugin seams).

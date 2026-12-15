@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_OPENAI_BASE_URL = "http://127.0.0.1:8888/v1"
 DEFAULT_RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+DEFAULT_STORE_BACKEND = "lance"
+VALID_STORE_BACKENDS = frozenset({"lance"})
 # Short list for optional discovery — never a 10k–65k port scan.
 COMMON_CHAT_PORTS = (8888, 8000, 8080, 11434, 1234, 5000)
 
@@ -30,7 +32,6 @@ class Settings:
     llm_model: str  # may be "auto" until probe_chat / Mill resolves it
     embedding_model: str
     raw_docs_dir: Path
-    chroma_dir: Path
     collection_name: str
     top_k: int
     min_cosine: float
@@ -46,6 +47,12 @@ class Settings:
     reranker_top_n: int = 4
     reranker_min_score: float = -4.0
     llm_stages: tuple[str, ...] = ()  # opt-in: "rewrite", "assess"
+    store_backend: str = DEFAULT_STORE_BACKEND  # registered in grain.store.open_store
+    lance_dir: Path = ROOT / "data" / "processed" / "lance"
+
+    @property
+    def store_dir(self) -> Path:
+        return self.lance_dir
 
 
 VALID_LLM_STAGES = frozenset({"rewrite", "assess"})
@@ -300,6 +307,13 @@ def load_settings(*, dotenv_path: Path | None = None) -> Settings:
     raw_model = os.getenv("LLM_MODEL")
     llm_model = (raw_model or "auto").strip() or "auto"
 
+    raw_backend = os.getenv("STORE_BACKEND", DEFAULT_STORE_BACKEND).strip().lower()
+    if raw_backend not in VALID_STORE_BACKENDS:
+        raise ValueError(
+            f"Unsupported STORE_BACKEND={raw_backend!r} "
+            f"(expected one of {sorted(VALID_STORE_BACKENDS)})"
+        )
+
     return Settings(
         openai_base_url=openai_base_url,
         openai_api_key=openai_api_key,
@@ -308,8 +322,9 @@ def load_settings(*, dotenv_path: Path | None = None) -> Settings:
             "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
         ),
         raw_docs_dir=_path_from_env("RAW_DOCS_DIR", "data/raw"),
-        chroma_dir=_path_from_env("CHROMA_DIR", "data/processed/chroma"),
-        collection_name=os.getenv("COLLECTION_NAME", "safety_docs"),
+        lance_dir=_path_from_env("LANCE_DIR", "data/processed/lance"),
+        store_backend=raw_backend,
+        collection_name=os.getenv("COLLECTION_NAME", "corpus"),
         top_k=int(os.getenv("TOP_K", "10")),
         min_cosine=float(os.getenv("MIN_COSINE", "0.25")),
         chunk_size=int(os.getenv("CHUNK_SIZE", "800")),

@@ -24,7 +24,7 @@ def _settings(tmp: Path) -> Settings:
         llm_model="auto",
         embedding_model="test-embed",
         raw_docs_dir=tmp / "raw",
-        chroma_dir=tmp / "chroma",
+        lance_dir=tmp / "lance",
         collection_name="test",
         top_k=5,
         min_cosine=0.25,
@@ -102,7 +102,7 @@ class CliTests(unittest.TestCase):
             with (
                 patch("app.cli.load_settings", return_value=settings),
                 patch(
-                    "app.cli.corpus_coverage",
+                    "app.cli.corpus_coverage_for",
                     return_value=type(
                         "C",
                         (),

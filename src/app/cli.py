@@ -18,7 +18,7 @@ from typing import Any
 import typer
 
 from app.lifecycle import open_mill
-from grain.ingest import corpus_coverage, format_coverage
+from grain.ingest import corpus_coverage_for, format_coverage
 from grain.retrieve import format_context, passage_label
 from grain.spans import hits_to_span_refs, to_span_ref
 from mill.config import load_settings, parse_llm_stages, probe_chat
@@ -50,7 +50,9 @@ def doctor(
     """Check .env, corpus paths, and (when enabled) the optional LLM endpoint."""
     settings = load_settings()
     typer.echo(f"raw: {settings.raw_docs_dir}")
-    typer.echo(f"index: {settings.chroma_dir} / {settings.collection_name}")
+    typer.echo(
+        f"store: {settings.store_backend} ({settings.store_dir} / {settings.collection_name})"
+    )
     typer.echo(f"embeddings: {settings.embedding_model}")
     typer.echo(f"reranker: {settings.reranker_model or '(disabled)'}")
     typer.echo(
@@ -78,11 +80,7 @@ def status_cmd(
 ) -> None:
     """Corpus coverage vs the index."""
     settings = load_settings()
-    coverage = corpus_coverage(
-        settings.raw_docs_dir,
-        settings.chroma_dir,
-        settings.collection_name,
-    )
+    coverage = corpus_coverage_for(settings)
     if as_json:
         payload = {
             "corpus": len(coverage.corpus),
@@ -113,11 +111,7 @@ def ingest_cmd(
         raise typer.Exit(code=1)
 
     written = mill.ingest(rebuild=rebuild, on_status=_status_err)
-    coverage = corpus_coverage(
-        mill.settings.raw_docs_dir,
-        mill.settings.chroma_dir,
-        mill.settings.collection_name,
-    )
+    coverage = corpus_coverage_for(mill.settings, store=mill.store)
     typer.echo(f"Wrote {written} chunks.")
     typer.echo(format_coverage(coverage))
 

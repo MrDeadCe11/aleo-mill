@@ -1,7 +1,7 @@
 ---
 name: corpus
 description: >-
-  Check which Aleo Mill corpus files are not in the Chroma index, and rebuild
+  Check which Aleo Mill corpus files are not in the LanceDB index, and rebuild
   or ingest the corpus. Use when the user says "rebuild the corpus", "re-ingest",
   "do we have any files that haven't been ingested", "what's missing from the
   index", "ingest the whole corpus", or asks to ingest data/raw.
@@ -9,7 +9,7 @@ description: >-
 
 # Corpus ingest
 
-The corpus is every PDF under `RAW_DOCS_DIR` (`data/raw` by default). Markdown and other files are not ingested. The index is the `COLLECTION_NAME` collection (`safety_docs`) in `CHROMA_DIR` (`data/processed/chroma`). Chunk metadata field `source` is the file path.
+The corpus is every supported document under `RAW_DOCS_DIR` (`data/raw` by default). The index is the `COLLECTION_NAME` table (`corpus` by default) in `LANCE_DIR` (`data/processed/lance`) via `SpanStore`. Span metadata field `source` is the file path.
 
 `load_settings()` is offline (env/paths only). Prefer `corpus_status.py` for coverage checks.
 

@@ -14,8 +14,8 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
    [2] embed chunks (local)                    ← grain/embeddings.py
         │
         ▼
-   [3] Chroma + in-memory BM25                 ← data/processed/chroma, grain/lexical.py
-       (next: SpanStore → LanceDB + Tantivy + needles)
+   [3] SpanStore → LanceDB + native FTS        ← data/processed/lance, grain/store.py
+       (next: files manifest + needles + structure sidecar tables)
         │
    query
         │
@@ -40,11 +40,11 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `grain/spans.py` | Content-addressed `span_id` (`sha256(source, page, ordinal, text)[:16]`), `SpanRef` builders |
 | `grain/ingest.py` | Walk corpus → read → chunk → dedup/prune orphans per file → embed → persist; corpus coverage |
 | `grain/embeddings.py` | Local SentenceTransformer embedder (offline-first HF cache) |
-| `grain/lexical.py` | In-memory Okapi BM25 over stored chunks (target: disk-backed Tantivy FTS via `LanceStore`) |
+| `grain/store.py` | `SpanStore` protocol + `LanceStore` (LanceDB Arrow vectors + disk-backed native FTS + exact search) |
 | `grain/rerank.py` | Local CrossEncoder reranker (offline-first HF cache) |
-| `grain/retrieve.py` | Hybrid retrieval: vector top-k + BM25 top-k + exact identifier `$contains` |
+| `grain/retrieve.py` | Hybrid retrieval: vector top-k + FTS top-k + bounded exact identifier lookup |
 | `mill/config.py` | Offline `.env` loader, `save_env_values`, optional `probe_chat` |
-| `mill/runtime.py` | Long-lived `Mill` runtime caching embeddings, reranker, BM25, index handle, optional LLM client |
+| `mill/runtime.py` | Long-lived `Mill` runtime caching embeddings, reranker, `SpanStore` handle, optional LLM client |
 | `mill/evidence.py` | Per-query `EvidenceStore`, query normalization, candidate filtering |
 | `mill/budget.py` | Token window packing for opt-in LLM stages |
 | `mill/pipeline.py` | `run_query()` → `QueryResult` (`SpanRef`s + `span_ids` + stamped `Run`) |
@@ -62,7 +62,7 @@ Mill is built as replaceable local stages with in-tree defaults. Third-party too
 | OCR / HTR | Tesseract print in `readers.py` | Multi-hypothesis `alts`, boxes, quality flags, English form handwriting; external HTR packs |
 | Normalizer / hygiene | Minimal whitespace cleanup | Pluggable Unicode NFKC, de-hyphenation, header/footer strip, chunk `role` tagging |
 | Embeddings | `LocalEmbeddings` (`EMBEDDING_MODEL`) | Embedder interface; stamped on index + `Run` |
-| Store (vector + FTS) | Chroma + in-memory BM25 | `SpanStore` interface → `ChromaStore` / `LanceStore` (LanceDB + Tantivy + nested metadata) |
+| Store (vector + FTS) | `SpanStore` protocol → `LanceStore` (LanceDB + native FTS) | Future local backends register behind `SpanStore` (`STORE_BACKEND`) + manifest/`needles`/nested metadata |
 | Exact / needles | `IDENTIFIERS` regex + `$contains` | `needles` table + two-layer discovery + human-curated `needles.yaml` + domain extractors |
 | Rerank | `LocalReranker` (`RERANKER_MODEL`) | Reranker interface |
 | Retrieval backend | `embeddings` | Backend switch (`embeddings` \| `pageindex`) sharing post-retrieve stages |

@@ -22,6 +22,7 @@ def new_run_id() -> str:
 
 def stamp_for(settings: Settings) -> dict[str, Any]:
     return {
+        "store_backend": settings.store_backend,
         "retrieval_backend": "embeddings",
         "embedding_model": settings.embedding_model,
         "reranker_model": settings.reranker_model,

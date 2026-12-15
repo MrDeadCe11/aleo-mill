@@ -104,7 +104,7 @@ class ResolveTests(unittest.TestCase):
                 llm_model="test",
                 embedding_model="test",
                 raw_docs_dir=Path(tmp) / "raw",
-                chroma_dir=Path(tmp) / "chroma",
+                lance_dir=Path(tmp) / "lance",
                 collection_name="test",
                 top_k=5,
                 min_cosine=0.2,
@@ -117,14 +117,18 @@ class ResolveTests(unittest.TestCase):
                 allow_external_calls=False,
                 embedding_refresh=False,
             )
+            from grain.store import LanceStore
+
+            store = LanceStore(settings.lance_dir, settings.collection_name)
+            store.upsert(
+                [
+                    {"id": "b", "chunk": "text-b", "path": "x.pdf", "page_number": 2, "ordinal": 0},
+                    {"id": "a", "chunk": "text-a", "path": "x.pdf", "page_number": 1, "ordinal": 0},
+                ],
+                [[1.0, 0.0], [0.0, 1.0]],
+            )
             mill = Mill(settings)
-            fake = MagicMock()
-            fake.get.return_value = {
-                "ids": ["b", "a"],
-                "documents": ["text-b", "text-a"],
-                "metadatas": [{"source": "x.pdf", "page": 2}, {"source": "x.pdf", "page": 1}],
-            }
-            mill._collection = fake
+            mill._store = store
             hits = mill.resolve(["a", "missing", "b"])
             self.assertEqual([h["id"] for h in hits], ["a", "b"])
             self.assertEqual(hits[0]["text"], "text-a")
@@ -142,7 +146,7 @@ class IngestDedupTests(unittest.TestCase):
                 llm_model="test",
                 embedding_model="test",
                 raw_docs_dir=Path(tmp) / "raw",
-                chroma_dir=Path(tmp) / "chroma",
+                lance_dir=Path(tmp) / "lance",
                 collection_name="test",
                 top_k=5,
                 min_cosine=0.2,
@@ -157,10 +161,10 @@ class IngestDedupTests(unittest.TestCase):
             )
             emb = MagicMock()
             emb.embed_documents.return_value = [[0.1, 0.2]]
-            ingestor = Ingestor(settings, embeddings=emb)
-            collection = MagicMock()
-            collection.get.return_value = {"ids": ["already"]}
-            ingestor.collection = collection
+            store = MagicMock()
+            store.existing_ids.return_value = {"already"}
+            store.upsert.return_value = 1
+            ingestor = Ingestor(settings, embeddings=emb, store=store)
 
             path = str(Path(tmp) / "doc.pdf")
             written = ingestor.upsert(
@@ -183,8 +187,10 @@ class IngestDedupTests(unittest.TestCase):
             )
             self.assertEqual(written, 1)
             emb.embed_documents.assert_called_once_with(["new"])
-            collection.upsert.assert_called_once()
-            self.assertEqual(collection.upsert.call_args.kwargs["ids"], ["fresh01"])
+            store.upsert.assert_called_once()
+            chunks_arg, vectors_arg = store.upsert.call_args.args
+            self.assertEqual([r["id"] for r in chunks_arg], ["fresh01"])
+            self.assertEqual(vectors_arg, [[0.1, 0.2]])
 
 
 if __name__ == "__main__":

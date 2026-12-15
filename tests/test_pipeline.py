@@ -20,7 +20,7 @@ def _settings(tmp: Path, **overrides) -> Settings:
         llm_model="test-model",
         embedding_model="test-embed",
         raw_docs_dir=tmp / "raw",
-        chroma_dir=tmp / "chroma",
+        lance_dir=tmp / "lance",
         collection_name="test",
         top_k=5,
         min_cosine=0.25,
@@ -127,27 +127,13 @@ class PipelineTests(unittest.TestCase):
             self.assertIn("MIN_COSINE=0.3", text)
             self.assertIn("MILL_LLM_STAGES=rewrite", text)
 
-    def test_lexical_bm25_and_search_query_wrapper(self):
-        from grain.lexical import LexicalIndex
+    def test_search_query_wrapper_and_candidate_filter(self):
         from mill.evidence import EvidenceStore, filter_candidates, search_query
 
         self.assertEqual(
             search_query("what info do we have about blood cleanup?", "qa"),
             "blood cleanup",
         )
-        lex = LexicalIndex(
-            ids=["a", "b"],
-            documents=[
-                "General ladder inspection checklist.",
-                "Employees must follow LOTO procedures before servicing.",
-            ],
-            metadatas=[
-                {"source": "ladders.pdf", "page": 1},
-                {"source": "energy.pdf", "page": 5},
-            ],
-        )
-        hits = lex.search("what is loto?", k=5)
-        self.assertEqual([h["id"] for h in hits], ["b"])
 
         store = EvidenceStore()
         ids = store.add_hits(

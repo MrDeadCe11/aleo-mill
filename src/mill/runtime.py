@@ -1,8 +1,7 @@
-"""Long-lived Mill runtime: settings + warmed embeddings, index, and chat client.
+"""Long-lived Mill runtime: settings + warmed embeddings, reranker, SpanStore, and optional LLM client.
 
 Construct once at app startup. Call `warmup` (or the `ensure_*` helpers) before
-serving questions. Batch 3 wires retrieve/ask through this object so resources
-are not rebuilt per turn.
+serving queries.
 """
 
 from __future__ import annotations
@@ -10,13 +9,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-import chromadb
-from chromadb.config import Settings as ChromaSettings
 from openai import OpenAI
 
 from grain.embeddings import LocalEmbeddings
-from grain.lexical import LexicalIndex
 from grain.rerank import LocalReranker
+from grain.store import SpanStore, open_store
 from mill.budget import ContextProfile, context_profile_for
 from mill.config import ChatProbe, Settings, probe_chat
 
@@ -57,9 +54,7 @@ class Mill:
         self._settings = settings
         self._embeddings: LocalEmbeddings | None = None
         self._reranker: LocalReranker | None = None
-        self._lexical: LexicalIndex | None = None
-        self._chroma: chromadb.PersistentClient | None = None
-        self._collection: chromadb.Collection | None = None
+        self._store: SpanStore | None = None
         self._llm: OpenAI | None = None
         self._profile: ContextProfile | None = None
         self._profile_resolved = False
@@ -83,7 +78,7 @@ class Mill:
 
     @property
     def index_ready(self) -> bool:
-        return self._collection is not None
+        return self._store is not None
 
     @property
     def profile(self) -> ContextProfile | None:
@@ -148,12 +143,14 @@ class Mill:
                 status(f"Reranker failed: {exc}")
 
         if index:
-            status("Opening index…")
+            status(f"Opening {self._settings.store_backend} index…")
             try:
-                collection = self.ensure_index()
+                store = self.ensure_store()
                 report.index_ok = True
-                report.index_count = collection.count()
-                status(f"Index ready ({report.index_count} chunks).")
+                report.index_count = store.count()
+                status(
+                    f"Index ready ({store.backend}, {report.index_count} chunks)."
+                )
             except Exception as exc:
                 report.errors.append(f"index: {exc}")
                 status(f"Index failed: {exc}")
@@ -191,30 +188,17 @@ class Mill:
             self._reranker = LocalReranker(self._settings)
         return self._reranker
 
-    def ensure_index(self) -> chromadb.Collection:
-        if self._collection is not None:
-            return self._collection
-        self._settings.chroma_dir.mkdir(parents=True, exist_ok=True)
-        if self._chroma is None:
-            self._chroma = chromadb.PersistentClient(
-                path=str(self._settings.chroma_dir),
-                settings=ChromaSettings(anonymized_telemetry=False),
-            )
-        self._collection = self._chroma.get_or_create_collection(
-            name=self._settings.collection_name,
-            embedding_function=None,
-        )
-        return self._collection
+    def ensure_store(self) -> SpanStore:
+        if self._store is None:
+            self._store = open_store(self._settings)
+        return self._store
 
-    def ensure_lexical(self) -> LexicalIndex:
-        if self._lexical is None:
-            self._lexical = LexicalIndex.from_collection(self.ensure_index())
-        return self._lexical
+    def ensure_index(self) -> SpanStore:
+        return self.ensure_store()
 
     def reset_index_handle(self) -> None:
-        """Drop cached collection + lexical index after a rebuild so the next ensure reopens them."""
-        self._collection = None
-        self._lexical = None
+        """Drop cached store handle after a rebuild so the next ensure reopens it."""
+        self._store = None
 
     @property
     def embeddings(self) -> LocalEmbeddings:
@@ -225,19 +209,15 @@ class Mill:
         return self.ensure_reranker()
 
     @property
-    def collection(self) -> chromadb.Collection:
-        return self.ensure_index()
-
-    @property
-    def lexical(self) -> LexicalIndex:
-        return self.ensure_lexical()
+    def store(self) -> SpanStore:
+        return self.ensure_store()
 
     @property
     def llm(self) -> OpenAI:
         return self.ensure_chat()
 
     def retrieve(self, question: str, *, k: int | None = None) -> list[dict]:
-        """Raw hybrid retrieval hits (vector + BM25 + exact tokens), before rerank."""
+        """Raw hybrid retrieval hits (vector + FTS/BM25 + exact tokens), before rerank."""
         from grain.retrieve import retrieve
 
         return retrieve(
@@ -245,8 +225,7 @@ class Mill:
             question,
             k=k,
             embeddings=self.embeddings,
-            collection=self.collection,
-            lexical=self.lexical,
+            store=self.store,
         )
 
     def query(
@@ -278,24 +257,7 @@ class Mill:
         """Load full Spans by durable id. No embedding, no LLM. Missing ids omitted."""
         if not ids:
             return []
-        collection = self.ensure_index()
-        # Preserve caller order; Chroma may reorder.
-        wanted = list(dict.fromkeys(ids))
-        found = collection.get(ids=wanted, include=["documents", "metadatas"])
-        by_id: dict[str, dict] = {}
-        for cid, doc, meta in zip(
-            found.get("ids") or [],
-            found.get("documents") or [],
-            found.get("metadatas") or [],
-        ):
-            if not cid or not doc:
-                continue
-            by_id[cid] = {
-                "id": cid,
-                "text": doc,
-                "metadata": meta or {},
-            }
-        return [by_id[cid] for cid in wanted if cid in by_id]
+        return self.ensure_store().resolve(ids)
 
     def resolve_one(self, span: str) -> dict | None:
         hits = self.resolve([span])
@@ -308,7 +270,7 @@ class Mill:
         paths=None,
         on_status: StatusFn | None = None,
     ) -> int:
-        """Index grain using warmed embeddings; refresh collection handle after rebuild."""
+        """Index grain using warmed embeddings and store; refresh handle after rebuild."""
         from grain.ingest import ingest
 
         written = ingest(
@@ -317,6 +279,7 @@ class Mill:
             paths=paths,
             on_status=on_status,
             embeddings=self.embeddings,
+            store=self.store,
         )
         if rebuild:
             self.reset_index_handle()

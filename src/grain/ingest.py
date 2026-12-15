@@ -1,14 +1,4 @@
-"""Ingest: load docs → chunk → embed → persist vector store.
-
-Suggested path (you may diverge):
-1. Find PDF/TXT/MD under settings.raw_docs_dir
-2. Extract text (start with one PDF; handle corrupt files without dying)
-3. Chunk with overlap
-4. Embed via LocalEmbeddings
-5. Write to settings.chroma_dir (or your store)
-
-Prove: chunk count > 0 and store exists on disk (docs/PLAN.md step 4).
-"""
+"""Ingest: load docs → chunk → embed → persist via SpanStore."""
 
 from __future__ import annotations
 
@@ -16,10 +6,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-import chromadb
-from chromadb.config import Settings as ChromaSettings
-
-from mill.config import Settings
 from grain.embeddings import LocalEmbeddings
 from grain.readers import (
     SUPPORTED_EXTENSIONS,
@@ -28,6 +14,8 @@ from grain.readers import (
     read_pdf,
 )
 from grain.spans import normalize_source, span_id
+from grain.store import SpanStore, open_store
+from mill.config import Settings
 
 
 def corpus_files(
@@ -62,12 +50,12 @@ class CorpusCoverage:
 
 def corpus_coverage(
     raw_docs_dir: Path,
-    chroma_dir: Path,
-    collection_name: str,
+    *,
+    store: SpanStore | None = None,
 ) -> CorpusCoverage:
-    """PDFs on disk compared with `source` paths stored in the collection."""
+    """Files on disk compared with `source` paths stored in the active index."""
     corpus = sorted(path.resolve() for path in corpus_files(raw_docs_dir))
-    stored = _stored_sources(chroma_dir, collection_name)
+    stored = store.list_sources() if store is not None else set()
     corpus_set = set(corpus)
     ingested = sorted(corpus_set & stored)
     return CorpusCoverage(
@@ -76,6 +64,16 @@ def corpus_coverage(
         missing=sorted(corpus_set - stored),
         extra=sorted(stored - corpus_set),
     )
+
+
+def corpus_coverage_for(
+    settings: Settings,
+    *,
+    store: SpanStore | None = None,
+) -> CorpusCoverage:
+    """Corpus coverage using `settings.store_backend` (or a warmed `store`)."""
+    active = store if store is not None else open_store(settings)
+    return corpus_coverage(settings.raw_docs_dir, store=active)
 
 
 def format_coverage(coverage: CorpusCoverage) -> str:
@@ -138,7 +136,11 @@ def missing_lines(content: str, chunks: list[str]) -> list[str]:
     have: set[str] = set()
     for chunk in chunks:
         have.update(line.strip() for line in chunk.splitlines() if line.strip())
-    return [line.strip() for line in content.splitlines() if line.strip() and line.strip() not in have]
+    return [
+        line.strip()
+        for line in content.splitlines()
+        if line.strip() and line.strip() not in have
+    ]
 
 
 def _display_path(path: Path) -> str:
@@ -148,28 +150,6 @@ def _display_path(path: Path) -> str:
         return str(path)
 
 
-def _stored_sources(chroma_dir: Path, collection_name: str) -> set[Path]:
-    if not chroma_dir.exists():
-        return set()
-    client = chromadb.PersistentClient(
-        path=str(chroma_dir),
-        settings=ChromaSettings(anonymized_telemetry=False),
-    )
-    try:
-        collection = client.get_collection(collection_name, embedding_function=None)
-    except Exception:
-        return set()
-    root = Path(__file__).resolve().parents[2]
-    sources: set[Path] = set()
-    for meta in collection.get(include=["metadatas"])["metadatas"]:
-        raw = (meta or {}).get("source")
-        if not raw:
-            continue
-        path = Path(raw)
-        sources.add(path.resolve() if path.is_absolute() else (root / path).resolve())
-    return sources
-
-
 class Ingestor:
     def __init__(
         self,
@@ -177,28 +157,18 @@ class Ingestor:
         paths: Sequence[str | Path] | None = None,
         reader: Callable[[Path], list[dict]] = read_document,
         embeddings: LocalEmbeddings | None = None,
+        store: SpanStore | None = None,
     ):
         self.settings = settings
         self.paths = list(paths) if paths else []
         self.reader = reader
-        self.embeddings = embeddings if embeddings is not None else LocalEmbeddings(settings)
-        self.chroma = chromadb.PersistentClient(
-            path=str(settings.chroma_dir),
-            settings=ChromaSettings(anonymized_telemetry=False),
+        self.embeddings = (
+            embeddings if embeddings is not None else LocalEmbeddings(settings)
         )
-        self.collection = None
-    def _open_collection(self, rebuild: bool) -> None:
-        self.settings.chroma_dir.mkdir(parents=True, exist_ok=True)
-        if rebuild:
-            try:
-                self.chroma.delete_collection(self.settings.collection_name)
-            except ValueError:
-                pass
-        self.collection = self.chroma.get_or_create_collection(
-            name=self.settings.collection_name,
-            embedding_function=None,
+        self.store: SpanStore = (
+            store if store is not None else open_store(settings)
         )
-        
+
     def load_documents(self) -> list[dict]:
         documents = []
         for file in corpus_files(self.settings.raw_docs_dir, self.paths):
@@ -213,7 +183,9 @@ class Ingestor:
         """Pack the page into windows. None means a line never landed in a chunk."""
         content = page["content"]
         blocks = [block.strip() for block in content.split("\n\n") if block.strip()]
-        texts = pack_blocks(blocks, self.settings.chunk_size, self.settings.chunk_overlap)
+        texts = pack_blocks(
+            blocks, self.settings.chunk_size, self.settings.chunk_overlap
+        )
         missing = missing_lines(content, texts)
         if missing:
             label = _display_path(Path(page["path"]))
@@ -236,54 +208,27 @@ class Ingestor:
             for ordinal, text in enumerate(texts)
         ]
 
-    def _ids_for_source(self, source: str) -> list[str]:
-        if self.collection is None:
-            return []
-        try:
-            found = self.collection.get(where={"source": source}, include=[])
-        except Exception:
-            return []
-        return list(found.get("ids") or [])
-
     def upsert(self, chunks: list[dict]) -> int:
         """Embed and write chunks. Skip ids already present (dedup)."""
-        if not chunks or self.collection is None:
+        if not chunks:
             return 0
         ids = [chunk["id"] for chunk in chunks]
-        existing = set()
-        try:
-            found = self.collection.get(ids=ids, include=[])
-            existing = set(found.get("ids") or [])
-        except Exception:
-            existing = set()
+        existing = self.store.existing_ids(ids)
         fresh = [chunk for chunk in chunks if chunk["id"] not in existing]
         if not fresh:
             return 0
         vectors = self.embeddings.embed_documents([chunk["chunk"] for chunk in fresh])
-        self.collection.upsert(
-            ids=[chunk["id"] for chunk in fresh],
-            documents=[chunk["chunk"] for chunk in fresh],
-            metadatas=[
-                {
-                    "source": chunk["path"],
-                    "page": int(chunk["page_number"]),
-                    "ordinal": int(chunk["ordinal"]),
-                }
-                for chunk in fresh
-            ],
-            embeddings=vectors,
-        )
-        return len(fresh)
+        return self.store.upsert(fresh, vectors)
 
     def sync_file(self, chunks: list[dict]) -> int:
         """Drop orphaned ids for this source, then upsert only new hashed ids."""
-        if not chunks or self.collection is None:
+        if not chunks:
             return 0
         source = chunks[0]["path"]
         new_ids = {chunk["id"] for chunk in chunks}
-        orphans = [cid for cid in self._ids_for_source(source) if cid not in new_ids]
+        orphans = [cid for cid in self.store.ids_for_source(source) if cid not in new_ids]
         if orphans:
-            self.collection.delete(ids=orphans)
+            self.store.delete_ids(orphans)
         return self.upsert(chunks)
 
     def run(
@@ -292,13 +237,16 @@ class Ingestor:
         on_status: Callable[[str], None] | None = None,
     ) -> int:
         files = corpus_files(self.settings.raw_docs_dir, self.paths)
-        self._open_collection(rebuild)
+        if rebuild:
+            self.store.rebuild()
         written = 0
         for index, file in enumerate(files, 1):
             if on_status is not None:
                 on_status(f"Ingesting {index} of {len(files)}: {file.name}")
             try:
-                pages = self.reader(file.resolve() if hasattr(file, "resolve") else file)
+                pages = self.reader(
+                    file.resolve() if hasattr(file, "resolve") else file
+                )
             except Exception as exc:
                 print(f"skip {file}: {exc}")
                 continue
@@ -312,6 +260,7 @@ class Ingestor:
             if not packaged:
                 continue
             written += self.sync_file(packaged)
+        self.store.finalize_ingest()
         return written
 
 
@@ -323,14 +272,13 @@ def ingest(
     on_status: Callable[[str], None] | None = None,
     *,
     embeddings: LocalEmbeddings | None = None,
+    store: SpanStore | None = None,
 ) -> int:
     """Index documents. Return number of chunks written.
 
     If rebuild=True, wipe the existing store first.
     `paths` limits the run to those files. An empty list indexes `settings.raw_docs_dir`.
-    `reader` turns one file into pages. The default is `read_pdf`.
-    Pass warmed `embeddings` from Mill to avoid reloading the model.
     """
-    return Ingestor(settings, paths, reader, embeddings=embeddings).run(
-        rebuild, on_status=on_status
-    )
+    return Ingestor(
+        settings, paths, reader, embeddings=embeddings, store=store
+    ).run(rebuild, on_status=on_status)

@@ -59,7 +59,7 @@ Full flour schemas, plugin seams, storage upgrade, and OCR-aware plans live in [
 
 - **Raw grain (`RAW_DOCS_DIR`):** read-only to Mill and Sieve. Never mutate in place.
 - **Sieve output:** separate cleaned directory + cull/redaction manifest. Mill points at the cleaned dir when Sieve is used.
-- **Mill state:** `data/processed/<store>/` (e.g. `chroma/`, `lance/`, `pageindex/` — separate stores per backend; stamp + rebuild on mismatch) + `data/runs/` (gitignored; no API keys or full settings dumps).
+- **Mill state:** `data/processed/<store>/` (e.g. `lance/`, `pageindex/` — separate stores per backend; stamp + rebuild on mismatch) + `data/runs/` (gitignored; no API keys or full settings dumps).
 - **Binder workspace:** templates, uploads, field maps, generated outputs — outside Mill's reference index so drafts cannot self-validate.
 
 ## Product names (milling / baking)

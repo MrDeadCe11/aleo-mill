@@ -17,7 +17,7 @@ import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
 
 from app.lifecycle import open_mill
-from grain.ingest import corpus_coverage, format_coverage
+from grain.ingest import corpus_coverage_for, format_coverage
 from mill.config import load_settings, probe_chat, save_env_values
 from mill.pipeline import QueryResult
 from mill.runtime import Mill, WarmupReport
@@ -89,7 +89,8 @@ def main() -> None:
     fields: dict[str, tk.StringVar] = {}
     field_specs = [
         ("RAW_DOCS_DIR", "Raw docs dir"),
-        ("CHROMA_DIR", "Chroma dir"),
+        ("STORE_BACKEND", "Store backend"),
+        ("LANCE_DIR", "LanceDB dir"),
         ("COLLECTION_NAME", "Collection"),
         ("EMBEDDING_MODEL", "Embedding model"),
         ("RERANKER_MODEL", "Reranker model ('none' disables)"),
@@ -154,7 +155,8 @@ def main() -> None:
 
     def populate_config_form(settings) -> None:
         fields["RAW_DOCS_DIR"].set(str(settings.raw_docs_dir))
-        fields["CHROMA_DIR"].set(str(settings.chroma_dir))
+        fields["STORE_BACKEND"].set(settings.store_backend)
+        fields["LANCE_DIR"].set(str(settings.lance_dir))
         fields["COLLECTION_NAME"].set(settings.collection_name)
         fields["EMBEDDING_MODEL"].set(settings.embedding_model)
         fields["RERANKER_MODEL"].set(settings.reranker_model or "none")
@@ -170,10 +172,12 @@ def main() -> None:
         assess_var.set("assess" in settings.llm_stages)
 
     def refresh_coverage_text(mill: Mill) -> str:
-        s = mill.settings
-        cov = corpus_coverage(s.raw_docs_dir, s.chroma_dir, s.collection_name)
-        chunks = mill.collection.count() if mill.index_ready else 0
-        return f"{len(cov.ingested)}/{len(cov.corpus)} files indexed · {chunks} chunks"
+        cov = corpus_coverage_for(mill.settings, store=mill.store)
+        chunks = mill.store.count() if mill.index_ready else 0
+        return (
+            f"{len(cov.ingested)}/{len(cov.corpus)} files indexed · "
+            f"{chunks} chunks ({mill.settings.store_backend})"
+        )
 
     def boot() -> None:
         nonlocal busy
@@ -319,11 +323,7 @@ def main() -> None:
                     rebuild=rebuild,
                     on_status=lambda m: root.after(0, status_var.set, m),
                 )
-                cov = corpus_coverage(
-                    mill.settings.raw_docs_dir,
-                    mill.settings.chroma_dir,
-                    mill.settings.collection_name,
-                )
+                cov = corpus_coverage_for(mill.settings, store=mill.store)
                 cov_line = refresh_coverage_text(mill)
                 summary = f"Wrote {written} chunks.\n\n{format_coverage(cov)}"
             except Exception as exc:

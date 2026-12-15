@@ -27,8 +27,17 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.openai_base_url, DEFAULT_OPENAI_BASE_URL)
         self.assertEqual(settings.openai_api_key, "local")
         self.assertEqual(settings.llm_model, "auto")
-        self.assertEqual(settings.collection_name, "safety_docs")
+        self.assertEqual(settings.collection_name, "corpus")
+        self.assertEqual(settings.store_backend, "lance")
         self.assertEqual(settings.top_k, 10)
+
+    def test_load_settings_invalid_store_backend_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / "bad.env"
+            env_path.write_text("STORE_BACKEND=sqlite\n", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ValueError):
+                    load_settings(dotenv_path=env_path)
 
     def test_load_settings_reads_env_without_network(self):
         with tempfile.TemporaryDirectory() as tmp:

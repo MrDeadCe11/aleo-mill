@@ -20,7 +20,7 @@ def _settings(tmp: Path) -> Settings:
         llm_model="auto",
         embedding_model="test-embed",
         raw_docs_dir=tmp / "raw",
-        chroma_dir=tmp / "chroma",
+        lance_dir=tmp / "lance",
         collection_name="test",
         top_k=5,
         min_cosine=0.2,
@@ -97,55 +97,51 @@ class RuntimeTests(unittest.TestCase):
             root = Path(tmp)
             mill = Mill(_settings(root))
             fake_emb = object()
-            fake_collection = MagicMock()
-            fake_collection.count.return_value = 3
-            fake_chroma = MagicMock()
-            fake_chroma.get_or_create_collection.return_value = fake_collection
+            fake_store = MagicMock()
+            fake_store.count.return_value = 3
 
             with (
                 patch("mill.runtime.LocalEmbeddings", return_value=fake_emb) as emb_fn,
-                patch("mill.runtime.chromadb.PersistentClient", return_value=fake_chroma),
+                patch("mill.runtime.open_store", return_value=fake_store) as open_fn,
             ):
                 self.assertIs(mill.ensure_embeddings(), fake_emb)
                 self.assertIs(mill.ensure_embeddings(), fake_emb)
                 self.assertEqual(emb_fn.call_count, 1)
 
-                self.assertIs(mill.ensure_index(), fake_collection)
-                self.assertIs(mill.ensure_index(), fake_collection)
-                fake_chroma.get_or_create_collection.assert_called_once()
+                self.assertIs(mill.ensure_store(), fake_store)
+                self.assertIs(mill.ensure_index(), fake_store)
+                open_fn.assert_called_once()
 
             mill.reset_index_handle()
-            with patch("mill.runtime.chromadb.PersistentClient", return_value=fake_chroma):
-                mill.ensure_index()
-            self.assertEqual(fake_chroma.get_or_create_collection.call_count, 2)
+            with patch("mill.runtime.open_store", return_value=fake_store) as open_fn:
+                mill.ensure_store()
+                open_fn.assert_called_once()
 
     def test_retrieve_reuses_warmed_resources(self):
         with tempfile.TemporaryDirectory() as tmp:
             mill = Mill(_settings(Path(tmp)))
             fake_emb = MagicMock()
             fake_emb.embed_query.return_value = [0.1, 0.2]
-            fake_collection = MagicMock()
-            fake_collection.metadata = {"hnsw:space": "cosine"}
-            fake_collection.query.return_value = {
-                "documents": [["passage"]],
-                "metadatas": [[{"source": "a.pdf", "page": 1}]],
-                "distances": [[0.1]],
-                "ids": [["id1"]],
-            }
-            fake_collection.get.return_value = {
-                "ids": [],
-                "documents": [],
-                "metadatas": [],
-            }
+            fake_store = MagicMock()
+            fake_store.vector_search.return_value = [
+                {
+                    "id": "id1",
+                    "text": "passage",
+                    "metadata": {"source": "a.pdf", "page": 1},
+                    "cosine": 0.9,
+                }
+            ]
+            fake_store.lexical_search.return_value = []
+            fake_store.exact_search.return_value = []
             mill._embeddings = fake_emb
-            mill._collection = fake_collection
+            mill._store = fake_store
 
             with patch("grain.embeddings.LocalEmbeddings") as emb_ctor:
                 hits = mill.retrieve("lockout tagout", k=3)
 
             emb_ctor.assert_not_called()
-            fake_collection.query.assert_called_once()
-            self.assertEqual(fake_collection.query.call_args.kwargs["n_results"], 3)
+            fake_store.vector_search.assert_called_once()
+            self.assertEqual(fake_store.vector_search.call_args.kwargs["k"], 3)
             self.assertEqual(len(hits), 1)
             self.assertEqual(hits[0]["id"], "id1")
 
@@ -163,16 +159,14 @@ class RuntimeTests(unittest.TestCase):
                 error="offline",
             )
             fake_emb = object()
-            fake_collection = MagicMock()
-            fake_collection.count.return_value = 0
-            fake_chroma = MagicMock()
-            fake_chroma.get_or_create_collection.return_value = fake_collection
+            fake_store = MagicMock()
+            fake_store.count.return_value = 0
 
             with (
                 patch("mill.runtime.probe_chat", return_value=probe),
                 patch("mill.runtime.LocalEmbeddings", return_value=fake_emb),
                 patch("mill.runtime.LocalReranker", return_value=object()),
-                patch("mill.runtime.chromadb.PersistentClient", return_value=fake_chroma),
+                patch("mill.runtime.open_store", return_value=fake_store),
             ):
                 report = mill.warmup(chat=True, on_status=notes.append)
 
@@ -189,15 +183,13 @@ class RuntimeTests(unittest.TestCase):
     def test_default_warmup_requires_no_chat_server(self):
         with tempfile.TemporaryDirectory() as tmp:
             mill = Mill(_settings(Path(tmp)))
-            fake_collection = MagicMock()
-            fake_collection.count.return_value = 5
-            fake_chroma = MagicMock()
-            fake_chroma.get_or_create_collection.return_value = fake_collection
+            fake_store = MagicMock()
+            fake_store.count.return_value = 5
             with (
                 patch("mill.runtime.probe_chat") as probe_fn,
                 patch("mill.runtime.LocalEmbeddings", return_value=object()),
                 patch("mill.runtime.LocalReranker", return_value=object()),
-                patch("mill.runtime.chromadb.PersistentClient", return_value=fake_chroma),
+                patch("mill.runtime.open_store", return_value=fake_store),
             ):
                 report = mill.warmup()
             probe_fn.assert_not_called()
