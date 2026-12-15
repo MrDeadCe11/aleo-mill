@@ -1,45 +1,19 @@
-# Building the safety documentation library
+# Seed test corpus (`data/raw/`)
 
-Goal: ~20–50 documents that look like what a real site would hand an FDE — not a textbook dump.
+Mill is domain-agnostic and accepts any local directory via `RAW_DOCS_DIR`. The repo includes a convenience script to fetch a small public-domain PDF set (~38 OSHA/NIOSH publications) as an immediate, rights-clear test corpus for exercising ingest, OCR, hybrid retrieval, and fail-closed refusal.
 
-Implementation order lives in [PLAN.md](PLAN.md). This file is only about **what to put in `data/raw/`**.
-
-## Tier 1 — seed (done)
+## Populate seed docs
 
 ```bash
-# needs: uv sync  (httpx)
 uv run python scripts/fetch_seed_docs.py
-# ingest comes after YOU implement it
+uv run aleo-mill ingest --rebuild
+uv run aleo-mill status
 ```
 
-Public-domain OSHA + NIOSH (~38 pubs), vertical lean:
+## Layout
 
-| Lane | Examples |
-|---|---|
-| Construction / fall | Construction digest, scaffolds, ladders, fall protection/training, excavation |
-| Energy / industrial | LOTO, electrical hazards, machine guarding / amputations |
-| Confined space | OSHA 3138 + NIOSH confined spaces |
-| Chemical / plant | HazCom, silica, PSM, bloodborne, NIOSH pocket guide + respirator logic |
-| Programs | JHA, EAP/emergencies, PPE, training requirements, SH programs |
+- `data/raw/osha/`, `data/raw/niosh/` — fetched public-domain seed PDFs (gitignored).
+- `data/raw/custom/` — drop any local test files here (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images).
+- `evals/questions.jsonl` — seed grounded + out-of-corpus prompts for baseline regression checks against the seed docs.
 
-## Tier 2 — site layer (`data/raw/custom/`)
-
-This is the FDE signal. Add ≥5 site-shaped docs (synthetic OK if realistic):
-
-- Emergency action plan for a named site
-- LOTO procedure for 1–2 named machines
-- PPE matrix by area
-- Contractor orientation checklist
-- A few SDS PDFs
-- Redacted incident / near-miss writeup
-
-## Tier 3 — evals
-
-`evals/questions.jsonl` — in-corpus questions + must-refuse site-specific ones.
-
-## Done when
-
-- [x] Seed PDFs downloaded
-- [ ] ≥5 custom/site docs in `data/raw/custom/`
-- [ ] Eval set exercised against Qwen answers
-- [ ] At least two questions that must refuse
+Nothing in Mill's core code depends on this corpus; point `RAW_DOCS_DIR` at any other folder to index a different library.

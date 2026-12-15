@@ -1,71 +1,77 @@
 # Architecture — Aleo Mill
 
-**Aleo Mill** digests a local corpus (grain → flour) and exposes a deterministic, LLM-free query surface by default. Consumer apps (chat, Binder, Proof, Tin) call Mill's `status` / `ingest` / `query` / `retrieve` / `resolve` contract and never re-ingest.
+**Aleo Mill** digests local documents (grain → flour) and exposes a deterministic, LLM-free query surface by default. Downstream apps (chat UIs, Binder, Proof, Tin) call Mill's `status` / `ingest` / `retrieve` / `query` / `resolve` contract and never re-ingest.
+
+For roadmap and planned upgrades (`SpanStore`/LanceDB, `needles` table, Docling adapter, OCR-aware flour): [PLAN.md](PLAN.md). Family map: [ALEO.md](ALEO.md).
 
 ```
-data/raw/**/*.pdf
+data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
         │
         ▼
-   [1] load + OCR + chunk + hashed span_id    ← grain/ingest.py, grain/spans.py
+   [1] read + OCR fallback + chunk + span_id   ← grain/readers.py, grain/ingest.py, grain/spans.py
         │
         ▼
-   [2] embed chunks (local)                   ← grain/embeddings.py
+   [2] embed chunks (local)                    ← grain/embeddings.py
         │
         ▼
-   [3] Chroma + in-memory BM25 index          ← data/processed/chroma, grain/lexical.py
+   [3] Chroma + in-memory BM25                 ← data/processed/chroma, grain/lexical.py
+       (next: SpanStore → LanceDB + Tantivy + needles)
         │
    query
         │
         ▼
-   [4] hybrid retrieve (vector + BM25 + exact)← grain/retrieve.py
+   [4] hybrid retrieve (vector + BM25 + exact) ← grain/retrieve.py
         │
         ▼
-   [5] filter + local cross-encoder rerank    ← mill/evidence.py, grain/rerank.py
+   [5] filter + local cross-encoder rerank     ← mill/evidence.py, grain/rerank.py
         │
         ▼
-   [6] [opt-in] LLM rewrite / applicability   ← mill/pipeline.py (MILL_LLM_STAGES)
+   [6] [opt-in] LLM rewrite / applicability    ← mill/pipeline.py (MILL_LLM_STAGES)
         │
         ▼
-   SpanRefs (+ resolve by id) + data/runs/    → CLI | Workbench GUI | Binder | Proof | Chat app
+   SpanRefs (+ resolve by id) + data/runs/     → CLI | Workbench GUI | Binder | Proof | Chat apps
 ```
 
 ## Components (`src/grain`, `src/mill`, `src/app`)
 
 | Module | Job |
 |---|---|
-| `grain/spans.py` | Content-addressed `span_id` (`sha256(source, page, ordinal, text)[:16]`), `SpanRef` helpers; later optional `bbox` / `alts` / `quality` on flour |
-| `grain/ingest.py` | Load/OCR → chunk → dedup by `span_id` → embed → persist (Slice C: multi-hypothesis OCR + boxes + quality stamps) |
+| `grain/readers.py` | Extension-dispatched document readers (PDF + Tesseract OCR, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images) |
+| `grain/spans.py` | Content-addressed `span_id` (`sha256(source, page, ordinal, text)[:16]`), `SpanRef` builders |
+| `grain/ingest.py` | Walk corpus → read → chunk → dedup/prune orphans per file → embed → persist; corpus coverage |
 | `grain/embeddings.py` | Local SentenceTransformer embedder (offline-first HF cache) |
-| `grain/lexical.py` | In-memory Okapi BM25 index over Chroma chunks (Slice C: OCR-aware fuzzy beside exact/BM25) |
+| `grain/lexical.py` | In-memory Okapi BM25 over stored chunks (target: disk-backed Tantivy FTS via `LanceStore`) |
 | `grain/rerank.py` | Local CrossEncoder reranker (offline-first HF cache) |
-| `grain/retrieve.py` | Hybrid retrieval: vector top-k + BM25 top-k + exact identifier `$contains` (+ OCR alts / fuzzy when Slice C lands) |
-| `mill/config.py` | Offline `.env` loader + `save_env_values` + optional `probe_chat` |
-| `mill/runtime.py` | Long-lived `Mill` runtime caching embeddings, reranker, BM25, Chroma, optional LLM client |
+| `grain/retrieve.py` | Hybrid retrieval: vector top-k + BM25 top-k + exact identifier `$contains` |
+| `mill/config.py` | Offline `.env` loader, `save_env_values`, optional `probe_chat` |
+| `mill/runtime.py` | Long-lived `Mill` runtime caching embeddings, reranker, BM25, index handle, optional LLM client |
+| `mill/evidence.py` | Per-query `EvidenceStore`, query normalization, candidate filtering |
+| `mill/budget.py` | Token window packing for opt-in LLM stages |
 | `mill/pipeline.py` | `run_query()` → `QueryResult` (`SpanRef`s + `span_ids` + stamped `Run`) |
+| `mill/llm.py`, `mill/prompts.py` | Opt-in local OpenAI-compatible structured JSON client (`rewrite`, `assess`) |
 | `mill/runs.py` | Append-only JSONL exhaust under `data/runs/YYYYMMDD.jsonl` |
-| `app/cli.py`, `app/gui.py` | Headless CLI + Config & Corpus Workbench GUI |
+| `app/cli.py`, `app/gui.py`, `app/lifecycle.py` | Headless CLI (`aleo-mill`) + Config & Corpus Workbench GUI |
 
 ## Plugin seams
 
-Mill is a pipeline of replaceable stages. Built-ins ship in-tree; packs swap a stage without forking the digester. Full stage table and rules: [PLAN.md — Plugin architecture](PLAN.md#plugin-architecture-language--and-domain-agnostic-core).
+Mill is built as replaceable local stages with in-tree defaults. Third-party tools (e.g. Docling, LanceDB) sit *behind* Mill adapters so domain packs can compose per-corpus capabilities without vendor lock-in. Full rules: [PLAN.md — Plugin architecture](PLAN.md#plugin-architecture-language--and-domain-agnostic-core).
 
-| Seam | Today | Direction |
+| Seam | Today | Planned direction |
 |---|---|---|
-| Document reader | `reader=` on ingest; extension dispatch in `grain/readers.py` | Registered readers / format packs |
-| OCR / HTR | Tesseract `eng` print in `readers.py` | Slice C: multi-hypothesis alts + **English form-handwriting engine (current stack)**; Greek manuscript HTR as future external pack |
-| Embeddings | `LocalEmbeddings` + `EMBEDDING_MODEL` | Embedder interface; stamp + rebuild |
-| Vector store | Chroma | Store interface behind same retrieve contract |
-| Lexical / fuzzy | BM25 in `lexical.py` | Confusion-table hook (Slice C); alternate lexical backends |
-| Exact / needles | OSHA-ish identifier regex in `retrieve.py` | Needle plugin / table |
-| Rerank | `grain/rerank.py` | Reranker interface |
-| Retrieval backend | `RETRIEVAL_BACKEND` | Already a backend switch; keep post-retrieve path shared |
-
-Domain siblings (Binder, Proof, Greek patristic/HTR pack) **consume** Mill or **register** stage plugins; they do not re-implement ingest/index.
+| Document reader | `reader=` on ingest; dispatch in `grain/readers.py` | Registered readers by extension/corpus + optional Docling adapter |
+| OCR / HTR | Tesseract print in `readers.py` | Multi-hypothesis `alts`, boxes, quality flags, English form handwriting; external HTR packs |
+| Normalizer / hygiene | Minimal whitespace cleanup | Pluggable Unicode NFKC, de-hyphenation, header/footer strip, chunk `role` tagging |
+| Embeddings | `LocalEmbeddings` (`EMBEDDING_MODEL`) | Embedder interface; stamped on index + `Run` |
+| Store (vector + FTS) | Chroma + in-memory BM25 | `SpanStore` interface → `ChromaStore` / `LanceStore` (LanceDB + Tantivy + nested metadata) |
+| Exact / needles | `IDENTIFIERS` regex + `$contains` | `needles` table + two-layer discovery + human-curated `needles.yaml` + domain extractors |
+| Rerank | `LocalReranker` (`RERANKER_MODEL`) | Reranker interface |
+| Retrieval backend | `embeddings` | Backend switch (`embeddings` \| `pageindex`) sharing post-retrieve stages |
 
 ## Hard constraints
 
-1. **Runs LLM-free by default** — works on any local CPU box with no chat server running.
-2. **Everything stays on-box** — embeddings, reranker, index, and optional LLM calls never leave the machine.
-3. **Durable Span IDs** — consumers pass `span_id`s instead of raw text blobs and call `resolve` out of band.
-4. **No prose synthesis in Mill** — Mill returns ranked, viable spans; consumer apps own chat/form presentation.
-5. **Stages are pluggable** — OCR/HTR, embed, vectorize, lexical, needles, rerank swap via interfaces; flour contract and stamps stay stable.
+1. **LLM-free by default** — runs on any local CPU box with no chat server.
+2. **Everything stays on-box** — readers, OCR, embeddings, reranker, index, and optional LLM calls never send corpus bytes off the machine.
+3. **Durable Span IDs** — downstream callers pass `span_id`s and call `resolve` out of band instead of duplicating text blobs.
+4. **No prose synthesis in Mill** — Mill returns ranked, verifiable spans (or empty/low-quality signals); consumer apps own chat, formatting, and domain workflows.
+5. **No silent drops** — failed files, duplicates, and unreadable pages are recorded explicitly rather than quietly skipped.
+6. **Pluggable without lock-in** — stage backends swap behind Mill's canonical document/span contract and stamp every index and `Run`.

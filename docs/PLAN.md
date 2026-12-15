@@ -1,214 +1,231 @@
 # Build plan: Aleo Mill
 
-This repo is **Aleo Mill** — point it at local grain, grind an index, answer with citations or refuse. Safety procedures under `data/raw/` are the first proof grain, not the product ceiling.
+This repo is **Aleo Mill** — a generalized, local-only document digester. Point it at raw grain on disk, grind an index, and return ranked, durable `SpanRef`s (with on-demand quote/geometry resolution and stamped run exhaust).
 
-Family map, sibling repos, and later products (Sieve, Binder, Proof, …): [ALEO.md](ALEO.md). Workshop details: [IMPLEMENTATION.md](IMPLEMENTATION.md).
-
-**This plan covers Mill only.** Scoring exhaust and promoting evals is **Proof**. Site form fill/review is **Binder**. Mill’s job for those apps is a stable query surface and append-only flour on disk.
+**Mill is pure data processing — not a chatbot.** The default pipeline runs with zero chat LLM (`retrieve` → filter → local cross-encoder rerank). Optional LLM stages (`rewrite`, `assess`) are opt-in and return structured JSON IDs, never prose chat. Conversational UIs, form fill/review (**Binder**), PII/retention culling (**Sieve**), and offline grading (**Proof**) live in sibling repos — see [ALEO.md](ALEO.md). Current system layout: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Scope
 
 | In Mill | Not Mill |
 |---|---|
-| Ingest, index, `retrieve`, `ask` | Offline scorer / data-scientist agent (**Proof**) |
-| Evidence-first graph + token budget | Promoting failures into `evals/` (**Proof**) |
-| Append stamped run exhaust | Form templates, field maps, draft review (**Binder**) |
-| CLI + GUI over the same contract | Shared runtime extraction (**Millstone**, later) |
-| Seed `evals/questions.jsonl` as fixtures Mill can replay | Who-asked audit product (**Bakelog**, later) |
-| Pluggable stage interfaces + built-in defaults | Domain packs / Greek HTR / facsimile UIs (siblings) |
-
-## Starting point
-
-In place: settings, local OpenAI-compatible chat, cached local embeddings, PDF ingest with OCR fallback, Chroma vector + identifier retrieval, single-turn `ask()`, GUI chat.
-
-Partial: LangGraph modules (`graph.py`, `evidence.py`, `budget.py`) and graph unit tests exist, but live `ask()` still does retrieve → one chat call. CLI stubs (`doctor`, `ingest`, `retrieve`, `ask`) are mostly unwired; `gui` works.
-
-Keep the existing index. A graph change does not require re-ingestion. Today `TOP_K` limits vector candidates, not input tokens: exact identifier matches can add more.
+| Multi-format ingest, hygiene, chunking, indexing | Prose chat / conversational assistant |
+| `status`, `ingest`, `retrieve`, `query`, `resolve` | Offline eval scoring & promotion (**Proof**) |
+| Hybrid retrieval (vector + FTS + needles) + local rerank + opt-in LLM stages | Form templates, field mapping, review UI (**Binder**) |
+| Append-only stamped `Run` exhaust (`data/runs/`) | Upstream PII/retention redaction (**Sieve**) |
+| Scalable local `SpanStore` (`ChromaStore` → `LanceStore`) | Shared runtime package (**Millstone**, later) |
+| Pluggable stage interfaces + built-in defaults | Audit trail product (**Bakelog**, later) |
+| OCR-aware flour (`bbox`, `alts`, `quality`, English form handwriting) | Domain packs / script-specific HTR / facsimile UIs (siblings) |
 
 ## Flour shapes (inter-app contract)
 
-Mill produces three shapes. Other Aleo apps consume them; they do not re-ingest.
+Mill produces three shapes. Downstream Aleo apps consume them and never re-ingest.
 
 | Shape | From | Consumers |
 |---|---|---|
-| **`Span`** | `retrieve` / graph hits | Binder, Tin, Proof |
-| **`Answer`** | `ask` | GUI, CLI `--json`, any headless caller |
-| **`Run`** | every completed turn → `data/runs/YYYYMMDD.jsonl` | Proof (later Bakelog) |
+| **`SpanRef` / `Span`** | `retrieve`, `query`, `resolve` | Binder, Tin, Proof, chat clients |
+| **`QueryResult`** | `query` | CLI `--json`, Workbench GUI, headless callers |
+| **`Run`** | every `query` → `data/runs/YYYYMMDD.jsonl` | Proof (later Bakelog) |
 
-**`Span`:** `id`, `source`, `page`, `text`, `score` (plus whatever metadata already on the hit). OCR-aware flour (Slice C) extends this with optional `bbox`, `alts`, and `quality` — see below; consumers ignore unknown fields.
+**`SpanRef` (thin handoff):** `id` (16-hex content-addressed `span_id`), `source`, `page` (or `locator` + `locator_type`), `score`, optional `text`. Full `Span` (from `resolve`) adds `text`, `headings`, `role`, and optional OCR-aware fields (`bbox`, `alts`, `quality`). Consumers ignore unknown fields.
 
-**`Answer`:** `question`, `text`, `outcome` in `ready|partial|refuse|clarify`, `citations`, `contexts` (spans used or considered).
+**`QueryResult`:** `query`, `effective_query`, `spans` (ordered `SpanRef`s), `span_ids`, `trace`, `run`.
 
-**`Run` (exhaust):** one JSON object per turn. No API keys, no full settings dump. Chat/GUI only **append**; they never rewrite `evals/`.
+**`Run` (exhaust):** one JSON object per query. No API keys, no full settings dumps. Mill only **appends**; it never modifies `evals/`.
 
 ```json
 {
   "id": "uuid",
   "ts": "ISO-8601",
   "question": "...",
-  "intent": "qa",
-  "eval_id": null,
-  "trace": ["search", "filter", "pack", "judge", "assess", "render"],
+  "effective_query": "...",
+  "trace": ["search", "filter", "rerank"],
   "queries_run": ["..."],
   "retrievals": [{"query": "...", "hit_ids": ["..."], "distances": [0.2]}],
-  "offered": ["E1", "E2"],
-  "kept": ["E2"],
-  "decision_path": [
-    {"decision": "ready", "gap": "", "next_query": ""}
-  ],
-  "answer": "...",
-  "citations": [{"source": "osha3120", "page": 4}],
+  "kept": ["a1b2c3d4e5f60718"],
+  "citations": [{"source": "manual.pdf", "page": 4}],
   "outcome": "ready",
-  "prompt_tokens": [1200],
-  "completion_tokens": [80],
+  "prompt_tokens": [],
+  "completion_tokens": [],
   "retrieval_count": 1,
   "stamp": {
+    "store_backend": "lance",
     "retrieval_backend": "embeddings",
     "embedding_model": "...",
-    "llm_model": "..."
+    "reranker_model": "...",
+    "llm_stages": [],
+    "llm_model": null
   },
   "label": null
 }
 ```
 
-**`label` (optional overlay):** Mill leaves `null`. GUI thumbs or Proof may fill it later. Shape stays small so apps agree:
+**`label` (optional overlay):** Mill leaves `null`. Proof or a human reviewer may attach it later:
 
 ```json
 {
   "verdict": "pass|fail|unset",
-  "fail_stage": "retrieved|offered|selected|rendered|refuse|null",
-  "source": "thumb|proof|auto",
+  "fail_stage": "retrieved|filtered|reranked|assessed|refuse|null",
+  "source": "proof|human|auto",
   "notes": ""
 }
 ```
 
-Proof grades runs by `stamp`, proposes promotions into `evals/questions.jsonl`, and may write labels back onto run records. That loop improves the next Mill change; it does not retrain or auto-edit the digester.
+## Plugin architecture (language- and domain-agnostic core)
+
+Mill core stays domain- and script-blind. Heavy stages sit behind replaceable interfaces with built-in defaults; domain packs register per corpus without forking Mill.
+
+| Stage | Built-in default | Plugin replaces / extends |
+|---|---|---|
+| **Document reader** | `grain/readers.py` by extension (`pypdf`, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images) | Optional Docling adapter; custom formats / IIIF / TEI |
+| **OCR / HTR** | Tesseract print (`-l` configurable) + **English form-handwriting engine** | Extra OCR engines for `alts`; manuscript HTR packs |
+| **Normalizer** | Unicode NFKC + de-hyphenation + ligature cleanup | Script normalizers (polytonic Greek, diacritics, domain folds) |
+| **Confusion / fuzzy table** | Generic OCR confusion hook (Slice C) | Per-script OCR/HTR confusion weights |
+| **Chunker** | Structure-aware heading/item split with window fallback | Domain chunkers (forms, tables, TEI, manuscript lines) |
+| **Embedder** | Local SentenceTransformer (`EMBEDDING_MODEL`) | Alternate local embedding backends |
+| **SpanStore (vector + FTS)** | Chroma → **LanceDB** (`STORE_BACKEND`) | Alternate local stores behind `SpanStore` |
+| **Exact / needles** | Two-layer programmatic discovery + `needles` table + `needles.yaml` | Domain needle extractors (codes, tags, shelfmarks, citations) |
+| **Reranker** | Local CrossEncoder (`RERANKER_MODEL`) | Alternate local rerankers |
+| **Retrieval backend** | `embeddings` (later `pageindex`) | Alternate candidate generators behind the same post-retrieve path |
+
+**Rules:**
+1. **Stable flour contract** — plugins may add optional Span fields; they must not break `id`/`source`/`page`/`text`/`score` or the `status`/`ingest`/`retrieve`/`query`/`resolve` surface.
+2. **Stamp everything** — active store, reader/OCR engines, embedder, reranker, normalizer, and retrieval backend are stamped on the index and every `Run`; mismatch requires `--rebuild`.
+3. **On-box only** — all plugins execute locally; corpus bytes never leave the machine.
+4. **Explicit discovery** — configure via env / corpus config / entry points, not import magic; one active backend per stage per process unless explicitly multi (e.g. OCR `alts`, needle extractors).
+5. **No parser lock-in; per-corpus composition** — third-party parsers (such as Docling) sit *behind* Mill's reader adapter and translate into Mill's own canonical document/span structures at the boundary. Vendor types never leak into Mill core, `SpanStore`, or downstream contracts. A corpus profile can mix readers by file type (e.g. Docling for complex PDFs, built-in readers for EPUB/CSV, custom plugins for TEI/IIIF) and attach corpus-specific stages (handwriting HTR, OCR `alts`, normalizers, needle extractors, custom chunkers) on top of or instead of Docling.
 
 ## Retrieval backends
 
-The graph always consumes candidate passages with stable IDs, text, source, and page. How candidates are found is a **backend**, not a chat-model setting.
+Candidate generation is configurable; post-retrieve filtering, reranking, and `Run` exhaust stay shared.
 
-| Mode | When | Cost | Failure mode |
+| Mode | When | Cost | Tradeoff |
 |---|---|---|---|
-| **`embeddings`** (default) | Day-to-day / thrift | One embed + ANN | Similarity ≠ applicability (filter/judge) |
-| **`pageindex`** (later) | Rich setup / long manuals | LLM tree navigation | Weak chat models navigate poorly; scanned PDFs need OCR first |
+| **`embeddings`** (default) | Day-to-day / thrift / large corpora | Local embed + ANN + FTS + needles | Similarity ≠ applicability (mitigated by rerank / opt-in `assess`) |
+| **`pageindex`** (later) | Setup / accuracy on long structured manuals | Local LLM tree navigation | Weak models navigate poorly; scans need OCR first |
 
-Rules:
+One active `RETRIEVAL_BACKEND` per process; separate on-disk stores (`data/processed/lance/` vs `data/processed/pageindex/`); local-only endpoints; `needles` lookup stays active beside either backend.
 
-1. One active backend per process (`RETRIEVAL_BACKEND`). No silent fallback that mixes spaces.
-2. Separate on-disk stores (`data/processed/chroma/…` vs `data/processed/pageindex/…`).
-3. Local PageIndex only for v1 (same chat URL). Exact-token `$contains` stays beside either backend.
-4. Same post-retrieve path: filter → pack → judge → assess → render. Stamp the backend on every `Run`.
+## Lessons from Docling & haiku.rag (vs. Mill today)
 
-Swapping MiniLM for another embedding model stays inside `embeddings` (`EMBEDDING_MODEL` + rebuild). PageIndex is a different strategy.
+Docling (MIT document parser) and haiku.rag (embedded local digester on LanceDB + Docling) solve provenance and structure problems Mill has not addressed yet.
 
-**Build order:** ship Slice A on `embeddings`. Add a `Retriever` interface + stamp when wiring exhaust. PageIndex only after a strong enough local chat model is the setup default—or treat PageIndex-on-small-models as experiment, not the thrift path.
+| Area | Mill today | Docling / haiku.rag | Action for Mill |
+|---|---|---|---|
+| **Intermediate format** | Flat page text (`{path, page_number, content}`) | Lossless structured JSON (items, tables, headings, `prov`) | Stop discarding layout before chunking; persist a per-source structure sidecar when readers emit layout/boxes. |
+| **Chunking** | Page-local character windows (`pack_blocks`) | Structure-aware `HybridChunker` (item/heading boundaries + token cap) | Add heading breadcrumbs (`headings: list[str]`) and item/heading-aware chunking before falling back to char windows. |
+| **Provenance & boxes** | Chunk metadata has `source`, `page`, `ordinal` | Two-layer: thin chunk refs → resolve `bbox` on demand against stored structure + original | Keep `SpanRef` thin; resolve `bbox` geometry and item refs via `resolve()`. Document one page-local coordinate origin. |
+| **Context expansion** | Returns matched chunk as-is | Section-aware `expand_context` bounded by budget | Add `resolve(..., expand=True)` to pull enclosing section context so governing qualifiers stay attached. |
+| **Storage & FTS** | Chroma + in-memory Python BM25 | Embedded LanceDB (Arrow + Tantivy FTS + nested metadata + snapshots) | Migrate behind `SpanStore` to `LanceStore` (see Storage & scale below). |
+| **Default query path** | **LLM-free** (hybrid + rerank; LLM opt-in) | Agentic LLM RAG | Keep Mill's LLM-free default; downstream apps own chat/prose. |
+| **OCR uncertainty & forms** | Planned below: `alts`, confusion fuzzy, `quality`, form handwriting | Single-string OCR; no confusion table or form blank-vs-failed semantics | Build Mill's OCR-aware flour — this is the gap standard RAG misses. |
 
-## Plugin architecture (language- and domain-agnostic core)
+**Docling integration rule:** ship Docling as an optional extra behind `grain/readers.py` (so lightweight installs stay lean and fast), translate into Mill's canonical document model at the boundary, and support air-gapped execution via prefetched weights (`docling-tools models download` + `DOCLING_ARTIFACTS_PATH`).
 
-Mill core stays script-blind. Every heavy stage is a **replaceable plugin** with a built-in default; packs (English forms, Greek HTR, plant needles) register without forking Mill.
+## Storage & scale plan (DB upgrade)
 
-| Stage | Default (in-tree) | Plugin replaces |
+Six bottlenecks in the current stack will break on large corpora (10k+ files / 1M+ chunks) or block OCR-aware metadata:
+
+1. **In-memory BM25 (`grain/lexical.py`)** — loads every chunk and metadata into Python RAM on startup.
+2. **Unbatched embed + upsert (`grain/ingest.py`)** — embeds whole files in one call and hits Chroma's SQLite batch ceiling.
+3. **No file manifest** — re-reads, re-chunks, and re-OCRs every file on disk before checking chunk hashes.
+4. **Full-collection metadata scan (`_stored_sources`)** — `status` scans every chunk just to list indexed files.
+5. **Unbounded exact search (`$contains`)** — no `limit` and full-corpus substring scan.
+6. **Chroma flat metadata** — scalar-only (`str|int|float|bool`) cannot natively store `headings`, `bbox`, `alts`, or `quality`.
+
+### Upgrade steps
+
+1. **Extract `SpanStore` interface (`grain/store.py`)** — remove direct `chromadb.Collection` coupling from `runtime`, `ingest`, `retrieve`, and `lexical`:
+   - `vector_search(qvec, k, filters)` · `lexical_search(query, k, filters)` · `needle_search(keys, limit)` · `resolve(ids)`
+   - `upsert_batch(chunks)` · `delete_source(source)` · `list_sources()` · `count()`
+   - `get_manifest()` · `upsert_manifest(entry)` · `delete_manifest(source)`
+   - `read_stamp()` · `write_stamp(stamp)`
+2. **File manifest + batched ingest + bounded exact lookup** — store `source → {sha256, mtime, size, chunk_count, doc_date, status, duplicate_of, stamp}` so unchanged files skip open/OCR and `status` is O(files); embed & upsert in fixed batches (64–256 chunks).
+3. **Wrap Chroma as `ChromaStore`** — proves the seam without breaking existing indexes.
+4. **Implement `LanceStore` (LanceDB under `data/processed/lance/`)**:
+   - Single embedded directory (no daemon): Arrow columnar vectors + disk-backed **Tantivy Unicode BM25 FTS** + native nested structs/lists (`headings`, `bbox`, `alts`, `quality`, `doc_item_refs`) + `files` manifest table + `documents` structure sidecar table + `needles` table + MVCC snapshots/vacuum.
+   - Select via `STORE_BACKEND=lance|chroma` (defaulting to `lance` once proven; stamped on index + `Run`).
+
+## Needles table & two-layer discovery (human-in-the-loop)
+
+Replace the hardcoded `IDENTIFIERS` regex + full-collection `$contains` scan with a dedicated indexed **`needles` table** built programmatically per corpus and reviewable by a human.
+
+### Two-layer programmatic discovery
+
+1. **Layer 1 — Per-chunk shape & plugin extractors (at ingest, zero corpus state):**
+   - Generic structural shapes: alphanumeric codes/tags mixing letters+digits with `-`, `.`, `/`, `_` (`P-104B`, `SOP-412`, `1910.147`, `50-00-0`, `ISO-9001`, `VFD-09`) and short all-caps acronyms (`LOTO`, `SDS`, `RFC`, `API`).
+   - Pluggable domain extractors (`extract(text) -> list[Needle(kind, raw, key)]`) for regulatory codes, SKUs, equipment tags, legal citations, manuscript shelfmarks.
+   - Runs on canonical text **and** OCR `alts` (`is_alt=True`).
+2. **Layer 2 — Corpus-profiled discovery (post-ingest pass per corpus):**
+   - Repeated identifier / proper phrases (`Bay 4`, `North Boiler`, `Module X`, `Project Alpha`) filtered to a document-frequency sweet spot (`df >= 2` to drop OCR typos; `df <= 20%` of docs to drop boilerplate).
+   - Table / form label values when readers preserve structure (`Equipment ID:`, `Model:`, `Document #:`).
+   - Recurring non-dictionary tokens (proprietary gear, chemical/part codes). Excludes `low`/`unreadable` OCR spans.
+
+### Human-in-the-loop review workflow
+
+- Mill writes discovered candidates + stats (`df`, sample `raw` forms, `kind`) to a generated file (`data/processed/<store>/needles.discovered.yaml`).
+- A human curates a separate override file (`config/needles.yaml` or `<corpus>/needles.yaml`) so re-running discovery never clobbers manual edits:
+  - `include:` — force-add missed terms/tags/phrases, with optional `aliases:` mapping variants to one `key`.
+  - `exclude:` — blocklist noisy/boilerplate candidates.
+- CLI: `aleo-mill needles discover` → human reviews/edits `needles.yaml` → `aleo-mill needles apply` rebuilds the `needles` table without re-embedding chunks.
+
+### `needles` table schema & query flow
+
+| Column | Type | Role |
 |---|---|---|
-| **Document reader** | `grain/readers.py` by extension | New formats / IIIF page fetchers |
-| **OCR / HTR** | Tesseract print (`-l` configurable) + **English form-handwriting engine (current stack)** | Extra engines / alts; Greek manuscript HTR as future sibling pack |
-| **Normalizer** | Light Unicode cleanup | Polytonic Greek, Hebrew niqqud strip, domain token folds |
-| **Confusion / fuzzy table** | None → Slice C generic hook | Per-script OCR/HTR confusion weights |
-| **Chunker** | Page/section chunk + overlap | Structure-aware (forms, TEI, manuscript lines) |
-| **Embedder** | Local SentenceTransformer (`EMBEDDING_MODEL`) | Other local embedding backends |
-| **Vector store** | Chroma | Alternate ANN stores (same stamp/rebuild rules) |
-| **Lexical index** | In-memory BM25 | Alternate lexical backends |
-| **Exact / needles** | Identifier `$contains` (+ later needle table) | Domain needle extractors (OSHA tags, shelfmarks, …) |
-| **Reranker** | Local CrossEncoder | Alternate local rerankers |
-| **Retrieval backend** | `embeddings` (later `pageindex`) | New backends behind the same post-retrieve path |
+| `key` | `string` (indexed) | Normalized lookup key (shared `normalize_needle()`) |
+| `raw` | `string` | Surface form as found |
+| `kind` | `string` | `code` \| `acronym` \| `entity_num` \| `header_val` \| `custom` \| plugin kind |
+| `span_id` | `string` | Foreign key into `spans` |
+| `source` | `string` | Source path (for `delete_source` cleanup) |
+| `is_alt` | `bool` | `false` = canonical text; `true` = OCR alt |
+| `confidence` | `float` | `1.0` for native text; OCR confidence for scanned alts |
 
-Rules:
+**Query time:** run the exact same `normalize_needle()` + Layer-1 extractors + compiled Layer-2/override matcher on the query → indexed lookup on `needles.key` with a hard `limit` → optional confusion-table fallback (`O↔0`, `I/l↔1`) ranked below exact hits → resolve `span_id`s and merge before rerank.
 
-1. **Stable flour contract** — plugins may add optional Span fields; they must not break `id` / `source` / `page` / `text` / `score` or the `status` / `ingest` / `retrieve` / `ask` / `resolve` surface.
-2. **Stamp everything** — active reader, OCR/HTR engine(s), embedder, vector store, and retrieval backend appear on index + `Run`; mismatch → `--rebuild`.
-3. **On-box only** — plugins run locally; no cloud OCR/embed path for corpus bytes.
-4. **Discovery** — prefer explicit config / entry points (package or sibling path) over import magic; one active implementation per stage per process unless the stage is explicitly multi (e.g. OCR alts).
-5. **Sibling packs** call Mill; they do not re-index. A “plugin” that only adds UI or corpus files is still a sibling repo.
+## Noise, hygiene & sharp corners
 
-Wire interfaces as Slice A/C land (start from existing `reader=` on ingest and `EMBEDDING_MODEL` / `RETRIEVAL_BACKEND`). Do not block Slice A on a full plugin loader.
+Core rule: **strip repetition, tag structure, score quality — never silently throw away pages.** Silent drops hide missing clauses or unreadable fields; explicit tags (`role`, `quality.tier`, `duplicate_of`, manifest `status`) let retrieval ignore noise by default while keeping `status`, Binder, and Proof honest.
 
-## Mill slices
+1. **Filesystem & hostile inputs:** skip hidden paths (`.git`, `.DS_Store`), Office lockfiles (`~$*.docx`), and symlinks resolving outside `RAW_DOCS_DIR`; content-hash exact duplicate files (`duplicate_of`); cap file size/pages/timeouts and handle password-protected/corrupt/non-UTF-8 files with explicit manifest `failed` rows.
+2. **Reading & layout:** trigger OCR on **mixed native + image PDF pages** (low text density or large embedded images, not only `not text.strip()`); skip DOCX tracked deletions (`w:del` / `w:moveFrom`); detect/correct scan rotation (OSD + deskew); repeat table headers across split chunks; track `locator_type` (`page` | `section` | `sheet:row` | `slide` | `chapter`) for non-paginated formats; flag `has_visuals=True` when figures/schematics/equations are present.
+3. **Text hygiene & chunking:** Unicode-aware tokenization (replace ASCII-only `[a-z0-9]+`) + Normalizer (NFKC, de-hyphenation, ligatures, soft hyphens); strip per-document running headers/footers/watermarks (>50% page repetition); tag chunk `role` (`body` | `toc` | `cover` | `index` | `table` | `footnote` | `boilerplate`) and down-rank non-body by default; preserve cross-page conditions via structure-aware chunking + `expand`.
+4. **Indexing & retrieval hygiene:** per-file atomic commits across `spans`/`needles`/`manifest`; optional per-source diversity cap so one giant file cannot flood `top_n`; store document dates/revisions in the manifest; down-rank `low` OCR quality and surface `unreadable` pages explicitly. (Upstream PII/retention culling belongs to **Aleo Sieve**.)
 
-### A. Cited Q&A with a bounded second search
+## OCR-aware flour (generic scanned & form corpora)
 
-1. Point `ask()` at the graph (`run_turn`). Keep corpus status/ingest as direct paths, never model-selected tools. Preserve `on_status` for the GUI.
-2. Wire `search → filter → pack → judge → assess` with a per-turn evidence store. `assess` exits: **ready** → render; **need evidence** → one focused local follow-up by default; **need user input** → clarify and retain the pending gap. Repeated query, no new evidence, invalid model output, or exhausted budget → partial or abstain.
-3. Pack only whole, applicable excerpts (and their qualifiers). References identify **kept** evidence, not every retrieved candidate.
-4. Count chat requests against the served model’s context window; reserve completion (including reasoning). If it won’t fit, use already validated excerpts or ask for a narrower question—don’t guess capacity from the model name.
-5. Append a complete stamped `Run` on every terminal outcome (ready, refuse, partial, clarify, abort). Optional GUI thumb writes a `label` only; no scorer in this repo.
-6. Wire CLI: `doctor`, `status`, `ingest`, `retrieve`, `ask` (with `--json` for `Answer` / spans). GUI stays the interactive client over the same façade.
+Generic upgrades for any scanned, photographed, or mixed-print/handwriting corpus (manuals, filled forms, papers, manuscripts via sibling packs):
 
-**Done when:** one query succeeds on the first pass, another needs exactly one follow-up, and a third stops with a named gap. Exact-token matches cannot overflow the prompt. Every turn leaves a stamped run under `data/runs/`. Headless `ask` and GUI share behavior.
+1. **OCR alternatives (`alts`):** preserve alternate readings (multi-engine / native text layer) on the span and in `needles` (`is_alt=True`) so lexical/needle search hits any hypothesis while canonical `text` drives display and `span_id`.
+2. **OCR-aware fuzzy lookup:** weighted confusion table (`O↔0`, `I/l↔1`, pluggable per script) beside exact needles/BM25 with exact-first ranking — not unweighted edit-distance soup.
+3. **Page boxes (`bbox`):** word/line page-local geometry with one documented coordinate origin (native PDF positions, Tesseract TSV, or Docling `prov`) resolved on demand via `resolve()` so clients can highlight exact spans on the source page.
+4. **Honest quality flags (`quality`):** stamp `tier` (`native` | `multi_pass` | `first_pass` | `low` | `unreadable`), `confidence`, and `engines` on spans and runs. Down-rank or fail closed when only thin OCR exists; never pretend low-quality scans are native text.
+5. **English form handwriting (in current Mill stack):** printed template OCR **plus** a local handwriting-capable English engine for filled blanks, emitting boxes + confidence and distinguishing *intentionally blank field* from *unreadable / OCR failed* (consumed by Binder).
 
-*Proof later:* replay seed evals, score runs, promote hard failures. Mill does not block Slice A on a scored batch or a promoted row.
-
-### C. OCR-aware flour (generic ingest / retrieve)
-
-Generic upgrades for any scanned or mixed corpus — plant manuals, **client-uploaded JSAs / filled forms**, papers; Greek patristics later via sibling. Domain UIs stay outside Mill; these fields, paths, and the **English form-handwriting** engine are current-stack Mill flour (Binder consumes the spans).
-
-1. **OCR alternatives on the span.** Do not collapse a page/line to a single OCR string. Persist alt readings (engine / MLM / native text layer) on the span or as sibling needles so `$contains` / BM25 can hit any hypothesis. Canonical `text` remains the best or native reading for display and `span_id` hashing; alts are search-only unless a consumer asks for them.
-2. **OCR-aware fuzzy on the lexical path.** Beside exact `$contains` and BM25, allow a small confusion table (common OCR/HTR substitutions, digit/letter swaps) with exact-first ranking. Not generic edit-distance soup; weighted confusions only. Embeddings stay the about-topic path.
-3. **Page boxes as first-class flour.** Carry word- or line-level `bbox` (page-local rectangle, documented coordinate origin) through ingest into Span metadata so clients can highlight “this sentence on this scan,” not only cite file + page. Native PDF text positions when available; Tesseract TSV (or equivalent) for image-only pages.
-4. **Honest corpus quality flags.** Stamp spans (and/or sources) with OCR confidence, engine(s), and a coarse quality tier (e.g. native text / multi-pass / first-pass / unknown). `retrieve` / `ask` may down-rank or refuse when evidence is only low-quality OCR; never invent from thin readings. Surface the stamp on `Run` / Span so Proof can grade OCR-related failures.
-5. **English form handwriting (required in current stack).** Support scanned/photographed filled forms (JSAs, LOTO, checklists): printed template OCR **plus** a handwriting-capable English engine for filled blanks. Empty control ≠ OCR failed (distinct quality findings). Boxes + confidence are mandatory here so Binder can map cells. Pick/ship a local eng handwriting path as a Mill OCR/HTR default or first-class built-in plugin — not deferred to a future pack. Greek manuscript HTR remains a later sibling.
-
-**Span extensions (optional fields; omit when absent):**
-
-| Field | Role |
+| Optional Span field | Shape |
 |---|---|
-| `bbox` | `{x, y, w, h}` (or list of word boxes) on `page` |
-| `alts` | `[{text, engine?, score?}, …]` search hypotheses |
+| `bbox` | `{x, y, w, h, page_w?, page_h?}` (or list of item/word boxes) |
+| `alts` | `[{text, engine?, score?}, …]` |
 | `quality` | `{tier, confidence?, engines?}` |
 
-**Done when:** a scanned page with a wrong primary OCR but a correct alt is still retrieved by identifier/phrase; a known OCR confusion (e.g. `O`/`0`) hits without relying on embeddings; a Span returned to a client includes enough geometry to draw a highlight; a first-pass-only source can be refused or marked partial instead of answered as if native text; a filled English JSA/form scan yields handwriting spans with boxes/confidence that Binder can consume, with blank vs unreadable distinguished.
+**Done when:** a scan with wrong primary OCR but right alt retrieves via needle/BM25; a known confusion (`O`/`0`) hits without embeddings; `resolve()` returns highlight geometry; low-quality scans are flagged/down-ranked; a filled English form yields handwriting spans with boxes/confidence and distinct blank vs unreadable findings.
 
-Build after Slice A (stable contract + exhaust). Independent of Slice B text Q&A; required before relying on Binder for uploaded completed forms. Do before any manuscript/patristic sibling.
+## Out of Mill (handoffs & future sibling packs)
 
-### B. JSA outlines and procedure questions
+- **Binder:** blank/filled form templates, field maps, row-level review consuming Mill spans (including English form handwriting). Uploads stay outside Mill's reference index.
+- **Proof:** offline grading of `data/runs/` by `stamp`, failure-stage histograms, explicit promotion into eval suites.
+- **Scale / external observation tools:** gated external observations (sensors, weather, etc.) rendered beside corpus spans; observation ≠ documentary rule.
+- **Greek HTR / patristic pack (future sibling under `aleo/`):** registers script-trained Greek HTR (e.g. kraken), polytonic normalizer, Greek confusion table, and rights-clear IIIF/TEI adapters into Mill's plugin seams. Independent of Mill's English form handwriting. Open datasets when ready:
+  - Print OCR GT: [Patrologia Graeca GT v2](https://zenodo.org/records/20008699) (CC BY 4.0) · [calfa-co/Patrologia-Graeca](https://github.com/calfa-co/Patrologia-Graeca)
+  - Print/edition grain: [PG OCRized](https://zenodo.org/records/15780625) · [PTA data](https://pta.bbaw.de/en/project/data)
+  - Manuscript HTR GT: [PTA/GreekHTR](https://github.com/PatristicTextArchive/GreekHTR) · [Palatine Anthology GT](https://htr-united.github.io/share.html?id=548220461) · [NOMIKOS](https://huggingface.co/datasets/nomikos-project/greek-manuscript-htr) · [Vat. gr. 2228 / Phil. gr. 130](https://zenodo.org/records/19425687) + own line transcripts (check image rights separately; Pinakes is catalog-only; TLG is licensed).
 
-Still Mill — first grain, same `ask` contract and run schema (extend `intent` / fields as needed).
+## Build order
 
-1. Distinguish *“What is a JSA?”*, *“Draft a JSA for this task”*, and *“What is the procedure for this machine?”*. For drafting, search the underlying task before the form name.
-2. Organize facts into task, hazards, and controls only when the corpus supports them. Render rules, limits, and steps from source spans—keep order, scope, conditions, exceptions. Never stitch general guidance into a purported site procedure. Missing fields are valid output.
+1. **Baseline replay** — run current `query` pipeline over `evals/questions.jsonl` to freeze recall, refusal, and latency in stamped `data/runs/` before changing storage.
+2. **Storage, scale & ingest hygiene** — extract `SpanStore`, add file manifest (`sha256`, `failed`, `duplicate_of`, dates) + batched embed/upsert + immediate hygiene fixes (hidden/symlink guards, Unicode tokenizer, mixed native+image PDF OCR, skip DOCX `w:del`, NFKC/de-hyphenation, header/footer strip, chunk `role` tags, per-source diversity cap), wrap `ChromaStore`, then land `LanceStore` (LanceDB vectors + Tantivy FTS + nested metadata + manifest/structure/`needles` tables) behind `STORE_BACKEND`.
+3. **Needles & HITL review** — build Layer-1 + Layer-2 programmatic needle discovery, `needles.discovered.yaml` / `needles.yaml` override loop, and `aleo-mill needles discover|apply`.
+4. **Provenance & structure** — persist per-source structure sidecars, add heading breadcrumbs + structure-aware chunking + `resolve(..., expand=True)` + on-demand `bbox` resolution, and wire the optional Docling reader plugin (behind Mill's adapter, air-gap ready).
+5. **OCR-aware flour** — `alts`, confusion-table fuzzy lookup, `quality.tier` gating, and the local **English form-handwriting** engine (exposing OCR/HTR + confusion plugin seams).
+6. **Later** — `pageindex` retrieval backend; sibling packs (Sieve, Binder, Proof, Greek HTR, archive/email/XLSX readers as real grain demands them).
 
-**Done when:** blood cleanup yields supported hazards/controls without an invented method; a confined-space checklist keeps its governing condition; Site B / Bay 4 cases do not acquire invented site rules. A real citation to an inapplicable passage fails the test (caught when Proof labels `fail_stage`, or by manual review of runs).
-
-### Out of Mill (handoffs)
-
-- **Binder (was Slice C):** blank/filled JSA templates, field maps, row review. Consumes Mill `retrieve` / `ask` / spans (including English form-handwriting flour from Slice C). Uploads stay outside Mill’s reference index.
-- **Optional weather / Scale pattern (was Slice D):** gated external observation beside corpus guidance; observation ≠ rule. Only add to Mill if you want a thin observation tool before Scale exists; otherwise leave it.
-- **Greek HTR / patristic pack (future):** sibling under `aleo/` (name TBD, e.g. `patristic`). Script-trained Greek HTR (kraken or similar), polytonic normalizer, Greek confusion table, rights-clear corpus / IIIF adapters, facsimile viewer. Registers as Mill OCR/HTR + normalizer (+ optional reader) plugins; uses Slice C flour. Not Mill core; **not** a substitute for English form handwriting (that stays in current Mill stack for JSA uploads). No MiDRASH-scale public Greek MS search exists yet; use the open resources below for training / Mill grain (see also [ALEO.md](ALEO.md) Later).
-
-  | Resource | Use | Notes / links |
-  |---|---|---|
-  | **PG OCR ground truth** (CC BY 4.0) | Train **print** polytonic OCR | [Zenodo v2](https://zenodo.org/records/20008699); [v1](https://zenodo.org/records/7296539); [calfa-co/Patrologia-Graeca](https://github.com/calfa-co/Patrologia-Graeca) |
-  | **PG OCRized / tagged texts** (CC BY) | Mill grain (searchable print patristic); weak as GT | [Zenodo OCRized](https://zenodo.org/records/15780625); search UI [gregoriproject.com](https://gregoriproject.com); arXiv [2603.09470](https://arxiv.org/html/2603.09470v1) |
-  | **PTA editions + metadata** | Mill grain without HTR; MS catalog links | [pta.bbaw.de data](https://pta.bbaw.de/en/project/data) |
-  | **PTA / GreekHTR** | Train **manuscript** minuscule HTR (kraken/eScriptorium) | [PatristicTextArchive/GreekHTR](https://github.com/PatristicTextArchive/GreekHTR) — check per-library image rights |
-  | **Palatine Anthology GT** | Manuscript HTR train (small, CC BY) | [HTR-United](https://htr-united.github.io/share.html?id=548220461); [GitLab](https://gitlab.huma-num.fr/ecrinum/anthologia/htr_cpgr23); [Zenodo model](https://zenodo.org/records/10932742) |
-  | **NOMIKOS Greek MS HTR** | Manuscript HTR train (tiny) | [Hugging Face](https://huggingface.co/datasets/nomikos-project/greek-manuscript-htr) |
-  | **Vat. gr. 2228 / Phil. gr. 130 GT** | Manuscript HTR/TLD train; images often IIIF-only | [Zenodo](https://zenodo.org/records/19425687) |
-  | **Pinakes** | Catalog only (not text/HTR) | MS shelfmarks/contents — metadata adapter, not training |
-  | **TLG** | Usually not | Licensed; not a free train/dump source |
-  | **User transcripts** | Best domain adaptation | Line image + diplomatic transcript; complements the sets above |
-
-  Practical: PG print GT first for OCR models; manuscript GT (PTA/GreekHTR, Palatine, …) + own lines for HTR; PTA XML / open PG text as Mill grain before HTR is ready. Annotation license ≠ permission to redistribute library pixels.
-
-## What to build first
-
-1. Wire `ask()` → graph.
-2. Persist stamped `Run` exhaust (+ optional thumb `label`).
-3. Finish CLI for headless callers.
-4. Prove Slice A done-when on the existing index and seed questions (manual or simple replay calling `ask`—not a Proof product).
-5. Slice C — OCR alternatives, OCR-aware fuzzy, page boxes, quality flags, **and English form-handwriting engine** (generic flour; rebuild index when stamps change). Expose OCR/HTR + confusion-table plugin seams while doing this.
-6. Then Slice B.
-7. Later: Greek HTR sibling pack when ready (after plugin seams + Slice C). English form handwriting is not part of this later item.
-
-If the second search finds the right page but the prompt loses a qualifier, fix packing before Binder, PageIndex, or weather. Neither a larger model nor a longer tool loop fixes a misquoted rule.
-
-Every new Mill intent should extend the run schema so Proof can grade it later. Prefer fixing failures found in real runs over inventing eval rows by hand—promotion itself stays in Proof.
+If a query finds the right page but drops a governing condition, fix chunking / context expansion / hygiene before adding new backends or downstream apps. Every new Mill stage extends the `Run` / index `stamp` so Proof can compare runs cleanly.
