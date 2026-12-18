@@ -7,16 +7,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from grain.needle_review import (
+from grain.needles import (
     NeedleOverrides,
     apply_needles,
     discover_needles,
     keys_from_query_with_overrides,
     load_applied_phrases,
     load_overrides,
+    needles_for_chunks,
     write_discovered,
 )
-from grain.needles import needles_for_chunks
 from grain.retrieve import retrieve
 from grain.store import LanceStore
 from mill.config import Settings
@@ -56,6 +56,8 @@ def _settings(root: Path) -> Settings:
         allow_external_calls=False,
         embedding_refresh=False,
         retrieve_max_per_source=0,
+        language_packs=("en",),
+        context_packs=("base", "industrial"),
     )
 
 

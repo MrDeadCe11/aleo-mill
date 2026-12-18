@@ -3,30 +3,136 @@
 Start with `uv run aleo-mill gui` or `uv run python -m app`.
 
 Tabs:
-  1. Corpus & Flour: coverage, Ingest / Rebuild corpus, run a Mill query,
-     inspect ranked SpanRefs and resolve full text on click.
-  2. Config: edit `.env` settings (paths, embedder, reranker, thresholds,
+  1. Corpus & Flour: coverage, drop/browse folders to import + ingest,
+     query Mill, inspect SpanRefs.
+  2. Config: edit `.env` (paths, packs, embedder, reranker, thresholds,
      opt-in LLM stages) and reload Mill live.
 """
 
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import threading
 import tkinter as tk
-from tkinter import messagebox, scrolledtext, ttk
+from pathlib import Path
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from app.lifecycle import open_mill
 from grain.ingest import corpus_coverage_for, format_coverage
+from grain.packs import available_contexts, available_languages
+from grain.readers import SUPPORTED_EXTENSIONS
 from mill.config import load_settings, probe_chat, save_env_values
 from mill.pipeline import QueryResult
-from mill.runtime import Mill, WarmupReport
+from mill.runtime import Mill
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+
+    _HAS_DND = True
+except ImportError:  # pragma: no cover - optional at runtime if dep missing
+    DND_FILES = ""  # type: ignore[misc,assignment]
+    TkinterDnD = None  # type: ignore[misc,assignment]
+    _HAS_DND = False
+
+
+def _parse_drop_paths(data: str) -> list[Path]:
+    """Parse tkdnd / Windows brace-quoted path lists into Paths."""
+    raw = (data or "").strip()
+    if not raw:
+        return []
+    parts = re.findall(r"\{([^}]*)\}|(\S+)", raw)
+    out: list[Path] = []
+    for braced, bare in parts:
+        text = (braced or bare).strip()
+        if text.startswith("file://"):
+            text = text[7:]
+        if text:
+            out.append(Path(text))
+    return out
+
+
+def _supported_files_under(path: Path) -> list[Path]:
+    if path.is_file():
+        return [path] if path.suffix.lower() in SUPPORTED_EXTENSIONS else []
+    if not path.is_dir():
+        return []
+    found: list[Path] = []
+    for child in path.rglob("*"):
+        if child.is_file() and child.suffix.lower() in SUPPORTED_EXTENSIONS:
+            found.append(child)
+    return sorted(found)
+
+
+def _unique_dest(root: Path, name: str) -> Path:
+    dest = root / name
+    if not dest.exists():
+        return dest
+    n = 2
+    while True:
+        candidate = root / f"{name}-{n}"
+        if not candidate.exists():
+            return candidate
+        n += 1
+
+
+def import_paths_into_corpus(raw_docs_dir: Path, sources: list[Path]) -> list[Path]:
+    """Copy dropped files/folders into `raw_docs_dir`; return new file paths.
+
+    Paths already under the corpus root are returned as-is (no copy).
+    """
+    root = raw_docs_dir.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    imported: list[Path] = []
+
+    for src in sources:
+        src = src.expanduser().resolve()
+        if not src.exists():
+            continue
+        try:
+            under = src.is_relative_to(root)
+        except AttributeError:  # pragma: no cover
+            under = str(src).startswith(str(root) + os.sep) or src == root
+        if under:
+            imported.extend(_supported_files_under(src))
+            continue
+        if src.is_dir():
+            dest = _unique_dest(root, src.name)
+            shutil.copytree(src, dest)
+            imported.extend(_supported_files_under(dest))
+        elif src.is_file() and src.suffix.lower() in SUPPORTED_EXTENSIONS:
+            dest_dir = root / "_dropped"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / src.name
+            if dest.exists():
+                stem, suf = src.stem, src.suffix
+                n = 2
+                while dest.exists():
+                    dest = dest_dir / f"{stem}-{n}{suf}"
+                    n += 1
+            shutil.copy2(src, dest)
+            imported.append(dest)
+    # Dedupe while preserving order
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for path in imported:
+        key = path.resolve()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(key)
+    return out
 
 
 def main() -> None:
-    root = tk.Tk()
+    root: tk.Tk
+    if _HAS_DND and TkinterDnD is not None:
+        root = TkinterDnD.Tk()
+    else:
+        root = tk.Tk()
     root.title("Aleo Mill — Workbench")
-    root.geometry("860x640")
+    root.geometry("900x680")
 
     notebook = ttk.Notebook(root)
     notebook.pack(fill="both", expand=True, padx=8, pady=(8, 4))
@@ -38,6 +144,7 @@ def main() -> None:
 
     mill_ref: dict[str, Mill | None] = {"mill": None}
     busy = False
+    ingest_after_boot = False
 
     # --- Tab 1: Corpus & Flour ---
     flour_tab = ttk.Frame(notebook, padding=8)
@@ -51,6 +158,30 @@ def main() -> None:
     rebuild_btn.pack(side="right", padx=(6, 0))
     ingest_btn = ttk.Button(corpus_bar, text="Ingest new", state="disabled")
     ingest_btn.pack(side="right", padx=(6, 0))
+
+    drop_frame = ttk.LabelFrame(flour_tab, text="Import grain", padding=8)
+    drop_frame.pack(fill="x", pady=(0, 8))
+    drop_hint = (
+        "Drop folders or documents here to copy into RAW_DOCS_DIR and ingest."
+        if _HAS_DND
+        else "Drag-and-drop unavailable (install tkinterdnd2). Use Browse to import."
+    )
+    # Plain tk.Label — ttk often ignores tkdnd drop targets.
+    drop_label = tk.Label(
+        drop_frame,
+        text=drop_hint,
+        anchor="center",
+        pady=16,
+        bd=1,
+        relief="groove",
+    )
+    drop_label.pack(fill="x")
+    drop_btns = ttk.Frame(drop_frame)
+    drop_btns.pack(fill="x", pady=(6, 0))
+    browse_import_btn = ttk.Button(drop_btns, text="Browse folder to import…", state="disabled")
+    browse_import_btn.pack(side="left")
+    use_root_btn = ttk.Button(drop_btns, text="Use folder as corpus root…", state="disabled")
+    use_root_btn.pack(side="left", padx=(8, 0))
 
     query_bar = ttk.Frame(flour_tab)
     query_bar.pack(fill="x", pady=(0, 8))
@@ -87,11 +218,15 @@ def main() -> None:
     notebook.add(config_tab, text="Config")
 
     fields: dict[str, tk.StringVar] = {}
+    lang_hint = ", ".join(available_languages()) or "en"
+    ctx_hint = ", ".join(available_contexts()) or "base"
     field_specs = [
         ("RAW_DOCS_DIR", "Raw docs dir"),
         ("STORE_BACKEND", "Store backend"),
         ("LANCE_DIR", "LanceDB dir"),
         ("COLLECTION_NAME", "Collection"),
+        ("LANGUAGE_PACKS", f"Language packs ({lang_hint})"),
+        ("CONTEXT_PACKS", f"Context packs ({ctx_hint})"),
         ("EMBEDDING_MODEL", "Embedding model"),
         ("RERANKER_MODEL", "Reranker model ('none' disables)"),
         ("TOP_K", "TOP_K (recall pool)"),
@@ -106,7 +241,7 @@ def main() -> None:
     form = ttk.Frame(config_tab)
     form.pack(fill="x")
     for row_idx, (env_key, label) in enumerate(field_specs):
-        ttk.Label(form, text=label, width=30, anchor="w").grid(
+        ttk.Label(form, text=label, width=36, anchor="w").grid(
             row=row_idx, column=0, sticky="w", pady=2
         )
         var = tk.StringVar()
@@ -151,6 +286,8 @@ def main() -> None:
         search_btn.configure(state=state)
         ingest_btn.configure(state=state)
         rebuild_btn.configure(state=state)
+        browse_import_btn.configure(state=state)
+        use_root_btn.configure(state=state)
         save_btn.configure(state=state)
 
     def populate_config_form(settings) -> None:
@@ -158,6 +295,8 @@ def main() -> None:
         fields["STORE_BACKEND"].set(settings.store_backend)
         fields["LANCE_DIR"].set(str(settings.lance_dir))
         fields["COLLECTION_NAME"].set(settings.collection_name)
+        fields["LANGUAGE_PACKS"].set(",".join(settings.language_packs))
+        fields["CONTEXT_PACKS"].set(",".join(settings.context_packs) or "none")
         fields["EMBEDDING_MODEL"].set(settings.embedding_model)
         fields["RERANKER_MODEL"].set(settings.reranker_model or "none")
         fields["TOP_K"].set(str(settings.top_k))
@@ -213,15 +352,21 @@ def main() -> None:
             busy = False
             mill_ref["mill"] = mill
             coverage_var.set(cov_line)
+            nonlocal ingest_after_boot
+            should_ingest = ingest_after_boot
+            ingest_after_boot = False
             if report.ok:
                 stages = (
                     ", ".join(mill.settings.llm_stages)
                     if mill.settings.llm_stages
                     else "LLM-free"
                 )
-                status_var.set(f"Ready · {stages}")
+                packs = ",".join(mill.settings.language_packs + mill.settings.context_packs)
+                status_var.set(f"Ready · {stages} · packs={packs}")
                 set_controls(True)
                 query_entry.focus_set()
+                if should_ingest:
+                    run_ingest(False)
             else:
                 status_var.set("Warmup warnings: " + "; ".join(report.errors))
                 set_controls(report.embeddings_ok and report.index_ok)
@@ -308,25 +453,32 @@ def main() -> None:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def run_ingest(rebuild: bool) -> None:
+    def run_ingest(rebuild: bool, paths: list[Path] | None = None) -> None:
         nonlocal busy
         mill = mill_ref["mill"]
         if busy or mill is None:
             return
         if rebuild and not messagebox.askyesno(
             "Rebuild corpus",
-            "Delete the current index and re-embed every PDF under raw_docs_dir?",
+            "Delete the current index and re-embed every document under raw_docs_dir?",
             parent=root,
         ):
             return
         busy = True
         set_controls(False)
-        set_inspector("Rebuilding corpus…" if rebuild else "Ingesting new PDFs…")
+        if rebuild:
+            msg = "Rebuilding corpus…"
+        elif paths:
+            msg = f"Ingesting {len(paths)} file(s)…"
+        else:
+            msg = "Ingesting new documents…"
+        set_inspector(msg)
 
         def _worker() -> None:
             try:
                 written = mill.ingest(
                     rebuild=rebuild,
+                    paths=paths,
                     on_status=lambda m: root.after(0, status_var.set, m),
                 )
                 cov = corpus_coverage_for(mill.settings, store=mill.store)
@@ -353,6 +505,53 @@ def main() -> None:
             root.after(0, _done)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def consume_sources(sources: list[Path]) -> None:
+        mill = mill_ref["mill"]
+        if busy or mill is None or not sources:
+            return
+        try:
+            imported = import_paths_into_corpus(mill.settings.raw_docs_dir, sources)
+        except OSError as exc:
+            messagebox.showerror("Import failed", str(exc), parent=root)
+            return
+        if not imported:
+            messagebox.showinfo(
+                "Nothing to ingest",
+                "No supported documents found in the dropped/selected paths.",
+                parent=root,
+            )
+            return
+        status_var.set(f"Imported {len(imported)} file(s) — ingesting…")
+        run_ingest(False, paths=imported)
+
+    def on_drop(event: object) -> None:
+        data = getattr(event, "data", "") or ""
+        paths = _parse_drop_paths(str(data))
+        if paths:
+            consume_sources(paths)
+
+    def browse_import() -> None:
+        chosen = filedialog.askdirectory(title="Folder to import into corpus", parent=root)
+        if chosen:
+            consume_sources([Path(chosen)])
+
+    def use_as_corpus_root() -> None:
+        nonlocal ingest_after_boot
+        if busy:
+            return
+        chosen = filedialog.askdirectory(title="Use folder as RAW_DOCS_DIR", parent=root)
+        if not chosen:
+            return
+        fields["RAW_DOCS_DIR"].set(chosen)
+        if not messagebox.askyesno(
+            "Set corpus root",
+            f"Set RAW_DOCS_DIR to:\n{chosen}\n\nSave .env, reload Mill, then ingest?",
+            parent=root,
+        ):
+            return
+        ingest_after_boot = True
+        save_and_reload()
 
     def save_and_reload() -> None:
         if busy:
@@ -394,8 +593,15 @@ def main() -> None:
     query_entry.bind("<Return>", run_query_submit)
     ingest_btn.configure(command=lambda: run_ingest(False))
     rebuild_btn.configure(command=lambda: run_ingest(True))
+    browse_import_btn.configure(command=browse_import)
+    use_root_btn.configure(command=use_as_corpus_root)
     save_btn.configure(command=save_and_reload)
     test_llm_btn.configure(command=test_llm)
+
+    if _HAS_DND:
+        for widget in (drop_frame, drop_label):
+            widget.drop_target_register(DND_FILES)
+            widget.dnd_bind("<<Drop>>", on_drop)
 
     threading.Thread(target=boot, daemon=True).start()
     root.mainloop()

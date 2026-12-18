@@ -53,6 +53,8 @@ class Settings:
     ingest_batch_size: int = DEFAULT_INGEST_BATCH_SIZE
     retrieve_max_per_source: int = 3  # 0 disables per-source diversity cap
     ingest_max_file_bytes: int = 0  # 0 = no cap; else fail oversized files explicitly
+    language_packs: tuple[str, ...] = ("en",)  # grain.packs language ids
+    context_packs: tuple[str, ...] = ("base",)  # domain packs added via CONTEXT_PACKS
 
     @property
     def store_dir(self) -> Path:
@@ -318,6 +320,11 @@ def load_settings(*, dotenv_path: Path | None = None) -> Settings:
             f"(expected one of {sorted(VALID_STORE_BACKENDS)})"
         )
 
+    language_packs, context_packs = _parse_packs_and_activate(
+        os.getenv("LANGUAGE_PACKS", "en"),
+        os.getenv("CONTEXT_PACKS", "base"),
+    )
+
     return Settings(
         openai_base_url=openai_base_url,
         openai_api_key=openai_api_key,
@@ -362,4 +369,18 @@ def load_settings(*, dotenv_path: Path | None = None) -> Settings:
         reranker_top_n=int(os.getenv("RERANKER_TOP_N", "4")),
         reranker_min_score=float(os.getenv("RERANKER_MIN_SCORE", "-4.0")),
         llm_stages=parse_llm_stages(os.getenv("MILL_LLM_STAGES", "")),
+        language_packs=language_packs,
+        context_packs=context_packs,
     )
+
+
+def _parse_packs_and_activate(
+    language_raw: str | None,
+    context_raw: str | None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    from grain.packs import activate, parse_context_packs, parse_language_packs
+
+    languages = parse_language_packs(language_raw)
+    contexts = parse_context_packs(context_raw)
+    activate(languages, contexts)
+    return languages, contexts

@@ -19,20 +19,7 @@ from grain.needles.model import Needle, normalize_needle, phrase_in_text
 from grain.store import SpanStore
 from mill.config import ROOT, Settings
 
-_PROPER_PHRASE = re.compile(
-    r"\b(?:"
-    r"[A-Z][a-z]+(?:\s+[A-Z][a-z0-9]+){1,3}"
-    r"|(?:Bay|Module|Unit|Area|Line|Zone|Building|Room|Tank|Pump|Valve|Project)\s+"
-    r"[A-Z0-9][-A-Z0-9]*"
-    r")\b"
-)
-_HEADER_VAL = re.compile(
-    r"(?i)\b("
-    r"Equipment\s+ID|Model(?:\s+Number)?|Document\s*#|Doc(?:ument)?\s*(?:No\.?|Number)|"
-    r"Part\s*#|Serial(?:\s*Number)?|Asset\s*ID|Tag(?:\s*Number)?"
-    r")\s*:\s*([^\n,;]{2,60})"
-)
-# Recurring proprietary-looking tokens (mixed / digit-heavy), not covered by Layer-1 tags.
+# Script-agnostic mixed alnum tokens; language proper-phrases live in packs.
 _ODD_TOKEN = re.compile(r"\b(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9][A-Za-z0-9._/-]{2,24}\b")
 
 _SKIP_ROLES = frozenset({"toc", "index", "cover", "boilerplate"})
@@ -151,7 +138,9 @@ def save_applied_phrases(settings: Settings, phrases: Sequence[str]) -> Path:
 
 
 def _layer2_candidates(text: str) -> list[tuple[str, str, str]]:
-    """Return (raw, kind, key) Layer-2 shapes from one span."""
+    """Layer-2 shapes: active language packs + structural odd tokens."""
+    from grain.packs import active as active_language
+
     found: list[tuple[str, str, str]] = []
     seen: set[str] = set()
 
@@ -162,13 +151,14 @@ def _layer2_candidates(text: str) -> list[tuple[str, str, str]]:
         seen.add(key)
         found.append((raw.strip(), kind, key))
 
-    for match in _PROPER_PHRASE.finditer(text or ""):
-        add(match.group(0), "custom")
-    for match in _HEADER_VAL.finditer(text or ""):
-        add(match.group(2).strip(), "header_val")
+    for raw, kind, key in active_language().layer2_candidates(text or ""):
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append((raw, kind, key))
+
     for match in _ODD_TOKEN.finditer(text or ""):
         raw = match.group(0)
-        # Skip pure Layer-1 shapes already covered.
         if extract_needles(raw):
             continue
         add(raw, "custom")
@@ -437,6 +427,12 @@ def apply_needles(
     discovered: Sequence[DiscoveredCandidate] | None = None,
 ) -> dict[str, int]:
     """Rebuild needles table from spans + Layer-2/overrides. No re-embed."""
+    from grain.packs import activate
+
+    activate(
+        getattr(settings, "language_packs", ("en",)),
+        getattr(settings, "context_packs", ("base",)),
+    )
     policy = load_needle_policy(
         settings, overrides=overrides, discovered=discovered
     )

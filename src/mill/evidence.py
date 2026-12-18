@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from grain.hygiene import infer_role, role_penalty, tokenize
+from grain.packs import active as active_language
 
 
 @dataclass(frozen=True)
@@ -165,15 +166,13 @@ def hits_for_ids(store: EvidenceStore, ids: list[str]) -> list[dict]:
     return out
 
 
-# Extra query-only stops beyond grain.hygiene's shared list.
-_QUERY_STOP = frozenset({"should", "write", "about", "jsa", "jha"})
-
-
 def query_terms(query: str) -> set[str]:
+    """Query tokens after pack stopwords + pack query_stopwords."""
+    extra = active_language().query_stopwords
     return {
         token
         for token in tokenize(query)
-        if len(token) > 2 and token not in _QUERY_STOP
+        if len(token) > 2 and token not in extra
     }
 
 

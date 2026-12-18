@@ -60,7 +60,10 @@ class Mill:
     """
 
     def __init__(self, settings: Settings) -> None:
+        from grain.packs import activate
+
         self._settings = settings
+        activate(settings.language_packs, settings.context_packs)
         self._embeddings: LocalEmbeddings | None = None
         self._reranker: LocalReranker | None = None
         self._store: SpanStore | None = None

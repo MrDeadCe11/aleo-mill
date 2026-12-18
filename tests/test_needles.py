@@ -15,7 +15,7 @@ from grain.needles import (
     phrase_in_text,
     register_extractor,
 )
-from grain.needle_review import NeedleOverrides, keys_from_query_with_overrides
+from grain.needles import NeedleOverrides, keys_from_query_with_overrides
 from grain.retrieve import retrieve
 from grain.store import LanceStore, open_store
 from mill.config import Settings
@@ -55,6 +55,8 @@ def _settings(root: Path) -> Settings:
         allow_external_calls=False,
         embedding_refresh=False,
         retrieve_max_per_source=0,
+        language_packs=("en",),
+        context_packs=("base", "industrial"),
     )
 
 

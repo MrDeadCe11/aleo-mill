@@ -47,6 +47,8 @@ def settings(root: Path, **kw) -> Settings:
         allow_external_calls=False,
         embedding_refresh=False,
         retrieve_max_per_source=0,
+        language_packs=("en",),
+        context_packs=("base", "industrial"),
     )
     base.update(kw)
     return Settings(**base)

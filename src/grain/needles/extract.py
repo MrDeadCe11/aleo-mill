@@ -12,19 +12,6 @@ _DECIMAL_CODE = re.compile(r"\b\d{3,4}\.\d{1,4}\b")
 _TAG = re.compile(r"\b[A-Za-z0-9]+(?:[-./_][A-Za-z0-9]+)+\b")
 _ACRONYM = re.compile(r"\b[A-Z]{2,6}\b")
 
-_ACRONYM_STOP = frozenset(
-    {
-        "THE", "AND", "FOR", "ARE", "BUT", "NOT", "YOU", "ALL", "CAN", "HAD",
-        "HER", "WAS", "ONE", "OUR", "OUT", "HAS", "HIS", "HOW", "ITS", "MAY",
-        "NEW", "NOW", "OLD", "SEE", "WAY", "WHO", "BOY", "DID", "GET", "LET",
-        "PUT", "SAY", "SHE", "TOO", "USE", "PDF", "DOC", "URL", "HTTP", "HTTPS",
-        "WWW", "COM", "ORG", "INC", "LLC", "USA", "UTC", "EST", "PST", "AM",
-        "PM", "NOTE", "PAGE", "ITEM", "STEP", "DATE", "NAME", "TYPE", "FROM",
-        "WITH", "THIS", "THAT", "WHEN", "WHAT", "WHERE", "WHICH", "WILL", "ALSO",
-        "THAN", "THEN", "INTO", "OVER", "SUCH", "ONLY", "OTHER", "AFTER", "BEFORE",
-    }
-)
-
 Extractor = Callable[[str], list[tuple[str, str, str]]]  # (raw, kind, key)
 _EXTRACTORS: list[Extractor] = []
 
@@ -56,9 +43,12 @@ def _structural_extract(text: str) -> list[tuple[str, str, str]]:
         if not re.search(r"[A-Za-z]", raw) or not re.search(r"\d", raw):
             continue
         add(raw, "code")
+    from grain.packs import active as active_language
+
+    acronym_stop = active_language().acronym_stop
     for match in _ACRONYM.finditer(text):
         raw = match.group(0)
-        if raw in _ACRONYM_STOP:
+        if raw in acronym_stop:
             continue
         add(raw, "acronym")
     return found

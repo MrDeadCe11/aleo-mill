@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from grain.ingest import Ingestor, StampMismatchError
-from grain.needle_review import (
+from grain.needles import (
     NeedleOverrides,
     apply_needles,
     discover_needles,
@@ -62,6 +62,8 @@ def _settings(root: Path, **kw) -> Settings:
         allow_external_calls=False,
         embedding_refresh=False,
         retrieve_max_per_source=3,
+        language_packs=("en",),
+        context_packs=("base", "industrial"),
     )
     base.update(kw)
     return Settings(**base)
@@ -180,7 +182,7 @@ class IngestFixTests(unittest.TestCase):
             # Point overrides at an empty temp file so repo config/needles.yaml is ignored.
             empty_ov = root / "needles.yaml"
             empty_ov.write_text("include: []\nexclude: []\naliases: {}\n", encoding="utf-8")
-            with patch("grain.needle_review.overrides_path", return_value=empty_ov):
+            with patch("grain.needles.review.overrides_path", return_value=empty_ov):
                 Ingestor(settings, embeddings=emb, store=store).run()
                 write_discovered(settings, discover_needles(store))
                 overrides = NeedleOverrides(

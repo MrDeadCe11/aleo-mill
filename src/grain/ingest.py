@@ -17,7 +17,7 @@ from grain.hygiene import (
     resolve_under_root,
     strip_running_headers_footers,
 )
-from grain.needle_review import load_needle_policy, needles_for_chunk_dicts
+from grain.needles import load_needle_policy, needles_for_chunk_dicts
 from grain.readers import (
     SUPPORTED_EXTENSIONS,
     read_document,
@@ -35,6 +35,15 @@ from grain.store import (
 )
 from mill.config import Settings
 from mill.stamp import index_stamp_for
+
+
+def _activate_packs(settings) -> None:
+    from grain.packs import activate
+
+    activate(
+        getattr(settings, "language_packs", ("en",)),
+        getattr(settings, "context_packs", ("base",)),
+    )
 
 
 class StampMismatchError(RuntimeError):
@@ -252,6 +261,7 @@ class Ingestor:
         store: SpanStore | None = None,
     ):
         self.settings = settings
+        _activate_packs(settings)
         self.paths = list(paths) if paths else []
         self.reader = reader
         self.embeddings = (

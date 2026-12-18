@@ -78,7 +78,7 @@ Mill core stays domain- and script-blind. Heavy stages sit behind replaceable in
 |---|---|---|
 | **Document reader** | `grain/readers.py` by extension (`pypdf`, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images) | Optional Docling adapter; custom formats / IIIF / TEI |
 | **OCR / HTR** | Tesseract print (`-l` configurable) + **English form-handwriting engine** | Extra OCR engines for `alts`; manuscript HTR packs |
-| **Normalizer** | Unicode NFKC + de-hyphenation + ligature cleanup | Script normalizers (polytonic Greek, diacritics, domain folds) |
+| **Normalizer / packs** | Unicode NFKC + de-hyphen; `LANGUAGE_PACKS` + `CONTEXT_PACKS` (default `en` + `base`) | Domain packs (`industrial`, `research`, …) via config; `register_language` / `register_context` |
 | **Confusion / fuzzy table** | Generic OCR confusion hook (Slice C) | Per-script OCR/HTR confusion weights |
 | **Chunker** | Structure-aware heading/item split with window fallback | Domain chunkers (forms, tables, TEI, manuscript lines) |
 | **Embedder** | Local SentenceTransformer (`EMBEDDING_MODEL`) | Alternate local embedding backends |

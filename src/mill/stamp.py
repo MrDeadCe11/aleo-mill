@@ -23,6 +23,8 @@ def index_stamp_for(settings: Settings) -> dict[str, Any]:
         "collection_name": settings.collection_name,
         "hygiene_version": INDEX_HYGIENE_VERSION,
         "normalizer_version": INDEX_NORMALIZER_VERSION,
+        "language_packs": list(settings.language_packs),
+        "context_packs": list(settings.context_packs),
     }
 
 

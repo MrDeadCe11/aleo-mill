@@ -1,7 +1,7 @@
 """Text hygiene: normalize, tokenize, role tags, header/footer strip, diversity.
 
-Language-specific script normalizers (e.g. polytonic Greek) plug in later;
-this module stays script-agnostic Unicode.
+Core stays script-agnostic Unicode. Stopwords and language role cues come from
+active `grain.packs` (default `en`; multiple packs merge).
 """
 
 from __future__ import annotations
@@ -12,6 +12,8 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+
+from grain.packs import active as active_language
 
 # Soft hyphen + common Latin ligatures → expanded forms.
 _LIGATURES = str.maketrans(
@@ -34,85 +36,11 @@ _DEHYPHEN_KEEP = re.compile(r"(\w)-\n(\w)", re.UNICODE)
 # Unicode letters/numbers; keeps digits in codes like 1910.147 when split on punctuation.
 _TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
 
-_STOP = frozenset(
-    {
-        "a",
-        "an",
-        "the",
-        "and",
-        "or",
-        "of",
-        "to",
-        "in",
-        "on",
-        "at",
-        "for",
-        "by",
-        "with",
-        "from",
-        "as",
-        "is",
-        "are",
-        "was",
-        "were",
-        "be",
-        "been",
-        "being",
-        "do",
-        "does",
-        "did",
-        "have",
-        "has",
-        "had",
-        "what",
-        "which",
-        "who",
-        "when",
-        "where",
-        "why",
-        "how",
-        "can",
-        "could",
-        "should",
-        "would",
-        "will",
-        "may",
-        "might",
-        "must",
-        "this",
-        "that",
-        "these",
-        "those",
-        "my",
-        "our",
-        "your",
-        "we",
-        "you",
-        "they",
-        "it",
-        "its",
-        "about",
-        "into",
-        "not",
-        "no",
-    }
-)
-
 CHUNK_ROLES = frozenset(
     {"body", "toc", "cover", "index", "table", "footnote", "boilerplate"}
 )
 
-_TOC_HINT = re.compile(
-    r"\b(table of contents|contents|list of (figures|tables))\b",
-    re.IGNORECASE,
-)
-_INDEX_HINT = re.compile(
-    r"(?im)(?:^|\n)\s*(?:subject |author )?index\s*$"
-)
-_COVER_HINT = re.compile(
-    r"\b(confidential|proprietary|all rights reserved|copyright\s+©|\u00a9)\b",
-    re.IGNORECASE,
-)
+# Layout-ish cues (not English word lists) — safe in core.
 _FOOTNOTE_HINT = re.compile(r"^\s*(\[\d+\]|\d+\.|†|‡|\*)\s+\S+", re.MULTILINE)
 _TABLE_HINT = re.compile(r"(\s\|\s.+\s\|\s)|(\t.+\t)")
 
@@ -130,53 +58,34 @@ def normalize_text(text: str) -> str:
 
 
 def tokenize(text: str) -> list[str]:
-    """Unicode word tokens (letters/digits), casefolded, stopwords dropped."""
+    """Unicode word tokens (letters/digits), casefolded; stopwords from active packs."""
+    stops = active_language().stopwords
     return [
         tok
         for tok in _TOKEN.findall(text.casefold())
-        if len(tok) >= 2 and tok not in _STOP
+        if len(tok) >= 2 and tok not in stops
     ]
 
 
 def infer_role(text: str) -> str:
-    """Cheap heuristic role for a chunk. Defaults to body."""
+    """Chunk role: layout cues in core, language cues from active packs."""
     sample = (text or "").strip()
     if not sample:
         return "body"
-    low = sample.casefold()
     lines = [ln.strip() for ln in sample.splitlines() if ln.strip()]
-    if _TOC_HINT.search(sample) and len(lines) <= 80:
-        dotted = sum(1 for ln in lines if re.search(r"\.{3,}\s*\d+\s*$", ln))
-        if dotted >= max(3, len(lines) // 4) or len(lines) < 12:
-            return "toc"
-    if _INDEX_HINT.search(sample[:200]) and len(lines) > 8:
-        # Require index-like layout (page refs / short lines), not "index finger".
-        page_refs = sum(1 for ln in lines if re.search(r"\d+\s*$", ln) and len(ln) < 80)
-        short = sum(1 for ln in lines if len(ln) < 60)
-        if page_refs >= max(4, len(lines) // 3) or short >= max(6, (len(lines) * 2) // 3):
-            return "index"
-    if (
-        len(sample) < 400
-        and len(lines) <= 8
-        and _COVER_HINT.search(sample)
-        and not any(c.isdigit() for c in sample[:80])
-    ):
-        return "cover"
     if _TABLE_HINT.search(sample) and sample.count("|") >= 4:
         return "table"
     if len(sample) < 600 and len(_FOOTNOTE_HINT.findall(sample)) >= 2:
         return "footnote"
-    # Repeated short lines / form-feed noise (need several lines, low unique ratio).
     if (
         len(lines) >= 4
         and len(set(lines)) <= max(2, len(lines) // 5)
         and len(sample) < 800
     ):
         return "boilerplate"
-    # Very short cover-like title pages.
-    if len(lines) <= 6 and len(sample) < 240 and not any(c.isdigit() for c in sample[:40]):
-        if any(w in low for w in ("manual", "handbook", "procedure", "guide", "policy")):
-            return "cover"
+    pack_role = active_language().infer_role(sample)
+    if pack_role:
+        return pack_role
     return "body"
 
 

@@ -38,7 +38,8 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | Module | Job |
 |---|---|
 | `grain/readers.py` | Extension-dispatched document readers (PDF + Tesseract OCR, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images) |
-| `grain/hygiene.py` | NFKC/ligature/de-hyphen normalize, Unicode tokenize, role tags, header/footer strip, path guards, diversity |
+| `grain/hygiene.py` | NFKC/ligature/de-hyphen, Unicode tokenize, layout roles, header/footer strip, path guards, diversity |
+| `grain/packs/` | `language/` + `context/` packs; `LANGUAGE_PACKS` (default `en`) / `CONTEXT_PACKS` (default `base`) |
 | `grain/spans.py` | Content-addressed `span_id`, `SpanRef` builders |
 | `grain/ingest.py` | Walk corpus → read → chunk → manifest skip/fail/duplicate → batched embed → Layer-1 needles |
 | `grain/embeddings.py` | Local SentenceTransformer embedder (offline-first HF cache) |
@@ -51,8 +52,8 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `mill/runtime.py` | Long-lived `Mill` caching embeddings, reranker, store, needle YAML |
 | `mill/evidence.py` | Per-query `EvidenceStore`, filtering |
 | `mill/pipeline.py` | `run_query()` → `QueryResult` + stamped `Run` |
-| `mill/runs.py` | Append-only JSONL under `data/runs/` |
-| `app/cli.py`, `app/gui.py`, `app/lifecycle.py` | Headless CLI (`aleo-mill`) + Workbench GUI |
+| `mill/runs.py` | Append-only JSONL under `data/runs/` | 
+| `app/cli.py`, `app/gui.py`, `app/lifecycle.py` | CLI + Workbench GUI (config/packs, drop-folder import, query) |
 
 ## Plugin seams
 
