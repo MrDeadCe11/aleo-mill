@@ -65,7 +65,7 @@ Same pattern across packs, needles, and readers: **protocol + `register_*` + con
 
 | Seam | Today | Planned direction |
 |---|---|---|
-| Document reader | Builtin + optional PDF modules; sequential enabled set; GUI/CLI show active/disabled/unavailable | Diff flags → opt-in local LLM → human `readers.review.yaml` |
+| Document reader | Builtin + optional PDF modules; sequential compare writes Mill sidecars + `data/runs/*-reader-diff.jsonl` | Opt-in local LLM shortlist → human `readers.review.yaml` |
 | OCR / HTR | Tesseract print in `grain/readers/builtin/` | Multi-hypothesis `alts`, boxes, quality, English form handwriting |
 | Normalizer / hygiene | `grain/hygiene.py` + `grain/packs/` | Script normalizers (polytonic Greek, …) via `register_language` / `register_context` |
 | Embeddings | `LocalEmbeddings` | Embedder interface; in index stamp |

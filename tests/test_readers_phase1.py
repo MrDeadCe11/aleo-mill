@@ -245,6 +245,46 @@ class ReaderPhase1Tests(unittest.TestCase):
         self.assertEqual(doc.reader_id, "docling")
         self.assertGreater(len(doc.items), 0)
 
+    def test_marker_pagination_and_markdown_tables(self):
+        from grain.readers.marker import split_marker_pages
+
+        md = (
+            "\n\n{0}------------------------------------------------\n\n"
+            "# Scope\n\n| Col | Val |\n| --- | --- |\n| A | 1 |\n"
+            "\n\n{1}------------------------------------------------\n\n"
+            "Page two text."
+        )
+        pages = split_marker_pages(md)
+        self.assertEqual([p for p, _ in pages], [1, 2])
+        items_p1 = markdown_to_items(pages[0][1], locator=1)
+        self.assertEqual([i.kind for i in items_p1], ["heading", "table"])
+        self.assertIn("A", items_p1[1].text)
+        # Unpaginated fallback lands on page 1.
+        self.assertEqual(split_marker_pages("Plain text"), [(1, "Plain text")])
+
+    def test_mineru_extracts_tables_lists_and_skips_running_headers(self):
+        from grain.readers.mineru import _mineru_items
+
+        payload = [
+            {"type": "header", "text": "Running Header", "page_idx": 0},
+            {"type": "text", "text": "Chemical Limits", "text_level": 1, "page_idx": 0},
+            {
+                "type": "table",
+                "table_caption": ["Table 1"],
+                "table_body": "<table><tr><th>Chem</th><th>PEL</th></tr><tr><td>Cl2</td><td>1 ppm</td></tr></table>",
+                "page_idx": 0,
+            },
+            {"type": "list", "list_items": ["Item one", "Item two"], "page_idx": 1},
+            {"type": "page_footnote", "text": "Note A", "page_idx": 1},
+            {"type": "footer", "text": "Page 2", "page_idx": 1},
+        ]
+        items = _mineru_items(payload)
+        self.assertEqual([i.kind for i in items], ["heading", "table", "list", "footnote"])
+        self.assertEqual([i.locator for i in items], [1, 1, 2, 2])
+        self.assertIn("Cl2 | 1 ppm", items[1].text)
+        self.assertIn("Table 1", items[1].text)
+        self.assertIn("Item one", items[2].text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,15 +21,19 @@ class UnstructuredReader(OptionalPdfReader):
         self.prepare()
         from unstructured.partition.pdf import partition_pdf  # type: ignore
 
-        strategy = os.getenv("UNSTRUCTURED_STRATEGY", "fast")
-        elements = partition_pdf(filename=str(path), strategy=strategy)
+        strategy = os.getenv("UNSTRUCTURED_STRATEGY", "auto").strip() or "auto"
+        langs_raw = os.getenv("UNSTRUCTURED_LANGUAGES", "eng").strip()
+        languages = [s.strip() for s in langs_raw.split(",") if s.strip()] or ["eng"]
+        elements = partition_pdf(
+            filename=str(path), strategy=strategy, languages=languages
+        )
         items: list[MillItem] = []
         crumb: list[str] = []
         for el in elements:
             category = str(getattr(el, "category", "") or type(el).__name__)
             kind = {
                 "Title": "heading",
-                "Header": "heading",
+                "Header": "other",
                 "Table": "table",
                 "ListItem": "list",
                 "Image": "figure",

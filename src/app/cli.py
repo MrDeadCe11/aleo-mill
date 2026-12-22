@@ -7,6 +7,8 @@
   aleo-mill query "…" [--k N] [--top-n N] [--full] [--llm-stages S] [--json]
   aleo-mill retrieve "…" [--k N] [--full] [--json]
   aleo-mill resolve ID [ID…] [--json]
+  aleo-mill readers
+  aleo-mill compare-readers [--readers IDS] [--timeout SEC]
   aleo-mill gui
 """
 
@@ -14,6 +16,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 import typer
@@ -103,6 +106,46 @@ def readers_cmd() -> None:
     """List registered document readers and whether each is active, disabled, or unavailable."""
     settings = load_settings()
     _echo_readers(settings)
+
+
+@app.command("compare-readers")
+def compare_readers_cmd(
+    readers: str = typer.Option(
+        "",
+        "--readers",
+        help="Allow-list override (same shape as READERS). Empty uses settings.",
+    ),
+    timeout: int = typer.Option(
+        0,
+        "--timeout",
+        help="Per-reader timeout in seconds (0 = off). CLI main thread only.",
+    ),
+    out: str = typer.Option(
+        "",
+        "--out",
+        help="Diff JSONL path (default: data/runs/YYYYMMDD-HHMMSS-reader-diff.jsonl).",
+    ),
+) -> None:
+    """Run enabled PDF readers sequentially and write sidecars plus a diff report."""
+    from grain.compare import compare_readers, flagged_rows, format_side_by_side
+
+    settings = load_settings()
+    result = compare_readers(
+        settings,
+        readers_raw=readers or None,
+        timeout_s=timeout,
+        report_path=None if not out.strip() else Path(out),
+        on_status=_status_err,
+    )
+    typer.echo(f"report: {result.report_path}")
+    typer.echo(f"sidecars: {result.structure_dir}")
+    typer.echo(
+        f"files={result.files} flagged_files={result.flagged_files} "
+        f"flagged_pages={result.flagged_pages}"
+    )
+    for row in flagged_rows(result.rows):
+        typer.echo("---")
+        typer.echo(format_side_by_side(row).rstrip())
 
 
 @app.command("status")

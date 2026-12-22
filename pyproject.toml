@@ -21,9 +21,15 @@ dependencies = [
 [project.optional-dependencies]
 pymupdf4llm = ["pymupdf4llm"]
 docling = ["docling"]
-unstructured = ["unstructured"]
+# PDF partition needs the pdf extra (pdfminer/pikepdf/pdf2image).
+unstructured = ["unstructured[pdf]"]
 marker = ["marker-pdf"]
-mineru = ["magic-pdf"]
+# Current package is mineru (magic-pdf is frozen 1.x). 3.x pipeline pins transformers<5.
+mineru = ["mineru>=4,<5"]
+
+[tool.uv]
+# marker-pdf / surya-ocr pin openai<3; Mill's local client is openai>=3.61.
+override-dependencies = ["openai>=3.61.0"]
 
 [project.scripts]
 aleo-mill = "app.cli:app"

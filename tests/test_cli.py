@@ -57,6 +57,33 @@ class CliTests(unittest.TestCase):
         self.assertIn("pypdf:", result.stdout)
         probe_fn.assert_not_called()
 
+    def test_compare_readers_writes_report(self):
+        seed = Path("data/raw/osha/osha3075-controlling-electrical-hazards.pdf")
+        if not seed.is_file():
+            self.skipTest("seed PDF missing")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            dest = raw / seed.name
+            dest.write_bytes(seed.read_bytes())
+            settings = _settings(root)
+            out = root / "cli-diff.jsonl"
+            with patch("app.cli.load_settings", return_value=settings):
+                result = self.runner.invoke(
+                    app,
+                    [
+                        "compare-readers",
+                        "--readers",
+                        ".pdf:pypdf",
+                        "--out",
+                        str(out),
+                    ],
+                )
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("report:", result.stdout)
+            self.assertTrue(out.is_file())
+
     def test_readers_lists_unavailable_optional_modules(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings = _settings(Path(tmp))

@@ -8,6 +8,9 @@ from typing import Any
 from grain.readers.base import BBox, MillItem
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
+_TABLE_SEP_RE = re.compile(
+    r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+(?:\s*:?-{3,}:?\s*)?\|?\s*$"
+)
 _CLASS_KIND = {
     "section-header": "heading",
     "title": "heading",
@@ -88,7 +91,10 @@ def markdown_to_items(
             )
         )
 
-    for line in text.splitlines():
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
         match = _HEADING_RE.match(line)
         if match:
             flush()
@@ -104,8 +110,32 @@ def markdown_to_items(
                     locator_type=locator_type,
                 )
             )
+            i += 1
+            continue
+        if (
+            i + 1 < len(lines)
+            and "|" in line
+            and "|" in lines[i + 1]
+            and _TABLE_SEP_RE.match(lines[i + 1])
+        ):
+            flush()
+            tbl = [line, lines[i + 1]]
+            i += 2
+            while i < len(lines) and lines[i].strip() and "|" in lines[i]:
+                tbl.append(lines[i])
+                i += 1
+            items.append(
+                MillItem(
+                    kind="table",
+                    text="\n".join(tbl).strip(),
+                    headings=tuple(crumb),
+                    locator=locator,
+                    locator_type=locator_type,
+                )
+            )
             continue
         buf.append(line)
+        i += 1
     flush()
     if not items and text.strip():
         items.append(

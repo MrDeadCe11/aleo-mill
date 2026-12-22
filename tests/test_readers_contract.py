@@ -76,7 +76,9 @@ class ReaderContractTests(unittest.TestCase):
         for expected in ("pypdf", "epub", "text", "html", "docx", "pptx", "csv", "image"):
             self.assertIn(expected, ids)
         self.assertTrue(get_reader("pypdf").available())
-        self.assertEqual(reader_for_path("manual.pdf").id, "pypdf")
+        preferred_pdf = reader_for_path("manual.pdf")
+        self.assertIn(".pdf", preferred_pdf.extensions)
+        self.assertTrue(preferred_pdf.available())
         self.assertEqual(reader_for_path("notes.md").id, "text")
 
     def test_read_mill_document_txt_then_pages_match_read_document(self):

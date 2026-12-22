@@ -163,6 +163,8 @@ def main() -> None:
     rebuild_btn.pack(side="right", padx=(6, 0))
     ingest_btn = ttk.Button(corpus_bar, text="Ingest new", state="disabled")
     ingest_btn.pack(side="right", padx=(6, 0))
+    compare_btn = ttk.Button(corpus_bar, text="Compare readers", state="disabled")
+    compare_btn.pack(side="right", padx=(6, 0))
 
     drop_frame = ttk.LabelFrame(flour_tab, text="Import grain", padding=8)
     drop_frame.pack(fill="x", pady=(0, 8))
@@ -217,6 +219,87 @@ def main() -> None:
 
     inspector = scrolledtext.ScrolledText(paned, wrap="word", state="disabled", height=12)
     paned.add(inspector, weight=2)
+
+    # --- Tab: Compare ---
+    compare_tab = ttk.Frame(notebook, padding=8)
+    notebook.add(compare_tab, text="Compare")
+    compare_status = tk.StringVar(value="No reader-diff report yet.")
+    ttk.Label(compare_tab, textvariable=compare_status, anchor="w").pack(fill="x")
+    compare_paned = ttk.PanedWindow(compare_tab, orient="vertical")
+    compare_paned.pack(fill="both", expand=True, pady=(8, 0))
+    compare_tree_frame = ttk.Frame(compare_paned)
+    compare_cols = ("kind", "source", "page", "reasons")
+    compare_tree = ttk.Treeview(
+        compare_tree_frame, columns=compare_cols, show="headings", height=8
+    )
+    compare_tree.heading("kind", text="Kind")
+    compare_tree.heading("source", text="Source")
+    compare_tree.heading("page", text="Page")
+    compare_tree.heading("reasons", text="Reasons")
+    compare_tree.column("kind", width=90, anchor="w")
+    compare_tree.column("source", width=360, anchor="w")
+    compare_tree.column("page", width=60, anchor="e")
+    compare_tree.column("reasons", width=240, anchor="w")
+    compare_scroll = ttk.Scrollbar(
+        compare_tree_frame, orient="vertical", command=compare_tree.yview
+    )
+    compare_tree.configure(yscrollcommand=compare_scroll.set)
+    compare_tree.pack(side="left", fill="both", expand=True)
+    compare_scroll.pack(side="right", fill="y")
+    compare_paned.add(compare_tree_frame, weight=1)
+    compare_inspector = scrolledtext.ScrolledText(
+        compare_paned, wrap="word", state="disabled", height=12
+    )
+    compare_paned.add(compare_inspector, weight=2)
+    compare_rows: dict[str, dict] = {}
+
+    def set_compare_inspector(text: str) -> None:
+        compare_inspector.configure(state="normal")
+        compare_inspector.delete("1.0", "end")
+        compare_inspector.insert("end", text)
+        compare_inspector.configure(state="disabled")
+
+    def show_compare_report(path) -> None:
+        from grain.compare import flagged_rows, load_diff_rows
+
+        compare_rows.clear()
+        for item in compare_tree.get_children():
+            compare_tree.delete(item)
+        rows = flagged_rows(load_diff_rows(path))
+        for row in rows:
+            iid = compare_tree.insert(
+                "",
+                "end",
+                values=(
+                    row.get("kind"),
+                    row.get("source"),
+                    row.get("page") if row.get("page") is not None else "",
+                    ", ".join(row.get("reasons") or []),
+                ),
+            )
+            compare_rows[iid] = row
+        compare_status.set(
+            f"{path.name} · {len(rows)} flagged file/page rows"
+        )
+        if rows:
+            first = compare_tree.get_children()[0]
+            compare_tree.selection_set(first)
+            on_select_compare()
+        else:
+            set_compare_inspector("No flagged pages or files. Agreement within noise.")
+
+    def on_select_compare(_event: object | None = None) -> None:
+        from grain.compare import format_side_by_side
+
+        sel = compare_tree.selection()
+        if not sel:
+            return
+        row = compare_rows.get(sel[0])
+        if row is None:
+            return
+        set_compare_inspector(format_side_by_side(row))
+
+    compare_tree.bind("<<TreeviewSelect>>", on_select_compare)
 
     # --- Tab 2: Config ---
     config_tab = ttk.Frame(notebook, padding=10)
@@ -373,6 +456,7 @@ def main() -> None:
         query_entry.configure(state=state)
         search_btn.configure(state=state)
         ingest_btn.configure(state=state)
+        compare_btn.configure(state=state)
         rebuild_btn.configure(state=state)
         browse_import_btn.configure(state=state)
         use_root_btn.configure(state=state)
@@ -455,6 +539,11 @@ def main() -> None:
                 status_var.set(f"Ready · {stages} · packs={packs}")
                 set_controls(True)
                 query_entry.focus_set()
+                from grain.compare import latest_diff_report
+
+                latest = latest_diff_report()
+                if latest is not None:
+                    show_compare_report(latest)
                 if should_ingest:
                     run_ingest(False)
             else:
@@ -540,6 +629,50 @@ def main() -> None:
                     set_inspector("No viable passages cleared the threshold.")
 
             root.after(0, _show)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def run_compare() -> None:
+        nonlocal busy
+        mill = mill_ref["mill"]
+        if busy or mill is None:
+            return
+        busy = True
+        set_controls(False)
+        status_var.set("Comparing readers…")
+        set_compare_inspector("Sequential compare running…")
+
+        def _worker() -> None:
+            from grain.compare import compare_readers
+
+            try:
+                result = compare_readers(
+                    mill.settings,
+                    on_status=lambda m: root.after(0, status_var.set, m),
+                )
+            except Exception as exc:
+                def _err() -> None:
+                    nonlocal busy
+                    busy = False
+                    set_controls(True)
+                    status_var.set(f"Compare error: {exc}")
+                    set_compare_inspector(f"Error: {exc}")
+
+                root.after(0, _err)
+                return
+
+            def _done() -> None:
+                nonlocal busy
+                busy = False
+                set_controls(True)
+                show_compare_report(result.report_path)
+                notebook.select(compare_tab)
+                status_var.set(
+                    f"Compare done · {result.flagged_files} files · "
+                    f"{result.flagged_pages} pages flagged"
+                )
+
+            root.after(0, _done)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -691,6 +824,7 @@ def main() -> None:
     search_btn.configure(command=run_query_submit)
     query_entry.bind("<Return>", run_query_submit)
     ingest_btn.configure(command=lambda: run_ingest(False))
+    compare_btn.configure(command=run_compare)
     rebuild_btn.configure(command=lambda: run_ingest(True))
     browse_import_btn.configure(command=browse_import)
     use_root_btn.configure(command=use_as_corpus_root)

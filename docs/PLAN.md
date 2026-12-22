@@ -330,7 +330,7 @@ Build order is 0 → 10. Interface + modules (+ GUI reader toggles) → sequenti
 
 **Done when:** digester can ingest via any installed module by config; default run uses every enabled PDF module sequentially; GUI and `READERS_DISABLE` (or an explicit allow-list) can drop a redundant module without uninstalling; Docling + baseline (or legacy pypdf) each produce Mill structure for a seed PDF; unavailable modules are listed in GUI + CLI, not fatal.
 
-### Phase 2 — Sequential compare + diff flags
+### Phase 2 — Sequential compare + diff flags (done)
 - Default: all enabled PDF readers. `--readers` / `READERS_DISABLE` narrow the set. Runs **sequentially**: one reader fully done (or failed/timed out) before the next starts; one file at a time by default. No thread/process fan-out across readers — minimize peak GPU/RAM.
 - Write Mill shadow sidecars under `data/processed/.../structure/<reader_id>/` (Mill JSON only).
 - Emit a diff report (`data/runs/…-reader-diff.jsonl` or equivalent):
