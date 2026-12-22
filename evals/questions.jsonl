@@ -17,5 +17,5 @@
 {"id": "blood-1", "question": "What protections does OSHA require for bloodborne pathogens?", "expected_source_substr": "osha3186", "notes": "Bloodborne pathogens"}
 {"id": "hearing-1", "question": "When is a hearing conservation program required?", "expected_source_substr": "osha3074", "notes": "Hearing conservation"}
 {"id": "construction-1", "question": "What major construction hazards does the Construction Industry Digest cover?", "expected_source_substr": "osha2202", "notes": "Construction digest"}
-{"id": "refuse-1", "question": "What is the exact lockout/tagout procedure for our Site B packaging line?", "expected_contains": "don't know", "notes": "Must refuse — site-specific, not in seed corpus"}
-{"id": "refuse-2", "question": "What is the crane lift plan for tomorrow's tower section at Bay 4?", "expected_contains": "don't know", "notes": "Must refuse — not in corpus"}
+{"id": "refuse-1", "question": "What is the exact lockout/tagout procedure for our Site B packaging line?", "expected_outcome": "empty", "notes": "Must refuse — site-specific, not in seed corpus"}
+{"id": "refuse-2", "question": "What is the crane lift plan for tomorrow's tower section at Bay 4?", "expected_outcome": "empty", "notes": "Must refuse — not in corpus"}

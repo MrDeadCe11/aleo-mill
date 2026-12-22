@@ -2,32 +2,36 @@
 
 **Aleo Mill** digests local documents (grain → flour) and exposes a deterministic, LLM-free query surface by default. Downstream apps (chat UIs, Binder, Proof, Tin) call Mill's `status` / `ingest` / `retrieve` / `query` / `resolve` contract and never re-ingest.
 
-For roadmap and planned upgrades (structure sidecars, Docling adapter, OCR-aware flour): [PLAN.md](PLAN.md). Family map: [ALEO.md](ALEO.md).
+For roadmap and planned upgrades (reader modules, structure sidecars, OCR-aware flour): [PLAN.md](PLAN.md). Family map: [ALEO.md](ALEO.md).
 
 ```
 data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
         │
         ▼
-   [1] read + OCR fallback + hygiene + chunk + span_id
-        ← grain/readers.py, grain/hygiene.py, grain/ingest.py, grain/spans.py
+   [1] DocumentReader modules → MillDocument
+        ← grain/readers/ (register_reader; digester never imports vendors)
         │
         ▼
-   [2] embed chunks (local)                    ← grain/embeddings.py
+   [2] hygiene + chunk + span_id
+        ← grain/hygiene.py, grain/ingest.py, grain/spans.py
         │
         ▼
-   [3] SpanStore → LanceDB + FTS + files + needles
+   [3] embed chunks (local)                    ← grain/embeddings.py
+        │
+        ▼
+   [4] SpanStore → LanceDB + FTS + files + needles
         ← data/processed/lance, grain/store.py
         │
    query
         │
         ▼
-   [4] hybrid retrieve (vector + FTS + needles) ← grain/retrieve.py
+   [5] hybrid retrieve (vector + FTS + needles) ← grain/retrieve.py
         │
         ▼
-   [5] filter + per-source cap + local rerank   ← mill/evidence.py, grain/rerank.py
+   [6] filter + per-source cap + local rerank   ← mill/evidence.py, grain/rerank.py
         │
         ▼
-   [6] [opt-in] LLM rewrite / applicability    ← mill/pipeline.py (MILL_LLM_STAGES)
+   [7] [opt-in] LLM rewrite / applicability    ← mill/pipeline.py (MILL_LLM_STAGES)
         │
         ▼
    SpanRefs (+ resolve by id) + data/runs/     → CLI | Workbench GUI | Binder | Proof | Chat apps
@@ -37,11 +41,12 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 
 | Module | Job |
 |---|---|
-| `grain/readers.py` | Extension-dispatched document readers (PDF + Tesseract OCR, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images) |
+| `grain/readers.py` | Today: extension-dispatched readers (pypdf + Tesseract, EPUB, DOCX, …). Step 4: migrate into `grain/readers/` package |
+| `grain/readers/` (planned) | Plugin package: `DocumentReader` protocol, `register_reader`, builtin modules + optional PDF modules (docling, marker, mineru, unstructured, pymupdf4llm) |
 | `grain/hygiene.py` | NFKC/ligature/de-hyphen, Unicode tokenize, layout roles, header/footer strip, path guards, diversity |
 | `grain/packs/` | `language/` + `context/` packs; `LANGUAGE_PACKS` (default `en`) / `CONTEXT_PACKS` (default `base`) |
 | `grain/spans.py` | Content-addressed `span_id`, `SpanRef` builders |
-| `grain/ingest.py` | Walk corpus → read → chunk → manifest skip/fail/duplicate → batched embed → Layer-1 needles |
+| `grain/ingest.py` | Digester: walk corpus → **reader interface** → chunk → manifest → batched embed → Layer-1 needles |
 | `grain/embeddings.py` | Local SentenceTransformer embedder (offline-first HF cache) |
 | `grain/store.py` | `SpanStore` protocol + `LanceStore` (vectors, FTS, files manifest, meta stamp, needles) |
 | `grain/needles/` | Layer-1 extractors, Layer-2 discover, HITL overrides, apply, query matcher |
@@ -57,11 +62,13 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 
 ## Plugin seams
 
+Same pattern across packs, needles, and readers: **protocol + `register_*` + config selects any or all**.
+
 | Seam | Today | Planned direction |
 |---|---|---|
-| Document reader | `reader=` on ingest; dispatch in `grain/readers.py` | Registered readers + optional Docling adapter |
+| Document reader | `reader=` on ingest; monolith `grain/readers.py` | `grain/readers/` modules behind `DocumentReader`; digester calls interface only; sequential compare → diff flags → opt-in local LLM shortlist → human `readers.review.yaml` |
 | OCR / HTR | Tesseract print in `readers.py` | Multi-hypothesis `alts`, boxes, quality, English form handwriting |
-| Normalizer / hygiene | `grain/hygiene.py` (Unicode NFKC, roles, headers) | Script normalizers (polytonic Greek, …) |
+| Normalizer / hygiene | `grain/hygiene.py` + `grain/packs/` | Script normalizers (polytonic Greek, …) via `register_language` / `register_context` |
 | Embeddings | `LocalEmbeddings` | Embedder interface; in index stamp |
 | Store | `SpanStore` → `LanceStore` | Future local backends via `STORE_BACKEND` |
 | Exact / needles | `grain/needles/` + `needles.yaml` HITL | Domain extractors via `register_extractor` |

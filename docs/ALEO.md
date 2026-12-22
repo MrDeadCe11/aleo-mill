@@ -82,7 +82,7 @@ Full flour schemas, plugin seams, storage upgrade, and OCR-aware plans live in [
 
 ### Phase 1 — Mill (this repo)
 
-Complete baseline evals, scale storage (`SpanStore` → `LanceStore` with Tantivy FTS + file manifest + `needles` table with human-in-the-loop review), structured provenance (sidecar, headings, `expand`, optional Docling adapter behind Mill's seam), ingest hygiene, and OCR-aware flour (`alts`, confusion fuzzy, `bbox`, `quality`, English form handwriting). Detail: [PLAN.md](PLAN.md).
+Complete baseline evals, scale storage (`SpanStore` → `LanceStore` with Tantivy FTS + file manifest + `needles` table with human-in-the-loop review), structured provenance (`grain/readers/` modules; sequential bakeoff → diff → local LLM shortlist → human tag; sidecar, headings, `expand`), ingest hygiene, and OCR-aware flour (`alts`, confusion fuzzy, `bbox`, `quality`, English form handwriting). Detail: [PLAN.md](PLAN.md).
 
 **Done when:** point Mill at any large, messy local corpus; headless `query`/`resolve` returns durable, verifiable spans (including scanned & filled-form docs) or fails closed cleanly; every query writes a stamped `Run`; any stage can be swapped per corpus without forking Mill.
 
