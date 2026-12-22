@@ -1,0 +1,139 @@
+"""Primary PDF candidate via Docling (optional dep, local OCR)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from grain.readers.base import BBox, MillDocument, MillItem
+from grain.readers.mapping import bbox_from_xyxy, kind_from_label, label_key, push_heading
+from grain.readers.optional import OptionalPdfReader, module_available
+from grain.spans import normalize_source
+
+
+class DoclingReader(OptionalPdfReader):
+    id = "docling"
+
+    def __init__(self) -> None:
+        self._converter: Any = None
+        self._converter_key: tuple[str, bool] | None = None
+
+    def available(self) -> bool:
+        return module_available("docling")
+
+    def unload(self) -> None:
+        self._converter = None
+        self._converter_key = None
+
+    def _get_converter(self) -> Any:
+        from docling.datamodel.base_models import InputFormat  # type: ignore
+        from docling.datamodel.pipeline_options import (  # type: ignore
+            PdfPipelineOptions,
+            TesseractCliOcrOptions,
+        )
+        from docling.document_converter import (  # type: ignore
+            DocumentConverter,
+            PdfFormatOption,
+        )
+
+        artifacts = os.getenv("DOCLING_ARTIFACTS_PATH", "").strip()
+        key = (artifacts, True)
+        if self._converter is not None and self._converter_key == key:
+            return self._converter
+        pipeline = PdfPipelineOptions()
+        pipeline.do_ocr = True
+        try:
+            pipeline.ocr_options = TesseractCliOcrOptions(lang=["eng"])
+        except Exception:
+            pipeline.ocr_options = TesseractCliOcrOptions()
+        if artifacts:
+            pipeline.artifacts_path = artifacts
+        self._converter = DocumentConverter(
+            format_options={
+                InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline)
+            }
+        )
+        self._converter_key = key
+        return self._converter
+
+    def read(self, path: Path) -> MillDocument:
+        self.prepare()
+        converter = self._get_converter()
+        result = converter.convert(str(path))
+        doc = result.document
+        items: list[MillItem] = []
+        crumb: list[str] = []
+        for item, level in doc.iterate_items():
+            raw_label = getattr(item, "label", "")
+            label = label_key(raw_label)
+            kind = {
+                "section-header": "heading",
+                "title": "heading",
+                "table": "table",
+                "picture": "figure",
+                "list-item": "list",
+                "footnote": "footnote",
+                "page-header": "other",
+                "page-footer": "other",
+            }.get(label, kind_from_label(label))
+            if kind == "other" and label in {"page-header", "page-footer"}:
+                continue
+            text = str(getattr(item, "text", "") or "")
+            if not text and hasattr(item, "export_to_markdown"):
+                try:
+                    text = str(item.export_to_markdown() or "")
+                except Exception:
+                    text = ""
+            if not text.strip() and kind != "figure":
+                continue
+            page = 1
+            bbox: BBox | None = None
+            prov_list = list(getattr(item, "prov", None) or [])
+            if prov_list:
+                prov = prov_list[0]
+                page = int(getattr(prov, "page_no", 1) or 1)
+                raw = getattr(prov, "bbox", None)
+                if raw is not None:
+                    origin = str(
+                        getattr(getattr(raw, "coord_origin", "TOPLEFT"), "value", None)
+                        or getattr(raw, "coord_origin", "TOPLEFT")
+                        or "TOPLEFT"
+                    )
+                    page_h = None
+                    try:
+                        page_h = float(doc.pages[page].size.height)
+                    except Exception:
+                        page_h = None
+                    bbox = bbox_from_xyxy(
+                        float(raw.l),
+                        float(raw.t),
+                        float(raw.r),
+                        float(raw.b),
+                        page_h=page_h,
+                        origin="bottom-left" if "BOTTOM" in origin.upper() else "top-left",
+                    )
+            if kind == "heading":
+                heading_level = getattr(item, "level", None)
+                try:
+                    heading_level = int(heading_level) if heading_level is not None else int(level or 1)
+                except (TypeError, ValueError):
+                    heading_level = int(level or 1)
+                crumb = push_heading(crumb, text, heading_level)
+            items.append(
+                MillItem(
+                    kind=kind if kind != "other" else "paragraph",
+                    text=text.strip(),
+                    headings=tuple(crumb),
+                    locator=page,
+                    locator_type="page",
+                    bbox=bbox,
+                    prov={"page": page} if bbox is None else {"page": page, "bbox": True},
+                )
+            )
+        return MillDocument(
+            source=normalize_source(path),
+            reader_id=self.id,
+            locator_type="page",
+            items=tuple(items),
+        )

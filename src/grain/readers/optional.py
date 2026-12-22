@@ -1,0 +1,67 @@
+"""Shared helpers for optional PDF reader modules."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+
+from grain.readers.base import MillDocument
+
+
+def module_available(name: str) -> bool:
+    return importlib.util.find_spec(name) is not None
+
+
+def offline() -> bool:
+    flag = os.getenv("ALLOW_EXTERNAL_CALLS", "true").strip().lower()
+    return flag not in {"1", "true", "yes", "on"}
+
+
+def enforce_offline_env() -> None:
+    """Fail closed on hub downloads when external calls are disabled."""
+    if not offline():
+        return
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+
+class OptionalPdfReader:
+    """Base for optional PDF modules."""
+
+    id: str
+    extensions = frozenset({".pdf"})
+    locator_type = "page"
+
+    def available(self) -> bool:
+        raise NotImplementedError
+
+    def prepare(self) -> None:
+        enforce_offline_env()
+
+    def unload(self) -> None:
+        """Drop cached vendor models. Phase 2 compare can call this between readers."""
+        return None
+
+    def read(self, path: Path) -> MillDocument:
+        raise NotImplementedError
+
+
+def optional_pdf_readers() -> tuple[OptionalPdfReader, ...]:
+    from grain.readers.docling import DoclingReader
+    from grain.readers.marker import MarkerReader
+    from grain.readers.mineru import MineruReader
+    from grain.readers.pymupdf4llm import Pymupdf4llmReader
+    from grain.readers.unstructured import UnstructuredReader
+
+    return (
+        Pymupdf4llmReader(),
+        DoclingReader(),
+        UnstructuredReader(),
+        MarkerReader(),
+        MineruReader(),
+    )
+
+
+# Built at import so register_reader can attach each module.
+OPTIONAL_PDF_READERS = optional_pdf_readers()
