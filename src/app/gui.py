@@ -22,7 +22,12 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 from app.lifecycle import open_mill
 from grain.ingest import corpus_coverage_for, format_coverage
 from grain.packs import available_contexts, available_languages
-from grain.readers import SUPPORTED_EXTENSIONS
+from grain.readers import (
+    SUPPORTED_EXTENSIONS,
+    configured_allow_disable,
+    list_readers,
+    reader_state,
+)
 from mill.config import load_settings, probe_chat, save_env_values
 from mill.pipeline import QueryResult
 from mill.runtime import Mill
@@ -217,6 +222,47 @@ def main() -> None:
     config_tab = ttk.Frame(notebook, padding=10)
     notebook.add(config_tab, text="Config")
 
+    cfg_btns = ttk.Frame(config_tab)
+    cfg_btns.pack(side="bottom", fill="x", pady=(6, 0))
+    save_btn = ttk.Button(cfg_btns, text="Save & Reload Mill")
+    save_btn.pack(side="left")
+    test_llm_btn = ttk.Button(cfg_btns, text="Test LLM endpoint")
+    test_llm_btn.pack(side="left", padx=(8, 0))
+
+    config_canvas = tk.Canvas(config_tab, highlightthickness=0)
+    config_scroll = ttk.Scrollbar(config_tab, orient="vertical", command=config_canvas.yview)
+    config_canvas.configure(yscrollcommand=config_scroll.set)
+    config_scroll.pack(side="right", fill="y")
+    config_canvas.pack(side="left", fill="both", expand=True)
+    config_body = ttk.Frame(config_canvas)
+    config_body_id = config_canvas.create_window((0, 0), window=config_body, anchor="nw")
+
+    def _sync_config_scroll(_event: object | None = None) -> None:
+        config_canvas.configure(scrollregion=config_canvas.bbox("all"))
+        config_canvas.itemconfigure(config_body_id, width=config_canvas.winfo_width())
+
+    config_body.bind("<Configure>", _sync_config_scroll)
+    config_canvas.bind("<Configure>", _sync_config_scroll)
+
+    def _on_config_wheel(event: tk.Event) -> None:
+        if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+            config_canvas.yview_scroll(-1, "units")
+        else:
+            config_canvas.yview_scroll(1, "units")
+
+    def _bind_config_wheel(_event: object | None = None) -> None:
+        config_canvas.bind_all("<MouseWheel>", _on_config_wheel)
+        config_canvas.bind_all("<Button-4>", _on_config_wheel)
+        config_canvas.bind_all("<Button-5>", _on_config_wheel)
+
+    def _unbind_config_wheel(_event: object | None = None) -> None:
+        config_canvas.unbind_all("<MouseWheel>")
+        config_canvas.unbind_all("<Button-4>")
+        config_canvas.unbind_all("<Button-5>")
+
+    config_canvas.bind("<Enter>", _bind_config_wheel)
+    config_canvas.bind("<Leave>", _unbind_config_wheel)
+
     fields: dict[str, tk.StringVar] = {}
     lang_hint = ", ".join(available_languages()) or "en"
     ctx_hint = ", ".join(available_contexts()) or "base"
@@ -235,10 +281,11 @@ def main() -> None:
         ("RERANKER_MIN_SCORE", "Reranker min score"),
         ("CHUNK_SIZE", "Chunk size"),
         ("CHUNK_OVERLAP", "Chunk overlap"),
+        ("PDF_READER_FALLBACK", "PDF fallback ('none' disables)"),
         ("OPENAI_BASE_URL", "Optional LLM URL"),
         ("LLM_MODEL", "Optional LLM model"),
     ]
-    form = ttk.Frame(config_tab)
+    form = ttk.Frame(config_body)
     form.pack(fill="x")
     for row_idx, (env_key, label) in enumerate(field_specs):
         ttk.Label(form, text=label, width=36, anchor="w").grid(
@@ -251,7 +298,7 @@ def main() -> None:
         )
     form.columnconfigure(1, weight=1)
 
-    stage_frame = ttk.LabelFrame(config_tab, text="Opt-in LLM stages (off by default)", padding=8)
+    stage_frame = ttk.LabelFrame(config_body, text="Opt-in LLM stages (off by default)", padding=8)
     stage_frame.pack(fill="x", pady=(10, 8))
     rewrite_var = tk.BooleanVar(value=False)
     assess_var = tk.BooleanVar(value=False)
@@ -266,12 +313,53 @@ def main() -> None:
         variable=assess_var,
     ).pack(anchor="w")
 
-    cfg_btns = ttk.Frame(config_tab)
-    cfg_btns.pack(fill="x", pady=(6, 0))
-    save_btn = ttk.Button(cfg_btns, text="Save & Reload Mill")
-    save_btn.pack(side="left")
-    test_llm_btn = ttk.Button(cfg_btns, text="Test LLM endpoint")
-    test_llm_btn.pack(side="left", padx=(8, 0))
+    readers_frame = ttk.LabelFrame(
+        config_body, text="Readers (active / disabled / unavailable)", padding=8
+    )
+    readers_frame.pack(fill="x", pady=(0, 8))
+    reader_vars: dict[str, tk.BooleanVar] = {}
+    reader_checks: dict[str, ttk.Checkbutton] = {}
+
+    def refresh_reader_toggles(settings=None) -> None:
+        for child in readers_frame.winfo_children():
+            child.destroy()
+        reader_vars.clear()
+        reader_checks.clear()
+        allow, disabled = configured_allow_disable(
+            ",".join(getattr(settings, "readers", ()) or ()) if settings else None,
+            ",".join(getattr(settings, "readers_disable", ()) or ())
+            if settings
+            else None,
+        )
+        allow_set = set(allow) if allow is not None else None
+        pdf_readers = []
+        builtin_readers = []
+        for reader in list_readers():
+            if reader.extensions == frozenset({".pdf"}):
+                pdf_readers.append(reader)
+            else:
+                builtin_readers.append(reader)
+
+        def _add_group(title: str, readers) -> None:
+            ttk.Label(readers_frame, text=title).pack(anchor="w", pady=(4, 2))
+            for reader in readers:
+                state = reader_state(
+                    reader, disabled=set(disabled), allow=allow_set
+                )
+                var = tk.BooleanVar(value=state == "active")
+                reader_vars[reader.id] = var
+                label = f"{reader.id}  [{state}]  {', '.join(sorted(reader.extensions))}"
+                chk = ttk.Checkbutton(readers_frame, text=label, variable=var)
+                if state == "unavailable":
+                    chk.state(["disabled"])
+                    var.set(False)
+                chk.pack(anchor="w")
+                reader_checks[reader.id] = chk
+
+        _add_group("PDF", pdf_readers)
+        _add_group("Builtin (non-PDF)", builtin_readers)
+
+    refresh_reader_toggles()
 
     # --- Helpers ---
     def set_inspector(text: str) -> None:
@@ -305,8 +393,10 @@ def main() -> None:
         fields["RERANKER_MIN_SCORE"].set(str(settings.reranker_min_score))
         fields["CHUNK_SIZE"].set(str(settings.chunk_size))
         fields["CHUNK_OVERLAP"].set(str(settings.chunk_overlap))
+        fields["PDF_READER_FALLBACK"].set(settings.pdf_reader_fallback or "none")
         fields["OPENAI_BASE_URL"].set(settings.openai_base_url)
         fields["LLM_MODEL"].set(settings.llm_model)
+        refresh_reader_toggles(settings)
         rewrite_var.set("rewrite" in settings.llm_stages)
         assess_var.set("assess" in settings.llm_stages)
 
@@ -563,6 +653,15 @@ def main() -> None:
             stages.append("assess")
         updates = {key: var.get().strip() for key, var in fields.items()}
         updates["MILL_LLM_STAGES"] = ",".join(stages) if stages else "none"
+        disabled_ids = [
+            reader_id
+            for reader_id, var in reader_vars.items()
+            if not var.get()
+            and reader_id in reader_checks
+            and not reader_checks[reader_id].instate(["disabled"])
+        ]
+        updates["READERS"] = ""
+        updates["READERS_DISABLE"] = ",".join(disabled_ids)
         save_env_values(updates)
         for key, val in updates.items():
             os.environ[key] = val

@@ -53,7 +53,19 @@ class CliTests(unittest.TestCase):
                 result = self.runner.invoke(app, ["doctor"])
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn("LLM-free", result.stdout)
+        self.assertIn("readers:", result.stdout)
+        self.assertIn("pypdf:", result.stdout)
         probe_fn.assert_not_called()
+
+    def test_readers_lists_unavailable_optional_modules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            with patch("app.cli.load_settings", return_value=settings):
+                result = self.runner.invoke(app, ["readers"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("pypdf: active", result.stdout)
+        self.assertIn("docling:", result.stdout)
+        self.assertIn("mineru:", result.stdout)
 
     def test_doctor_chat_probe_ok(self):
         with tempfile.TemporaryDirectory() as tmp:

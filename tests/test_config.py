@@ -66,6 +66,26 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.top_k, 3)
         self.assertEqual(settings.collection_name, "unit_test")
 
+    def test_load_settings_reader_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / "readers.env"
+            env_path.write_text(
+                "\n".join(
+                    [
+                        "READERS=.pdf:pypdf,docling",
+                        "READERS_DISABLE=marker",
+                        "PDF_READER_FALLBACK=none",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                settings = load_settings(dotenv_path=env_path)
+        self.assertEqual(settings.readers, ("pypdf", "docling"))
+        self.assertEqual(settings.readers_disable, ("marker",))
+        self.assertEqual(settings.pdf_reader_fallback, "")
+
     def test_probe_chat_unreachable(self):
         with tempfile.TemporaryDirectory() as tmp:
             env_path = Path(tmp) / "empty.env"

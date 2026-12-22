@@ -20,8 +20,10 @@ from grain.hygiene import (
 from grain.needles import load_needle_policy, needles_for_chunk_dicts
 from grain.readers import (
     SUPPORTED_EXTENSIONS,
+    mill_document_to_pages,
     read_document,
     read_epub,
+    read_mill_document,
     read_pdf,
 )
 from grain.spans import normalize_source, span_id
@@ -402,6 +404,8 @@ class Ingestor:
         duplicate_of: str = "",
         error: str = "",
         doc_date: str = "",
+        reader: str = "",
+        fallback_from: str = "",
     ) -> None:
         self.store.upsert_manifest(
             FileManifest(
@@ -415,6 +419,8 @@ class Ingestor:
                 duplicate_of=duplicate_of,
                 stamp=self._stamp,
                 error=error,
+                reader=reader,
+                fallback_from=fallback_from,
             )
         )
 
@@ -427,6 +433,8 @@ class Ingestor:
         size: int,
         error: str,
         label: str,
+        reader: str = "",
+        fallback_from: str = "",
     ) -> None:
         print(f"skip {label}: {error}")
         self._clear_source_content(source)
@@ -437,6 +445,8 @@ class Ingestor:
             size=size,
             status=MANIFEST_STATUS_FAILED,
             error=error,
+            reader=reader,
+            fallback_from=fallback_from,
         )
 
     def run(
@@ -508,8 +518,37 @@ class Ingestor:
                 )
                 continue
 
+            reader_id = ""
+            fallback_from = ""
             try:
-                pages = self.reader(Path(source))
+                if self.reader is read_document:
+                    def _on_reader(rid: str, *, _index=index, _name=file.name) -> None:
+                        if on_status is not None:
+                            on_status(
+                                f"Ingesting {_index} of {len(files)}: {_name} [{rid}]"
+                            )
+
+                    doc = read_mill_document(
+                        Path(source),
+                        readers_raw=",".join(self.settings.readers),
+                        disable_raw=",".join(self.settings.readers_disable),
+                        fallback=self.settings.pdf_reader_fallback,
+                        on_reader=_on_reader,
+                    )
+                    pages = mill_document_to_pages(doc)
+                    reader_id = doc.reader_id
+                    fallback_from = doc.fallback_from
+                    if on_status is not None:
+                        suffix = (
+                            f" [{reader_id} fallback from {fallback_from}]"
+                            if fallback_from
+                            else f" [{reader_id}]"
+                        )
+                        on_status(
+                            f"Ingesting {index} of {len(files)}: {file.name}{suffix}"
+                        )
+                else:
+                    pages = self.reader(Path(source))
             except Exception as exc:
                 self._mark_failed(
                     source=source,
@@ -518,6 +557,8 @@ class Ingestor:
                     size=size,
                     error=f"read: {exc}",
                     label=str(file),
+                    reader=reader_id,
+                    fallback_from=fallback_from,
                 )
                 continue
 
@@ -541,6 +582,8 @@ class Ingestor:
                     size=size,
                     error="chunk packaging dropped lines",
                     label=str(file),
+                    reader=reader_id,
+                    fallback_from=fallback_from,
                 )
                 continue
 
@@ -557,6 +600,8 @@ class Ingestor:
                     size=size,
                     error=f"upsert: {exc}",
                     label=str(file),
+                    reader=reader_id,
+                    fallback_from=fallback_from,
                 )
                 continue
 
@@ -568,6 +613,8 @@ class Ingestor:
                 status=MANIFEST_STATUS_OK,
                 chunk_count=len(packaged),
                 doc_date=datetime.fromtimestamp(mtime, tz=timezone.utc).date().isoformat(),
+                reader=reader_id,
+                fallback_from=fallback_from,
             )
         self.store.finalize_ingest()
         self.store.write_stamp(self._stamp)

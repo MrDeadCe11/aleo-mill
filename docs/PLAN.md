@@ -76,7 +76,7 @@ Mill core stays domain- and script-blind. Heavy stages sit behind replaceable in
 
 | Stage | Built-in default | Plugin replaces / extends |
 |---|---|---|
-| **Document reader** | `grain/readers/` plugin package: each reader is its own module behind a shared `DocumentReader` interface; digester (`ingest`) only calls that interface. Built-in modules for EPUB/DOCX/PPTX/HTML/TXT/CSV/images + legacy pypdf. Optional PDF modules: **Docling**, **Marker**, **MinerU**, **Unstructured**, **PyMuPDF4LLM**. Config selects any or all (`READERS` / per-extension). | Custom formats / IIIF / TEI; `register_reader` |
+| **Document reader** | `grain/readers/` plugin package: each reader is its own module behind a shared `DocumentReader` interface; digester (`ingest`) only calls that interface. Built-in modules for EPUB/DOCX/PPTX/HTML/TXT/CSV/images + legacy pypdf. Optional PDF modules: **Docling**, **Marker**, **MinerU**, **Unstructured**, **PyMuPDF4LLM**. Default: run all **enabled** PDF modules sequentially; disable any that prove redundant. | Custom formats / IIIF / TEI; `register_reader` |
 | **OCR / HTR** | Tesseract print (`-l` configurable) + **English form-handwriting engine** | Extra OCR engines for `alts`; manuscript HTR packs |
 | **Normalizer / packs** | Unicode NFKC + de-hyphen; `LANGUAGE_PACKS` + `CONTEXT_PACKS` (default `en` + `base`) | Domain packs (`industrial`, `research`, …) via config; `register_language` / `register_context` |
 | **Confusion / fuzzy table** | Generic OCR confusion hook (Slice C) | Per-script OCR/HTR confusion weights |
@@ -92,7 +92,7 @@ Mill core stays domain- and script-blind. Heavy stages sit behind replaceable in
 2. **Stamp everything** — active store, reader/OCR engines, embedder, reranker, normalizer, and retrieval backend are stamped on the index and every `Run`; mismatch requires `--rebuild`.
 3. **On-box only** — all plugins execute locally; corpus bytes never leave the machine.
 4. **Explicit discovery** — configure via env / corpus config / entry points, not import magic; one active backend per stage per process unless explicitly multi (readers, OCR `alts`, needle extractors).
-5. **No parser lock-in; per-corpus composition** — document readers are modules behind one Mill `DocumentReader` interface (`id`, `extensions`, `available()`, `read(path) → MillDocument`). The digester never imports Docling/Marker/etc. directly. Register with `register_reader` (same pattern as `register_language` / `register_extractor`). Config activates any or all by need: single reader for production ingest, several for compare / shadow, or a primary + fallback chain. Each module maps vendor output into Mill's canonical document/span structures at the boundary — vendor types never leak into Mill core, `SpanStore`, or flour. Optional heavy PDF modules stay optional deps. Custom plugins (TEI/IIIF) and corpus-specific stages attach the same way. Ingest is a one-time cost; slower model-backed parse is acceptable.
+5. **No parser lock-in; per-corpus composition** — document readers are modules behind one Mill `DocumentReader` interface (`id`, `extensions`, `available()`, `read(path) → MillDocument`). The digester never imports Docling/Marker/etc. directly. Register with `register_reader` (same pattern as `register_language` / `register_extractor`). Default PDF ingest runs every **enabled** module sequentially; config can disable a module (or a whole set) when it proves redundant, without uninstalling. Each module maps vendor output into Mill's canonical document/span structures at the boundary — vendor types never leak into Mill core, `SpanStore`, or flour. Optional heavy PDF modules stay optional deps. Custom plugins (TEI/IIIF) and corpus-specific stages attach the same way. Ingest is a one-time cost; slower model-backed parse is acceptable.
 
 ## Retrieval backends
 
@@ -137,7 +137,7 @@ Six bottlenecks in the current stack will break on large corpora (10k+ files / 1
    - Selected via `STORE_BACKEND=lance` (`open_store()` registry leaves room for future local backends without touching `ingest`, `retrieve`, or `Mill`).
 2. **File manifest + batched ingest + hygiene + `needles` table (done):**
    - **File manifest:** `{collection}__files` (`sha256`, `mtime`, `size`, `chunk_count`, `doc_date`, `status`, `duplicate_of`, index `stamp`, `error`); unchanged ok/duplicate skip; failed rows retry; coverage is O(files).
-   - **Batched ingest + index stamp:** `INGEST_BATCH_SIZE`; `{collection}__meta` holds **index stamp** (embedder, chunk knobs, hygiene/normalizer versions) separate from Run stamp (reranker / LLM stages).
+   - **Batched ingest + index stamp:** `INGEST_BATCH_SIZE`; `{collection}__meta` holds **index stamp** (embedder, chunk knobs, `index_version` from `mill.version`) separate from Run stamp (reranker / LLM stages).
    - **Hygiene:** path guards, mixed PDF OCR, DOCX `w:del` skip, NFKC/ligature/safe de-hyphen, Unicode tokenize, margin header/footer strip, roles, per-source diversity after filter.
    - **Needles:** `grain/needles/` Layer-1 + Layer-2 discover/apply + `config/needles.yaml` HITL; retrieve uses `needle_search`. Nested metadata / structure sidecars → Step 4.
 
@@ -221,7 +221,7 @@ Generic upgrades for any scanned, photographed, or mixed-print/handwriting corpu
 1. **Baseline replay** — (done) LLM-free replay of `evals/questions.jsonl`: 16/21 pass on 2026-12-19. Scorecard `data/runs/20261219-baseline-scorecard.json`; record `data/runs/BASELINE.md`. Misses stay frozen for later comparison.
 2. **Storage, scale & ingest hygiene** — (done) `SpanStore` + `LanceStore`, file manifest, batched embed/upsert, hygiene, Layer-1 needles table. Nested metadata / structure sidecars still with Step 4.
 3. **Needles & HITL review** — (done) Layer-1 + Layer-2 discovery, `needles.discovered.yaml` / `config/needles.yaml`, `aleo-mill needles discover|apply`, query-time phrase/override matcher.
-4. **Provenance & structure** — `grain/readers/` modules + `DocumentReader` interface; sequential multi-reader bakeoff → page/file diffs → opt-in local LLM shortlist → human verify/tag; then sidecars, headings, structure-aware chunking, `resolve(..., expand=True)`, on-demand `bbox`. Detail below.
+4. **Provenance & structure** — `grain/readers/` modules + `DocumentReader` interface; default sequential run of all enabled PDF readers (disable if redundant) → page/file diffs → opt-in local LLM shortlist → human verify/tag; then sidecars, headings, structure-aware chunking, `resolve(..., expand=True)`, on-demand `bbox`. Detail below.
 5. **OCR-aware flour** — `alts`, confusion-table fuzzy lookup, `quality.tier` gating, and the local **English form-handwriting** engine (exposing OCR/HTR + confusion plugin seams).
 6. **Later** — multi-root corpus sites (one Mill box, many network folders); `pageindex` retrieval backend; sibling packs (Sieve, Binder, Proof, Greek HTR, archive/email/XLSX readers as real grain demands them).
 
@@ -229,7 +229,7 @@ If a query finds the right page but drops a governing condition, fix chunking / 
 
 ## Step 4 — Provenance & structure
 
-Today `grain/readers.py` is a single dispatch file returning flat `{path, page_number, content}`; chunks are page-local `pack_blocks` windows; `resolve` returns the matched chunk. Step 4 makes readers a **plugin package** (same modular idea as `grain/packs/` and `grain/needles/`), keeps layout through ingest, and bakeoff-picks which PDF modules to ship as defaults.
+`grain/readers/` is a plugin package (same modular idea as `grain/packs/` and `grain/needles/`): builtin extractors plus optional PDF modules behind `DocumentReader`. Chunks are still page-local `pack_blocks` windows until later Step 4 phases; `resolve` returns the matched chunk. Step 4 keeps layout through ingest and bakeoff-picks which PDF modules to ship as defaults.
 
 ### Reader modules (plugin seam)
 
@@ -258,25 +258,26 @@ grain/readers/
 
 `ingest` / compare / CLI call `read_document(path, readers=…)` or `get_reader(id).read(path)`. They do not import vendor SDKs. Missing optional modules report `unavailable`; other modules keep working.
 
-**Config — any or all by need:**
+**Config — all enabled by default; disable when redundant:**
 
 | Mode | Config shape | Behavior |
 |---|---|---|
-| Production ingest | `READERS=.pdf:docling` (or `PDF_READER=docling`) + `PDF_READER_FALLBACK=pymupdf4llm` | One primary per extension; one light fallback on per-file failure |
-| Compare / bakeoff | `READERS=.pdf:docling,marker,mineru,unstructured,pymupdf4llm` | Run listed modules **sequentially** (never concurrent); diff → local LLM shortlist → human verify |
-| Corpus split | per-corpus or per-glob overrides later | e.g. Docling default, MinerU for `**/scans/**` — same interface |
-| Thrift box | only builtin + whichever extras are installed | Uninstalled modules stay out of `list_readers(available_only=True)` |
+| Default PDF ingest | all registered PDF modules that are installed **and** enabled | Run each **sequentially**; shadow sidecars; diff → LLM shortlist → human pick what gets indexed |
+| Disable redundant | `READERS_DISABLE=marker,unstructured` (or `READERS=.pdf:docling,mineru,pymupdf4llm`) | Dropped from the sequential pass; module stays installed for later re-enable |
+| Thrift / single-reader | `READERS=.pdf:docling` + `PDF_READER_FALLBACK=pymupdf4llm` | One primary; light fallback on per-file failure |
+| Corpus split | per-corpus or per-glob overrides later | e.g. all readers, or MinerU-only for `**/scans/**` — same interface |
+| Missing dep | module `available()` is False | Skipped with an explicit unavailable note; not the same as disabled |
 
-Stamp active reader id(s) on the index and each file’s manifest. Multi-reader compare does **not** multi-index Lance unless explicitly requested. Compare runs readers **one after another** on each file (and across the corpus) so GPU/RAM stay single-pipeline; no parallel reader processes.
+Stamp enabled reader id(s) on the index and each file’s manifest. Multi-reader ingest does **not** multi-index Lance by default: peers write shadow Mill sidecars; the chosen (or human-preferred) flour is what gets embedded. Readers run **one after another** so GPU/RAM stay single-pipeline; no parallel reader processes.
 
 **Selection pipeline (compare mode):**
 
-1. **Sequential parse** — for each file, run each configured reader to completion (or timeout/fail), then the next. Persist Mill shadow sidecars per `reader_id`.
+1. **Sequential parse** — for each file, run each **enabled** reader to completion (or timeout/fail), then the next. Persist Mill shadow sidecars per `reader_id`. Disabled and unavailable readers are skipped and recorded.
 2. **Diff flag** — programmatic compare at **page** and **file** grain. Flag when readers disagree (empty vs non-empty page, large char-count delta, heading/table/figure count delta, item-role mismatch, hard error/timeout). Agreement with only noise-level deltas stays unflagged.
 3. **Local LLM shortlist** — opt-in (`MILL_LLM_STAGES` includes a reader-select stage, or a dedicated flag). Local chat only; corpus bytes stay on-box. For each flagged page/file, LLM sees Mill text samples (not vendor objects) and returns structured JSON: chosen `reader_id`, confidence, reason codes. Never silent auto-promote into the live index.
 4. **Human verification + tagging** — final authority, same HITL pattern as needles. Reviewer confirms or overrides LLM picks and tags bad ingests (`ok` | `prefer:<reader>` | `bad_ocr` | `needs_rescan` | `layout_fail` | `skip_index` | …) in a curated file (`config/readers.review.yaml` or corpus override) that re-runs never clobber. Workbench/CLI surfaces the queue; untagged diffs stay pending.
 
-Production ingest uses the chosen primary (+ light fallback). Per-file overrides from the review file win when present.
+Default production ingest runs all enabled readers, then indexes the flour chosen by review (LLM suggestion is advisory). Per-file `prefer:` / `skip_index` from the review file win. If only one reader is enabled, ingest is that reader (+ optional fallback) with no diff queue.
 
 **PDF modules in the bakeoff:**
 
@@ -291,21 +292,31 @@ Production ingest uses the chosen primary (+ light fallback). Per-file overrides
 
 **License / ops gate (record in the compare report):** Docling MIT; Unstructured Apache-2.0; Marker code Apache-2.0 but model weights have a revenue-threshold RAIL; MinerU Apache-2.0-plus conditions; PyMuPDF4LLM AGPL-3.0 or Artifex commercial. A quality win Mill cannot ship does not become the production default. Local weights only; fail closed on missing models. Optional extras stay out of core required deps.
 
+**Workbench GUI (Step 4):** every reader control that exists on CLI/config also lands in the GUI — no reader-only env editing by hand.
+
+| Surface | What the GUI shows / does |
+|---|---|
+| Config → Readers | Every registered module: **active** (enabled + available), **disabled**, or **unavailable** (missing dep/models). Toggle enable/disable; writes `READERS` / `READERS_DISABLE` (same as `.env`). Builtin non-PDF readers listed separately; they stay on unless a later pack replaces them. |
+| Ingest | Uses the GUI’s enabled set. Sequential pass; status line names the current file + reader id. Fallback / unavailable recorded, never silent. |
+| Compare / diffs | Run compare from the GUI; open the diff report; side-by-side Mill samples for flagged pages/files. |
+| LLM shortlist | Opt-in control; show suggestion or `pending_llm`. Does not write the live index. |
+| Review queue | Flagged items, accept / override / tag; saves `readers.review.yaml` (re-runs never clobber). Pending count on status. |
+
 **Out of Step 4:** `alts`, confusion table, `quality.tier`, English handwriting, `pageindex`, OCR-accuracy retune. Do not chase the Step 1 baseline misses here. LLM reader-select is **not** on the default query path; day-to-day `query` stays LLM-free unless `MILL_LLM_STAGES` already opted in for rewrite/assess.
 
-Build order is 0 → 10. Interface + modules → sequential compare/diff → local LLM shortlist → human tags → sidecars and structure features → rebuild/replay.
+Build order is 0 → 10. Interface + modules (+ GUI reader toggles) → sequential compare/diff → local LLM shortlist → human tags in GUI/CLI → sidecars and structure features → rebuild/replay.
 
-### Phase 0 — Canonical structure + `DocumentReader` contract
+### Phase 0 — Canonical structure + `DocumentReader` contract (done)
 - Define `MillDocument` / `MillItem`: ordered items (`heading` / `paragraph` / `table` / `list` / `figure` / …), `headings` breadcrumb, optional page-local `prov` / `bbox`, `locator` + `locator_type`.
 - Define `DocumentReader` protocol + `register_reader` / `get_reader` / `list_readers` in `grain/readers/`.
 - Document one bbox origin. Modules convert into that origin; clients see Mill geometry only.
-- Stamp `reader` / `structure_version` (and later chunker) on the index. Keep `INDEX_HYGIENE_VERSION` as-is until production.
+- Stamp `reader` and the single repo `INDEX_VERSION` (`mill.version`) on the index. One constant only — no parallel hygiene/normalizer/structure counters. Leave `INDEX_VERSION` unchanged until production; during development assume every code change requires `ingest --rebuild`.
 - Flat / thin structure is allowed; invented structure is not.
 - Move today’s `readers.py` call sites behind the package without changing flour yet (builtin modules can still emit thin page text wrapped as Mill items).
 
 **Done when:** schema + protocol + registry tests exist; digester reads only through the interface; a file with no layout still produces today’s SpanRefs.
 
-### Phase 1 — Reader modules (builtin + PDF candidates)
+### Phase 1 — Reader modules (builtin + PDF candidates) (done)
 - Split builtin format readers into `grain/readers/builtin/*` (including legacy `pypdf`).
 - Add optional PDF modules behind the same interface, in this wire-up order:
   1. **pymupdf4llm** — traditional baseline
@@ -315,29 +326,31 @@ Build order is 0 → 10. Interface + modules → sequential compare/diff → loc
   5. **mineru** — local pipeline for complex layout / OCR
 - Each optional module: lazy-import vendor code inside `available()` / `read()`; if missing, `available() is False`.
 - Digester resolves reader(s) from config for the file’s extension; on primary failure, try configured fallback once; record `reader` + `fallback_from` on the manifest. Do not skip the file.
+- Workbench **Config → Readers:** list every registered module with state **active** / **disabled** / **unavailable**. Toggle enable/disable and save (writes the same keys as `.env`). Ingest/compare from the GUI honor that set. Unavailable rows stay visible and are not toggle-on until the dep is present.
 
-**Done when:** digester can ingest via any installed module by config; Docling + baseline (or legacy pypdf) each produce Mill structure for a seed PDF; unavailable modules are listed, not fatal.
+**Done when:** digester can ingest via any installed module by config; default run uses every enabled PDF module sequentially; GUI and `READERS_DISABLE` (or an explicit allow-list) can drop a redundant module without uninstalling; Docling + baseline (or legacy pypdf) each produce Mill structure for a seed PDF; unavailable modules are listed in GUI + CLI, not fatal.
 
 ### Phase 2 — Sequential compare + diff flags
-- `aleo-mill compare-readers` runs a chosen set (`--readers …`) on the same PDF set **sequentially**: one reader fully done (or failed/timed out) before the next starts; one file at a time by default. No thread/process fan-out across readers — minimize peak GPU/RAM.
+- Default: all enabled PDF readers. `--readers` / `READERS_DISABLE` narrow the set. Runs **sequentially**: one reader fully done (or failed/timed out) before the next starts; one file at a time by default. No thread/process fan-out across readers — minimize peak GPU/RAM.
 - Write Mill shadow sidecars under `data/processed/.../structure/<reader_id>/` (Mill JSON only).
 - Emit a diff report (`data/runs/…-reader-diff.jsonl` or equivalent):
   - **File-level flags:** reader error/timeout, empty doc vs peers, large total char delta, structure-count delta (headings/tables/figures), license/air-gap notes.
   - **Page-level flags:** empty vs non-empty, char-count delta above threshold, role/heading mismatch, known hot pages (e.g. NIOSH-87 page 5) always sampled.
 - Unflagged pages/files = agreement within noise; only flagged rows enter the LLM/human queues.
 - Metrics kept for every reader × file even when unflagged: pages with text, chars, wall time, errors.
+- GUI: start sequential compare/ingest with the current enabled set; progress shows file + reader id; open the diff list and side-by-side samples.
 
-**Done when:** sequential compare completes on the seed PDFs without overlapping reader processes; a diff artifact lists every flagged page and file with side-by-side Mill text samples.
+**Done when:** sequential compare completes on the seed PDFs without overlapping reader processes; CLI and GUI both surface the diff artifact for every flagged page and file with side-by-side Mill text samples.
 
 ### Phase 3 — Local LLM shortlist (opt-in)
 - For each flagged page/file, call the **local** chat endpoint with structured output only: `{reader_id, confidence, reason_codes[], notes}`. Inputs are Mill text excerpts + metric deltas, never vendor SDK objects.
 - Off by default; enable explicitly for compare. Stamp the LLM model on the compare run. Fail closed if the local server is down — leave items `pending_llm`, do not invent picks.
 - LLM suggestions write to a generated file (`data/processed/.../readers.suggested.yaml`) that humans can override; re-running compare may refresh suggestions but must not clobber human tags.
 
-**Done when:** flagged diffs have LLM suggestions or an explicit `pending_llm` / error; no live-index mutation from this stage alone.
+**Done when:** flagged diffs have LLM suggestions or an explicit `pending_llm` / error; GUI review rows show that suggestion; no live-index mutation from this stage alone.
 
 ### Phase 4 — Human verification + tagging
-- HITL queue (CLI and/or Workbench): show flagged pages/files, peer samples, LLM suggestion, accept / override / tag.
+- HITL queue on **CLI and Workbench**: show flagged pages/files, peer samples, LLM suggestion, accept / override / tag. GUI is the primary operator surface; CLI stays scriptable.
 - Curated override file (`config/readers.review.yaml` or `<corpus>/readers.review.yaml`):
   - `prefer:` — force reader id for a source or page range
   - `tags:` — `ok` | `bad_ocr` | `needs_rescan` | `layout_fail` | `skip_index` | custom
@@ -346,7 +359,7 @@ Build order is 0 → 10. Interface + modules → sequential compare/diff → loc
 - Manifest / status surfaces: pending review, human-tagged skip, prefer-reader overrides applied on next ingest.
 - Documents that do not ingest correctly stay indexed only if a human allows; `skip_index` keeps them out of spans until fixed.
 
-**Done when:** a human can clear the seed-corpus diff queue; production primary + fallback (and any per-file prefers) are set from verified tags, not from raw LLM output.
+**Done when:** a human can clear the seed-corpus diff queue from the GUI (and CLI); enabled reader set, indexed flour, and any per-file prefers are set from verified tags, not from raw LLM output. Redundant modules can be disabled in the GUI without removing the plugin.
 
 ### Phase 5 — Structure sidecars
 - Persist the Mill structure for the **active** (or human-preferred) reader per source (`…/structure/<hash>.json` or a Lance sidecar table). Other formats write what the built-in reader emitted.
@@ -386,7 +399,7 @@ Build order is 0 → 10. Interface + modules → sequential compare/diff → loc
 **Done when:** resolve of a structure-rich span returns geometry a client can highlight when the reader had boxes; missing boxes are explicit `null`, not invented.
 
 ### Phase 10 — Rebuild + replay
-- `--rebuild` under the chosen primary reader + structure / chunker stamp (honoring `readers.review.yaml` prefers).
+- `--rebuild` under the chosen primary reader + structure / chunker stamp (honoring `readers.review.yaml` prefers). Set the production `INDEX_VERSION` here if the shipped flour contract needs a bump.
 - Replay `evals/questions.jsonl` and compare booklet-level scores to the 16/21 freeze in `data/runs/BASELINE.md`.
 - Record the new scorecard beside the Step 1 baseline. Misses stay informational; do not retune.
 

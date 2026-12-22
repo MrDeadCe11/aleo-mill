@@ -29,6 +29,8 @@ _MANIFEST_COLUMNS = [
     "duplicate_of",
     "stamp",
     "error",
+    "reader",
+    "fallback_from",
 ]
 _NEEDLE_COLUMNS = [
     "id",
@@ -41,6 +43,12 @@ _NEEDLE_COLUMNS = [
     "confidence",
 ]
 _IN_BATCH_SIZE = 500
+
+
+def _manifest_select(tbl: lancedb.table.Table) -> list[str]:
+    names = set(tbl.schema.names)
+    cols = [c for c in _MANIFEST_COLUMNS if c in names]
+    return cols or ["source"]
 
 MANIFEST_STATUS_OK = "ok"
 MANIFEST_STATUS_FAILED = "failed"
@@ -95,6 +103,8 @@ class FileManifest:
     duplicate_of: str = ""
     stamp: str = ""
     error: str = ""
+    reader: str = ""
+    fallback_from: str = ""
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> FileManifest:
@@ -109,6 +119,8 @@ class FileManifest:
             duplicate_of=str(row.get("duplicate_of") or ""),
             stamp=str(row.get("stamp") or ""),
             error=str(row.get("error") or ""),
+            reader=str(row.get("reader") or ""),
+            fallback_from=str(row.get("fallback_from") or ""),
         )
 
     def to_row(self) -> dict[str, Any]:
@@ -333,7 +345,7 @@ class LanceStore:
         rows = (
             tbl.search()
             .where(f"source = {_sql_quote(source)}")
-            .select(_MANIFEST_COLUMNS)
+            .select(_manifest_select(tbl))
             .limit(1)
             .to_list()
         )
@@ -347,6 +359,8 @@ class LanceStore:
         if tbl is None:
             self._files = self._connect().create_table(self.files_table_name, data=[row])
             return
+        names = set(tbl.schema.names)
+        row = {k: v for k, v in row.items() if k in names}
         (
             tbl.merge_insert("source")
             .when_matched_update_all()
@@ -364,7 +378,7 @@ class LanceStore:
         tbl = self._open_files()
         if tbl is None or tbl.count_rows() == 0:
             return []
-        rows = tbl.search().select(_MANIFEST_COLUMNS).to_list()
+        rows = tbl.search().select(_manifest_select(tbl)).to_list()
         return [FileManifest.from_row(row) for row in rows if row.get("source")]
 
     def find_manifest_by_sha256(self, sha256: str) -> FileManifest | None:
@@ -379,7 +393,7 @@ class LanceStore:
             .where(
                 f"sha256 = {_sql_quote(sha256)} AND status = {_sql_quote(MANIFEST_STATUS_OK)}"
             )
-            .select(_MANIFEST_COLUMNS)
+            .select(_manifest_select(tbl))
             .limit(1)
             .to_list()
         )

@@ -200,6 +200,8 @@ class LanceStoreTests(unittest.TestCase):
             assert entry is not None
             self.assertEqual(entry.status, MANIFEST_STATUS_OK)
             self.assertGreater(entry.chunk_count, 0)
+            self.assertEqual(entry.reader, "text")
+            self.assertEqual(entry.fallback_from, "")
             self.assertEqual(store.read_stamp(), ingestor._stamp)
 
             # Second incremental ingest skips via files manifest (no re-read/embed).

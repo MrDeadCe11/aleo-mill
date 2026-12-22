@@ -41,8 +41,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 
 | Module | Job |
 |---|---|
-| `grain/readers.py` | Today: extension-dispatched readers (pypdf + Tesseract, EPUB, DOCX, …). Step 4: migrate into `grain/readers/` package |
-| `grain/readers/` (planned) | Plugin package: `DocumentReader` protocol, `register_reader`, builtin modules + optional PDF modules (docling, marker, mineru, unstructured, pymupdf4llm) |
+| `grain/readers/` | `DocumentReader` registry; `builtin/` extractors; optional PDF modules each in their own file (`docling.py`, `marker.py`, `mineru.py`, `unstructured.py`, `pymupdf4llm.py`) |
 | `grain/hygiene.py` | NFKC/ligature/de-hyphen, Unicode tokenize, layout roles, header/footer strip, path guards, diversity |
 | `grain/packs/` | `language/` + `context/` packs; `LANGUAGE_PACKS` (default `en`) / `CONTEXT_PACKS` (default `base`) |
 | `grain/spans.py` | Content-addressed `span_id`, `SpanRef` builders |
@@ -58,7 +57,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `mill/evidence.py` | Per-query `EvidenceStore`, filtering |
 | `mill/pipeline.py` | `run_query()` → `QueryResult` + stamped `Run` |
 | `mill/runs.py` | Append-only JSONL under `data/runs/` | 
-| `app/cli.py`, `app/gui.py`, `app/lifecycle.py` | CLI + Workbench GUI (config/packs, drop-folder import, query) |
+| `app/cli.py`, `app/gui.py`, `app/lifecycle.py` | CLI + Workbench GUI (config/packs, drop-folder import, query). Step 4: Readers panel (active / disabled / unavailable), compare/diff, review queue |
 
 ## Plugin seams
 
@@ -66,8 +65,8 @@ Same pattern across packs, needles, and readers: **protocol + `register_*` + con
 
 | Seam | Today | Planned direction |
 |---|---|---|
-| Document reader | `reader=` on ingest; monolith `grain/readers.py` | `grain/readers/` modules behind `DocumentReader`; digester calls interface only; sequential compare → diff flags → opt-in local LLM shortlist → human `readers.review.yaml` |
-| OCR / HTR | Tesseract print in `readers.py` | Multi-hypothesis `alts`, boxes, quality, English form handwriting |
+| Document reader | Builtin + optional PDF modules; sequential enabled set; GUI/CLI show active/disabled/unavailable | Diff flags → opt-in local LLM → human `readers.review.yaml` |
+| OCR / HTR | Tesseract print in `grain/readers/builtin/` | Multi-hypothesis `alts`, boxes, quality, English form handwriting |
 | Normalizer / hygiene | `grain/hygiene.py` + `grain/packs/` | Script normalizers (polytonic Greek, …) via `register_language` / `register_context` |
 | Embeddings | `LocalEmbeddings` | Embedder interface; in index stamp |
 | Store | `SpanStore` → `LanceStore` | Future local backends via `STORE_BACKEND` |

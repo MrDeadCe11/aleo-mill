@@ -67,6 +67,7 @@ def doctor(
     typer.echo(
         f"llm_stages: {', '.join(settings.llm_stages) if settings.llm_stages else '(none — LLM-free)'}"
     )
+    _echo_readers(settings)
 
     if not chat and not settings.llm_stages:
         return
@@ -81,6 +82,27 @@ def doctor(
     typer.echo(f"llm: OK — {probe.base_url}")
     typer.echo(f"served_model: {probe.served_model}")
     typer.echo(f"using_model: {resolved.llm_model}")
+
+
+def _echo_readers(settings) -> None:
+    from grain.readers import configured_allow_disable, list_readers, reader_state
+
+    allow, disabled = configured_allow_disable(
+        ",".join(settings.readers),
+        ",".join(settings.readers_disable),
+    )
+    allow_set = set(allow) if allow is not None else None
+    typer.echo("readers:")
+    for reader in list_readers():
+        state = reader_state(reader, disabled=set(disabled), allow=allow_set)
+        typer.echo(f"  {reader.id}: {state}")
+
+
+@app.command("readers")
+def readers_cmd() -> None:
+    """List registered document readers and whether each is active, disabled, or unavailable."""
+    settings = load_settings()
+    _echo_readers(settings)
 
 
 @app.command("status")

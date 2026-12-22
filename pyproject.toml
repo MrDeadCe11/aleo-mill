@@ -18,6 +18,13 @@ dependencies = [
     "typer>=0.15.0",
 ]
 
+[project.optional-dependencies]
+pymupdf4llm = ["pymupdf4llm"]
+docling = ["docling"]
+unstructured = ["unstructured"]
+marker = ["marker-pdf"]
+mineru = ["magic-pdf"]
+
 [project.scripts]
 aleo-mill = "app.cli:app"
 

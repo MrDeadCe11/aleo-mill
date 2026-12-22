@@ -5,12 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from mill.config import Settings
-
-# Bump when normalize/role/header heuristics change chunk text or ids.
-INDEX_HYGIENE_VERSION = "1"
-
-# Bump when NFKC / de-hyphen / ligature rules change stored text.
-INDEX_NORMALIZER_VERSION = "1"
+from mill.version import INDEX_VERSION
 
 
 def index_stamp_for(settings: Settings) -> dict[str, Any]:
@@ -21,8 +16,10 @@ def index_stamp_for(settings: Settings) -> dict[str, Any]:
         "chunk_size": settings.chunk_size,
         "chunk_overlap": settings.chunk_overlap,
         "collection_name": settings.collection_name,
-        "hygiene_version": INDEX_HYGIENE_VERSION,
-        "normalizer_version": INDEX_NORMALIZER_VERSION,
+        "index_version": INDEX_VERSION,
+        "readers": list(getattr(settings, "readers", ()) or ()),
+        "readers_disable": list(getattr(settings, "readers_disable", ()) or ()),
+        "pdf_reader_fallback": getattr(settings, "pdf_reader_fallback", "pypdf"),
         "language_packs": list(settings.language_packs),
         "context_packs": list(settings.context_packs),
     }

@@ -103,8 +103,14 @@ class ReaderTests(unittest.TestCase):
             p = Path(tmp) / "sign.jpg"
             p.write_bytes(b"\xff\xd8\xff")
             with (
-                patch("grain.readers._tesseract_available", return_value=True),
-                patch("grain.readers._tesseract_file", return_value="DANGER HIGH VOLTAGE\n"),
+                patch(
+                    "grain.readers.builtin.ocr.tesseract_available",
+                    return_value=True,
+                ),
+                patch(
+                    "grain.readers.builtin.ocr.tesseract_file",
+                    return_value="DANGER HIGH VOLTAGE\n",
+                ),
             ):
                 pages = read_image(p)
         self.assertEqual(len(pages), 1)

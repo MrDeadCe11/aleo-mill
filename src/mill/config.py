@@ -55,6 +55,9 @@ class Settings:
     ingest_max_file_bytes: int = 0  # 0 = no cap; else fail oversized files explicitly
     language_packs: tuple[str, ...] = ("en",)  # grain.packs language ids
     context_packs: tuple[str, ...] = ("base",)  # domain packs added via CONTEXT_PACKS
+    readers: tuple[str, ...] = ()  # empty = all registered; else allow-list
+    readers_disable: tuple[str, ...] = ()
+    pdf_reader_fallback: str = "pypdf"
 
     @property
     def store_dir(self) -> Path:
@@ -371,7 +374,37 @@ def load_settings(*, dotenv_path: Path | None = None) -> Settings:
         llm_stages=parse_llm_stages(os.getenv("MILL_LLM_STAGES", "")),
         language_packs=language_packs,
         context_packs=context_packs,
+        readers=parse_reader_ids(os.getenv("READERS", "")),
+        readers_disable=parse_reader_ids(os.getenv("READERS_DISABLE", "")),
+        pdf_reader_fallback=parse_pdf_reader_fallback(os.getenv("PDF_READER_FALLBACK")),
     )
+
+
+def parse_reader_ids(raw: str | None) -> tuple[str, ...]:
+    """Parse READERS / READERS_DISABLE. Strips `.pdf:` prefixes."""
+    if not raw or not str(raw).strip():
+        return ()
+    text = str(raw).strip()
+    if text.lower().startswith(".pdf:"):
+        text = text.split(":", 1)[1]
+    out: list[str] = []
+    for part in text.replace(";", ",").split(","):
+        token = part.strip().lower()
+        if token.startswith(".pdf:"):
+            token = token.split(":", 1)[1]
+        if token and token not in out:
+            out.append(token)
+    return tuple(out)
+
+
+def parse_pdf_reader_fallback(raw: str | None) -> str:
+    """Unset → pypdf. Empty / none / off / false → no fallback."""
+    if raw is None:
+        return "pypdf"
+    cleaned = str(raw).strip().lower()
+    if cleaned in {"", "none", "off", "false", "0"}:
+        return ""
+    return cleaned
 
 
 def _parse_packs_and_activate(
