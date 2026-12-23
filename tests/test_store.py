@@ -173,6 +173,41 @@ class LanceStoreTests(unittest.TestCase):
             store.rebuild()
             self.assertEqual(store.count(), 0)
 
+    def test_checkout_latest_sees_writes_from_another_handle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lance"
+            first = LanceStore(path, "corpus")
+            first.upsert(
+                [
+                    {
+                        "id": "s1",
+                        "chunk": "OSHA 29 CFR 1910.147 governs lockout tagout energy isolation.",
+                        "path": "/docs/loto.txt",
+                        "page_number": 1,
+                        "ordinal": 0,
+                    }
+                ],
+                [_unit([1.0, 0.0, 0.0, 0.0])],
+            )
+            first.finalize_ingest()
+            self.assertEqual(first.count(), 1)
+            second = LanceStore(path, "corpus")
+            second.upsert(
+                [
+                    {
+                        "id": "s2",
+                        "chunk": "Spindle bearing torque spec is 45 N-m.",
+                        "path": "/docs/maint.txt",
+                        "page_number": 2,
+                        "ordinal": 0,
+                    }
+                ],
+                [_unit([0.0, 1.0, 0.0, 0.0])],
+            )
+            second.finalize_ingest()
+            first.checkout_latest()
+            self.assertEqual(first.count(), 2)
+
     def test_ingestor_and_mill_roundtrip_on_lancestore(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

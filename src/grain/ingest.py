@@ -21,12 +21,14 @@ from grain.hygiene import (
 from grain.needles import load_needle_policy, needles_for_chunk_dicts
 from grain.readers import (
     SUPPORTED_EXTENSIONS,
+    enabled_readers_for_path,
     mill_document_to_pages,
     pages_to_document,
     read_document,
     read_epub,
     read_mill_document,
     read_pdf,
+    unload_readers,
 )
 from grain.readers.base import MillDocument, MillItem
 from grain.spans import normalize_source, span_id
@@ -49,6 +51,7 @@ from grain.store import (
     open_store,
 )
 from mill.config import Settings
+from mill.progress import ProgressFn, notify
 from mill.stamp import index_stamp_for
 
 
@@ -675,6 +678,47 @@ class Ingestor:
             and canonical.sha256 == entry.sha256
         )
 
+    def _run_rebuild_bakeoff(
+        self,
+        files: list[Path],
+        *,
+        on_status: Callable[[str], None] | None = None,
+        on_progress: ProgressFn | None = None,
+    ) -> bool:
+        """Run all enabled PDF readers on rebuild. Incremental ingest reuses current shadows."""
+        if self.reader is not read_document:
+            return False
+        pdfs = [path for path in files if path.suffix.lower() == ".pdf"]
+        if not pdfs:
+            return False
+        readers_raw = ",".join(self.settings.readers)
+        disable_raw = ",".join(self.settings.readers_disable)
+        enabled = enabled_readers_for_path(
+            pdfs[0], readers_raw=readers_raw, disable_raw=disable_raw
+        )
+        if len(enabled) < 2:
+            return False
+        from grain.compare import compare_readers
+
+        notify(
+            on_status,
+            on_progress,
+            current=0,
+            total=1,
+            message="Running PDF reader bakeoff…",
+            stage="Bakeoff",
+        )
+        compare_readers(
+            self.settings,
+            readers_raw=readers_raw,
+            disable_raw=disable_raw,
+            paths=self.paths or None,
+            on_status=on_status,
+            on_progress=on_progress,
+            force=True,
+        )
+        return True
+
     def _require_matching_stamp(self) -> None:
         """Refuse to mutate an existing index when settings stamp drifted."""
         if self.store.count() <= 0:
@@ -787,8 +831,9 @@ class Ingestor:
         self,
         rebuild: bool = False,
         on_status: Callable[[str], None] | None = None,
+        on_progress: ProgressFn | None = None,
     ) -> int:
-        from grain.readers.review import file_review_for, load_review, review_path
+        from grain.readers.review import load_review, review_path
 
         files = corpus_files(self.settings.raw_docs_dir, self.paths)
         drop_stale_write_temps(structure_root(self.settings))
@@ -796,6 +841,9 @@ class Ingestor:
         review = load_review(review_path(self.settings))
         if rebuild:
             self.store.rebuild()
+            self._run_rebuild_bakeoff(
+                files, on_status=on_status, on_progress=on_progress
+            )
         else:
             self._require_matching_stamp()
         need_heading_backfill = False
@@ -806,9 +854,48 @@ class Ingestor:
             if need_heading_backfill and callable(ensurer):
                 ensurer()
         written = 0
+        try:
+            written = self._run_files(
+                files,
+                review=review,
+                need_heading_backfill=need_heading_backfill,
+                on_status=on_status,
+                on_progress=on_progress,
+            )
+        finally:
+            unload_readers()
+        if not self.paths and files:
+            coverage = corpus_coverage(self.settings.raw_docs_dir, store=self.store)
+            for extra in coverage.extra:
+                self.store.delete_source(normalize_source(extra))
+            drop_orphan_active_sidecars(self.settings, coverage.corpus)
+            drop_stale_write_temps(structure_root(self.settings), max_age_s=0)
+        self.store.write_stamp(self._stamp)
+        self.store.finalize_ingest()
+        return written
+
+    def _run_files(
+        self,
+        files: list[Path],
+        *,
+        review,
+        need_heading_backfill: bool,
+        on_status: Callable[[str], None] | None = None,
+        on_progress: ProgressFn | None = None,
+    ) -> int:
+        from grain.readers.review import file_review_for
+
+        written = 0
+        total_files = len(files)
         for index, file in enumerate(files, 1):
-            if on_status is not None:
-                on_status(f"Ingesting {index} of {len(files)}: {file.name}")
+            notify(
+                on_status,
+                on_progress,
+                current=index,
+                total=total_files,
+                message=f"Ingesting {index} of {total_files}: {file.name}",
+                stage="Ingest",
+            )
             source = normalize_source(file)
             try:
                 sha256, mtime, size = file_fingerprint(file)
@@ -898,6 +985,8 @@ class Ingestor:
                 if existing.status == MANIFEST_STATUS_DUPLICATE and self._duplicate_still_valid(
                     existing, sha256
                 ):
+                    self._clear_source_content(source)
+                    self._drop_sidecars(source)
                     continue
 
             canonical = self.store.find_manifest_by_sha256(sha256)
@@ -921,32 +1010,57 @@ class Ingestor:
             try:
                 if self.reader is read_document:
                     def _on_reader(rid: str, *, _index=index, _name=file.name) -> None:
-                        if on_status is not None:
-                            on_status(
-                                f"Ingesting {_index} of {len(files)}: {_name} [{rid}]"
-                            )
+                        notify(
+                            on_status,
+                            on_progress,
+                            current=_index,
+                            total=total_files,
+                            message=f"Ingesting {_index} of {total_files}: {_name} [{rid}]",
+                            stage="Ingest",
+                        )
 
-                    doc = read_mill_document(
-                        Path(source),
-                        readers_raw=",".join(self.settings.readers),
-                        disable_raw=",".join(self.settings.readers_disable),
-                        fallback=self.settings.pdf_reader_fallback,
-                        prefer=preferred_reader or None,
-                        page_prefers=page_prefers or None,
-                        on_reader=_on_reader,
-                    )
+                    readers_raw = ",".join(self.settings.readers)
+                    disable_raw = ",".join(self.settings.readers_disable)
+                    if Path(source).suffix.lower() == ".pdf":
+                        from grain.compare import document_from_bakeoff_shadows
+
+                        doc = document_from_bakeoff_shadows(
+                            self.settings,
+                            source,
+                            readers_raw=readers_raw,
+                            disable_raw=disable_raw,
+                            prefer=preferred_reader or None,
+                            page_prefers=page_prefers or None,
+                        )
+                    else:
+                        doc = None
+                    if doc is None:
+                        doc = read_mill_document(
+                            Path(source),
+                            readers_raw=readers_raw,
+                            disable_raw=disable_raw,
+                            fallback=self.settings.pdf_reader_fallback,
+                            prefer=preferred_reader or None,
+                            page_prefers=page_prefers or None,
+                            on_reader=_on_reader,
+                            keep_loaded=True,
+                        )
                     pages = mill_document_to_pages(doc)
                     reader_id = doc.reader_id
                     fallback_from = doc.fallback_from
-                    if on_status is not None:
-                        suffix = (
-                            f" [{reader_id} fallback from {fallback_from}]"
-                            if fallback_from
-                            else f" [{reader_id}]"
-                        )
-                        on_status(
-                            f"Ingesting {index} of {len(files)}: {file.name}{suffix}"
-                        )
+                    suffix = (
+                        f" [{reader_id} fallback from {fallback_from}]"
+                        if fallback_from
+                        else f" [{reader_id}]"
+                    )
+                    notify(
+                        on_status,
+                        on_progress,
+                        current=index,
+                        total=total_files,
+                        message=f"Ingesting {index} of {total_files}: {file.name}{suffix}",
+                        stage="Ingest",
+                    )
                 else:
                     pages = self.reader(Path(source))
                     reader_id = "custom"
@@ -1060,14 +1174,15 @@ class Ingestor:
                 fallback_from=fallback_from,
                 review_tags=review_tags,
             )
-        if not self.paths and files:
-            coverage = corpus_coverage(self.settings.raw_docs_dir, store=self.store)
-            for extra in coverage.extra:
-                self.store.delete_source(normalize_source(extra))
-            drop_orphan_active_sidecars(self.settings, coverage.corpus)
-            drop_stale_write_temps(structure_root(self.settings), max_age_s=0)
-        self.store.finalize_ingest()
-        self.store.write_stamp(self._stamp)
+        if total_files:
+            notify(
+                on_status,
+                on_progress,
+                current=total_files,
+                total=total_files,
+                message=f"Ingested {total_files} file(s)",
+                stage="Ingest",
+            )
         return written
 
 
@@ -1077,15 +1192,19 @@ def ingest(
     paths: Sequence[str | Path] | None = None,
     reader: Callable[[Path], list[dict]] = read_document,
     on_status: Callable[[str], None] | None = None,
+    on_progress: ProgressFn | None = None,
     *,
     embeddings: LocalEmbeddings | None = None,
     store: SpanStore | None = None,
 ) -> int:
     """Index documents. Return number of chunks written.
 
-    If rebuild=True, wipe the existing store first.
+    If rebuild=True, wipe the existing store first. When two or more PDF
+    readers are enabled, rebuild also runs the sequential bakeoff, then
+    indexes reviewed/default flour from those shadows.
+    Incremental ingest reuses current bakeoff shadows when they exist.
     `paths` limits the run to those files. An empty list indexes `settings.raw_docs_dir`.
     """
     return Ingestor(
         settings, paths, reader, embeddings=embeddings, store=store
-    ).run(rebuild, on_status=on_status)
+    ).run(rebuild, on_status=on_status, on_progress=on_progress)

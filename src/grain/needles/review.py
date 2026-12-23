@@ -172,6 +172,8 @@ def discover_needles(
     *,
     min_df: int = 2,
     max_df_fraction: float = 0.2,
+    on_status=None,
+    on_progress=None,
 ) -> list[DiscoveredCandidate]:
     """Scan spans; return Layer-1 corpus stats + Layer-2 candidates in the df band."""
     spans = list(store.iter_spans())
@@ -194,7 +196,19 @@ def discover_needles(
         if raw and raw not in samples and len(samples) < 5:
             samples.append(raw)
 
-    for row in spans:
+    total_spans = max(len(spans), 1)
+    from mill.progress import notify
+
+    for index, row in enumerate(spans, 1):
+        if index == 1 or index == total_spans or index % 50 == 0:
+            notify(
+                on_status,
+                on_progress,
+                current=index,
+                total=total_spans,
+                message=f"Scanning spans {index} of {len(spans)}",
+                stage="Needles discover",
+            )
         role = str(row.get("role") or "body")
         if role in _SKIP_ROLES:
             continue
@@ -427,6 +441,8 @@ def apply_needles(
     *,
     overrides: NeedleOverrides | None = None,
     discovered: Sequence[DiscoveredCandidate] | None = None,
+    on_status=None,
+    on_progress=None,
 ) -> dict[str, int]:
     """Rebuild needles table from spans + Layer-2/overrides. No re-embed."""
     from grain.packs import activate
@@ -444,8 +460,20 @@ def apply_needles(
     batch: list[Needle] = []
     written = 0
     span_count = 0
+    total_spans = max(store.count(), 1)
+    from mill.progress import notify
+
     for row in store.iter_spans():
         span_count += 1
+        if span_count == 1 or span_count == total_spans or span_count % 50 == 0:
+            notify(
+                on_status,
+                on_progress,
+                current=span_count,
+                total=total_spans,
+                message=f"Applying needles {span_count} of {total_spans}",
+                stage="Needles apply",
+            )
         role = str(row.get("role") or "body")
         if role in _SKIP_ROLES:
             continue

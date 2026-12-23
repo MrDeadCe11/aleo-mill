@@ -8,7 +8,7 @@ from typing import Any
 
 from grain.readers.base import MillDocument, MillItem
 from grain.readers.mapping import markdown_to_items
-from grain.readers.optional import OptionalPdfReader, module_available
+from grain.readers.optional import OptionalPdfReader, module_available, release_memory
 from grain.spans import normalize_source
 
 # Marker Markdownify emits `\n\n{0}------------------------------------------------\n\n`
@@ -45,6 +45,7 @@ class MarkerReader(OptionalPdfReader):
     def unload(self) -> None:
         self._models = None
         self._converter = None
+        release_memory()
 
     def read(self, path: Path) -> MillDocument:
         self.prepare()

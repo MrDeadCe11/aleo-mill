@@ -8,9 +8,8 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from mill.config import Settings, load_settings
+from mill.progress import ProgressFn, StatusFn
 from mill.runtime import Mill, WarmupReport
-
-StatusFn = Callable[[str], None]
 
 
 def open_mill(
@@ -23,6 +22,7 @@ def open_mill(
     reranker: bool | None = None,
     discover_chat: bool = False,
     on_status: StatusFn | None = None,
+    on_progress: ProgressFn | None = None,
 ) -> tuple[Mill, WarmupReport | None]:
     """Build a Mill from settings. When `warmup` is true, load requested resources."""
     mill = Mill(settings if settings is not None else load_settings())
@@ -35,5 +35,6 @@ def open_mill(
             reranker=reranker,
             discover_chat=discover_chat,
             on_status=on_status,
+            on_progress=on_progress,
         )
     return mill, report

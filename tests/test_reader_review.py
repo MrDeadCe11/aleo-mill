@@ -316,9 +316,12 @@ class ReaderReviewTests(unittest.TestCase):
 
                 store = LanceStore(settings.lance_dir, settings.collection_name)
                 emb = _StubEmbeddings()
+                runs = root / "runs"
+                runs.mkdir()
 
-                # 1. Default ingest uses test_ing_a
-                wrote = Ingestor(settings, embeddings=emb, store=store).run(rebuild=True)
+                # 1. Default rebuild bakeoff indexes test_ing_a
+                with patch("grain.compare.RUNS_DIR", runs):
+                    wrote = Ingestor(settings, embeddings=emb, store=store).run(rebuild=True)
                 self.assertGreater(wrote, 0)
                 m1 = store.get_manifest(normalize_source(pdf))
                 self.assertIsNotNone(m1)

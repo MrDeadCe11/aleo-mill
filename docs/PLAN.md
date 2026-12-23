@@ -26,7 +26,7 @@ Mill produces three shapes. Downstream Aleo apps consume them and never re-inges
 | **`QueryResult`** | `query` | CLI `--json`, Workbench GUI, headless callers |
 | **`Run`** | every `query` → `data/runs/YYYYMMDD.jsonl` | Proof (later Bakelog) |
 
-**`SpanRef` (thin handoff):** `id` (16-hex content-addressed `span_id`), `source`, `page` (or `locator` + `locator_type`), `score`, optional `text`. Full `Span` (from `resolve`) adds `text`, `headings`, `role`, and optional OCR-aware fields (`bbox`, `alts`, `quality`). Consumers ignore unknown fields.
+**`SpanRef` (thin handoff):** `id` (16-hex content-addressed `span_id`), `source`, `page` (or `locator` + `locator_type`), `score`, optional `text`. Full `Span` (from `resolve`) adds `text`, `headings`, `role`, and optional OCR-aware fields (`bbox`, `alts`, `quality`). `resolve(..., expand=True)` may add `expanded_text` and `expanded_ids`. Consumers ignore unknown fields.
 
 **`QueryResult`:** `query`, `effective_query`, `spans` (ordered `SpanRef`s), `span_ids`, `trace`, `run`.
 
@@ -338,7 +338,7 @@ Build order is 0 → 10. Interface + modules (+ GUI reader toggles) → sequenti
   - **File-level flags:** reader error/timeout, empty doc vs peers, preferred reader (`docling` first) disagreeing with the majority on stripped words, or token drop/inflate vs the median peer (e.g. repeated colspan cells). Heading/table markup differences alone do not flag.
   - **Page-level flags:** known hot pages (e.g. NIOSH-87 page 5), plus empty-vs-non-empty pages on files that already failed the file compare. File-level prefer covers word disagreement.
   - Files whose words agree record `file_agree` with the default prefer (`docling` when it succeeded). Human `prefer:` still wins.
-- Unflagged pages/files = agreement within noise; only flagged rows enter the LLM/human queues. `compare-readers --from-sidecars` reflags without re-running readers.
+- Unflagged pages/files = agreement within noise; only flagged rows enter the LLM/human queues. Default `compare-readers` reuses current shadows, re-reads only missing or stale files, and serves the latest matching report when nothing changed. `compare-readers --from-sidecars` reflags without re-running readers. `compare-readers --rebuild` forces a fresh read. `ingest --rebuild` still forces the bakeoff.
 - Metrics kept for every reader × file even when unflagged: pages with text, chars, wall time, errors.
 - GUI: start sequential compare/ingest with the current enabled set; progress shows file + reader id; open the diff list and side-by-side samples.
 
@@ -385,14 +385,15 @@ Build order is 0 → 10. Interface + modules (+ GUI reader toggles) → sequenti
 
 **Done when:** a structured PDF yields heading- or item-bounded chunks; NIOSH scans and non-PDF files still ingest; window fallback still covers unstructured text.
 
-### Phase 8 — `resolve(..., expand=True)`
+### Phase 8 — `resolve(..., expand=True)` (done)
 - From a hit, pull the enclosing section (neighbors under the same headings), bounded by a budget.
 - Default `expand=False` so CLI / GUI / query stay unchanged unless asked.
 - This is the “right page, dropped qualifier” fix. Expand is a no-op when `headings` are empty.
+- CLI `resolve --expand` attaches `expanded_text` / `expanded_ids`. Query JSON stays SpanRef-shaped.
 
 **Done when:** expand returns more than the hit chunk and stops at section / budget; default resolve is unchanged; thin-structure docs do not invent a section.
 
-### Phase 9 — On-demand `bbox`
+### Phase 9 — On-demand `bbox` (done)
 - `resolve()` attaches page-local boxes from the sidecar when the active reader supplied `prov`.
 - Baseline / thin adapters may leave `bbox` as `null`.
 - Do not put boxes on every SpanRef, and do not embed bbox in the vector row unless lookup needs it.
@@ -401,7 +402,7 @@ Build order is 0 → 10. Interface + modules (+ GUI reader toggles) → sequenti
 **Done when:** resolve of a structure-rich span returns geometry a client can highlight when the reader had boxes; missing boxes are explicit `null`, not invented.
 
 ### Phase 10 — Rebuild + replay
-- `--rebuild` under the chosen primary reader + structure / chunker stamp (honoring `readers.review.yaml` prefers). Set the production `INDEX_VERSION` here if the shipped flour contract needs a bump.
+- `--rebuild` runs the sequential PDF reader bakeoff (shadows + diff report; no LLM), then indexes flour chosen by `readers.review.yaml` prefers (else default preference order) under the structure / chunker stamp. Incremental ingest reuses current bakeoff shadows when present, otherwise first-success, and prunes Lance versions so only the latest flour remains. Set the production `INDEX_VERSION` here if the shipped flour contract needs a bump.
 - Replay `evals/questions.jsonl` and compare booklet-level scores to the 16/21 freeze in `data/runs/BASELINE.md`.
 - Record the new scorecard beside the Step 1 baseline. Misses stay informational; do not retune.
 

@@ -2,11 +2,27 @@
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import os
 from pathlib import Path
+import sys
 
 from grain.readers.base import MillDocument
+
+
+def release_memory() -> None:
+    """Reclaim Python objects and idle CUDA cache after unloading a heavy reader."""
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        cuda = getattr(torch, "cuda", None)
+        if cuda is not None:
+            try:
+                if cuda.is_available():
+                    cuda.empty_cache()
+            except Exception:
+                pass
 
 
 def module_available(name: str) -> bool:

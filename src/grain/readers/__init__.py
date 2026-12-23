@@ -41,7 +41,7 @@ from grain.readers.builtin.ocr import (
     tesseract_file as _tesseract_file,
 )
 from grain.readers.builtin.pypdf import page_image_count as _page_image_count
-from grain.readers.optional import OPTIONAL_PDF_READERS
+from grain.readers.optional import OPTIONAL_PDF_READERS, release_memory
 from mill.config import parse_pdf_reader_fallback, parse_reader_ids
 
 PDF_READER_PREFERENCE = (
@@ -54,6 +54,40 @@ PDF_READER_PREFERENCE = (
 )
 
 _READERS: dict[str, DocumentReader] = {}
+_LOADED_READER_ID: str | None = None
+
+
+def _unload_reader(reader: DocumentReader) -> None:
+    global _LOADED_READER_ID
+    unload = getattr(reader, "unload", None)
+    if callable(unload):
+        try:
+            unload()
+        except Exception:
+            pass
+        release_memory()
+    if _LOADED_READER_ID == reader.id:
+        _LOADED_READER_ID = None
+
+
+def unload_readers() -> None:
+    """Release cached models from any reader kept loaded across batch reads."""
+    global _LOADED_READER_ID
+    loaded_id = _LOADED_READER_ID
+    _LOADED_READER_ID = None
+    if loaded_id is not None:
+        reader = _READERS.get(loaded_id)
+        if reader is not None:
+            _unload_reader(reader)
+            return
+    for reader in _READERS.values():
+        unload = getattr(reader, "unload", None)
+        if callable(unload):
+            try:
+                unload()
+            except Exception:
+                pass
+    release_memory()
 
 
 def register_reader(reader: DocumentReader) -> DocumentReader:
@@ -67,7 +101,11 @@ def register_reader(reader: DocumentReader) -> DocumentReader:
 
 def unregister_reader(reader_id: str) -> None:
     """Drop a reader from the registry. Used by tests; production keeps modules installed."""
-    _READERS.pop(str(reader_id).strip().lower(), None)
+    global _LOADED_READER_ID
+    key = str(reader_id).strip().lower()
+    if _LOADED_READER_ID == key:
+        _LOADED_READER_ID = None
+    _READERS.pop(key, None)
 
 
 def get_reader(reader_id: str) -> DocumentReader:
@@ -199,6 +237,7 @@ def read_mill_document(
     prefer: str | None = None,
     page_prefers: dict[int, str] | None = None,
     on_reader: Callable[[str], None] | None = None,
+    keep_loaded: bool = False,
 ) -> MillDocument:
     """Read through DocumentReader modules.
 
@@ -206,7 +245,10 @@ def read_mill_document(
     non-empty success. When a human `prefer` override is supplied, run it first
     and use it directly on success (falling back to the enabled set on error).
     Optional `page_prefers` (`{page: reader_id}`) splices preferred page items
-    into the winning document. Each reader is unloaded after it runs.
+    into the winning document. When `keep_loaded` is False (default), each
+    reader is unloaded after it runs; when True, the active reader stays loaded
+    across calls and is unloaded automatically before switching readers or via
+    `unload_readers()`.
     ``fallback`` runs once only if the enabled set yields nothing, and never if
     that reader is disabled.
     Empty output from a completed reader is success (0 items), not a crash.
@@ -256,17 +298,16 @@ def read_mill_document(
 
     docs_by_reader: dict[str, MillDocument] = {}
 
-    def _unload(reader: DocumentReader) -> None:
-        unload = getattr(reader, "unload", None)
-        if callable(unload):
-            try:
-                unload()
-            except Exception:
-                pass
-
     def _run(reader: DocumentReader) -> MillDocument | None:
+        global _LOADED_READER_ID
         if reader.id in docs_by_reader:
             return docs_by_reader[reader.id]
+        if _LOADED_READER_ID is not None and _LOADED_READER_ID != reader.id:
+            prev = _READERS.get(_LOADED_READER_ID)
+            if prev is not None:
+                _unload_reader(prev)
+            else:
+                _LOADED_READER_ID = None
         if on_reader is not None:
             on_reader(reader.id)
         try:
@@ -274,10 +315,13 @@ def read_mill_document(
         except Exception as exc:
             errors.append(f"{reader.id}: {exc}")
             print(f"reader {reader.id} failed {path.name}: {exc}")
-            _unload(reader)
+            _unload_reader(reader)
             return None
         docs_by_reader[reader.id] = doc
-        _unload(reader)
+        if keep_loaded:
+            _LOADED_READER_ID = reader.id
+        else:
+            _unload_reader(reader)
         if not doc.items:
             empties.append(doc)
             return doc
@@ -413,6 +457,7 @@ __all__ = [
     "reader_for_path",
     "reader_state",
     "register_reader",
+    "unload_readers",
     "unregister_reader",
     "_ocr_page",
     "_page_image_count",

@@ -8,8 +8,10 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Protocol
+import warnings
 
 import lancedb
 from lancedb.index import FTS
@@ -185,6 +187,8 @@ class SpanStore(Protocol):
 
     def ids_for_source(self, source: str) -> list[str]: ...
 
+    def spans_for_source(self, source: str) -> list[dict[str, Any]]: ...
+
     def list_sources(self) -> set[Path]: ...
 
     def get_manifest(self, source: str) -> FileManifest | None: ...
@@ -254,6 +258,8 @@ class SpanStore(Protocol):
 
     def finalize_ingest(self) -> None: ...
 
+    def checkout_latest(self) -> None: ...
+
 
 class LanceStore:
     """Embedded LanceDB store: Arrow vectors + native disk-backed FTS + files manifest."""
@@ -272,6 +278,7 @@ class LanceStore:
         self._meta: lancedb.table.Table | None = None
         self._needles: lancedb.table.Table | None = None
         self._fts_ready = False
+        self._span_writes = 0
 
     def _connect(self) -> lancedb.DBConnection:
         if self._db is None:
@@ -297,6 +304,17 @@ class LanceStore:
 
     def _needles_table_exists(self) -> bool:
         return self.needles_table_name in self._table_names()
+
+    def checkout_latest(self) -> None:
+        """Point cached table handles at the newest Lance versions."""
+        for attr in ("_table", "_files", "_meta", "_needles"):
+            tbl = getattr(self, attr)
+            if tbl is None:
+                continue
+            try:
+                tbl.checkout_latest()
+            except Exception:
+                setattr(self, attr, None)
 
     def _open_table(self) -> lancedb.table.Table | None:
         if self._table is not None:
@@ -365,6 +383,48 @@ class LanceStore:
             .to_list()
         )
         return [str(r["id"]) for r in rows]
+
+    def spans_for_source(self, source: str) -> list[dict[str, Any]]:
+        """Full spans for one source, ordered by page then ordinal."""
+        tbl = self._open_table()
+        if tbl is None or not source:
+            return []
+        keys = [source]
+        try:
+            from grain.spans import normalize_source
+
+            norm = normalize_source(source)
+            if norm not in keys:
+                keys.append(norm)
+        except Exception:
+            pass
+        rows: list[dict[str, Any]] = []
+        select_cols = self._span_select(tbl)
+        seen: set[str] = set()
+        for key in keys:
+            found = (
+                tbl.search()
+                .where(f"source = {_sql_quote(key)}")
+                .select(select_cols)
+                .to_list()
+            )
+            for row in found:
+                cid = str(row.get("id") or "")
+                if not cid or cid in seen or not row.get("text"):
+                    continue
+                seen.add(cid)
+                rows.append(row)
+            if rows:
+                break
+        hits = [_row_to_hit(row, distance=None) for row in rows]
+        hits.sort(
+            key=lambda hit: (
+                int((hit.get("metadata") or {}).get("page") or 0),
+                int((hit.get("metadata") or {}).get("ordinal") or 0),
+                str(hit.get("id") or ""),
+            )
+        )
+        return hits
 
     def list_sources(self) -> set[Path]:
         """Covered sources from the files manifest (ok + duplicate).
@@ -547,8 +607,44 @@ class LanceStore:
         )
         return written
 
+    def _optimize_table(self, tbl: lancedb.table.Table | None) -> None:
+        if tbl is None:
+            return
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                tbl.optimize(
+                    cleanup_older_than=timedelta(0),
+                    delete_unverified=True,
+                )
+            return
+        except Exception:
+            pass
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                tbl.optimize(cleanup_older_than=timedelta(0))
+            return
+        except Exception:
+            pass
+        try:
+            tbl.compact_files()
+        except Exception:
+            pass
+
+    def _note_span_write(self, tbl: lancedb.table.Table | None) -> None:
+        self._span_writes += 1
+        if self._span_writes >= 200 and tbl is not None:
+            self._optimize_table(tbl)
+            self._span_writes = 0
+            self._table = None
+
     def index_needles_key(self) -> None:
         self._maybe_index_needles_key()
+        needles = self._open_needles()
+        if needles is not None:
+            self._optimize_table(needles)
+            self._needles = None
 
     def _maybe_index_needles_key(self) -> None:
         """Best-effort BTree index on needles.key (ignore if unsupported)."""
@@ -684,6 +780,8 @@ class LanceStore:
                 .when_not_matched_insert_all()
                 .execute(rows)
             )
+            self._fts_ready = False
+            self._note_span_write(tbl)
         return len(rows)
 
     def spans_have_headings(self) -> bool:
@@ -720,6 +818,7 @@ class LanceStore:
                     where=f"id IN ({quoted})",
                     values={"headings": list(headings)},
                 )
+                self._note_span_write(tbl)
 
     def _ensure_span_columns(self, tbl: lancedb.table.Table) -> lancedb.table.Table:
         names = set(tbl.schema.names)
@@ -778,10 +877,15 @@ class LanceStore:
         self._meta = None
         self._needles = None
         self._fts_ready = False
+        self._span_writes = 0
         delete_active_sidecars(self.path)
 
     def finalize_ingest(self) -> None:
         tbl = self._open_table()
+        if tbl is not None and tbl.count_rows() > 0:
+            self._optimize_table(tbl)
+            self._table = None
+            tbl = self._open_table()
         if tbl is not None and tbl.count_rows() > 0:
             tbl.create_index(
                 "text",
@@ -789,15 +893,22 @@ class LanceStore:
                 replace=True,
             )
             self._fts_ready = True
-            try:
-                tbl.optimize()
-            except Exception:
-                try:
-                    tbl.compact_files()
-                except Exception:
-                    pass
+            self._optimize_table(tbl)
+            self._span_writes = 0
             self._table = None
         self._maybe_index_needles_key()
+        needles = self._open_needles()
+        if needles is not None:
+            self._optimize_table(needles)
+            self._needles = None
+        files = self._open_files()
+        if files is not None:
+            self._optimize_table(files)
+            self._files = None
+        meta = self._open_meta()
+        if meta is not None:
+            self._optimize_table(meta)
+            self._meta = None
 
     def _ensure_fts(self, tbl: lancedb.table.Table) -> None:
         if self._fts_ready:

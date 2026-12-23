@@ -21,6 +21,16 @@ class Pymupdf4llmReader(OptionalPdfReader):
         import pymupdf4llm  # type: ignore[import-not-found]
 
         chunks = pymupdf4llm.to_markdown(str(path), page_chunks=True)
+        page_sizes: dict[int, tuple[float, float]] = {}
+        try:
+            import pymupdf  # type: ignore[import-not-found]
+
+            with pymupdf.open(str(path)) as pdf_doc:
+                for idx, page_obj in enumerate(pdf_doc, 1):
+                    rect = page_obj.rect
+                    page_sizes[idx] = (float(rect.width), float(rect.height))
+        except Exception:
+            page_sizes = {}
         items: list[MillItem] = []
         crumb: tuple[str, ...] = ()
         if isinstance(chunks, str):
@@ -31,7 +41,14 @@ class Pymupdf4llmReader(OptionalPdfReader):
                 page = int(meta.get("page_number") or meta.get("page") or 1)
                 text = str(chunk.get("text") or "")
                 boxes = chunk.get("page_boxes") or []
-                page_items = items_from_page_boxes(text, list(boxes), locator=page)
+                page_w, page_h = page_sizes.get(page, (None, None))
+                page_items = items_from_page_boxes(
+                    text,
+                    list(boxes),
+                    locator=page,
+                    page_w=page_w,
+                    page_h=page_h,
+                )
                 if page_items:
                     items.extend(page_items)
                     if page_items[-1].headings:

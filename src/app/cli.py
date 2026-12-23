@@ -6,9 +6,9 @@
   aleo-mill needles discover|apply
   aleo-mill query "…" [--k N] [--top-n N] [--full] [--llm-stages S] [--json]
   aleo-mill retrieve "…" [--k N] [--full] [--json]
-  aleo-mill resolve ID [ID…] [--json]
+  aleo-mill resolve ID [ID…] [--json] [--expand]
   aleo-mill readers
-  aleo-mill compare-readers [--readers IDS] [--timeout SEC] [--from-sidecars] [--llm]
+  aleo-mill compare-readers [--readers IDS] [--timeout SEC] [--from-sidecars] [--rebuild] [--llm]
   aleo-mill review status|list|shortlist|set|clear
   aleo-mill gui
 """
@@ -27,6 +27,7 @@ from grain.ingest import corpus_coverage_for, format_coverage
 from grain.retrieve import format_context, passage_label
 from grain.spans import hits_to_span_refs, to_span, to_span_ref
 from mill.config import load_settings, parse_llm_stages, probe_chat
+from mill.progress import CliProgress
 
 app = typer.Typer(
     add_completion=False,
@@ -37,6 +38,10 @@ app = typer.Typer(
 
 def _status_err(text: str) -> None:
     print(text, file=sys.stderr)
+
+
+def _progress() -> CliProgress:
+    return CliProgress()
 
 
 @app.command("doctor")
@@ -131,26 +136,37 @@ def compare_readers_cmd(
         "--from-sidecars",
         help="Reflag existing Mill sidecars without re-running readers.",
     ),
+    rebuild: bool = typer.Option(
+        False,
+        "--rebuild",
+        help="Re-run every enabled reader even when shadows are current.",
+    ),
     llm: bool = typer.Option(
         False,
         "--llm",
         help="Opt-in local LLM shortlist for flagged diffs (advisory; does not index).",
     ),
 ) -> None:
-    """Run enabled PDF readers sequentially and write sidecars plus a diff report."""
+    """Compare PDF readers. Reuse current shadows unless --rebuild or files changed."""
     from grain.compare import compare_readers, flagged_rows, format_side_by_side
     from grain.readers.review import suggested_path
 
     settings = load_settings()
-    result = compare_readers(
-        settings,
-        readers_raw=readers or None,
-        timeout_s=timeout,
-        report_path=None if not out.strip() else Path(out),
-        on_status=_status_err,
-        from_sidecars=from_sidecars,
-        llm=llm,
-    )
+    bar = _progress()
+    try:
+        result = compare_readers(
+            settings,
+            readers_raw=readers or None,
+            timeout_s=timeout,
+            report_path=None if not out.strip() else Path(out),
+            on_status=bar.status,
+            on_progress=bar.progress,
+            from_sidecars=from_sidecars,
+            force=rebuild,
+            llm=llm,
+        )
+    finally:
+        bar.close()
     typer.echo(f"report: {result.report_path}")
     typer.echo(f"sidecars: {result.structure_dir}")
     typer.echo(
@@ -233,26 +249,41 @@ def status_cmd(
 def ingest_cmd(
     rebuild: bool = typer.Option(False, "--rebuild"),
 ) -> None:
-    """Chunk + index data/raw into the vector store (no LLM)."""
+    """Chunk + index data/raw into the vector store (no LLM).
+
+    --rebuild wipes the index, runs the PDF reader bakeoff when two or more
+    readers are enabled, then indexes reviewed/default flour.
+    Incremental ingest reuses current shadows and applies review prefers.
+    """
+    bar = _progress()
     mill, report = open_mill(
         warmup=True,
         chat=False,
         embeddings=True,
         reranker=False,
         index=True,
-        on_status=_status_err,
+        on_status=bar.status,
+        on_progress=bar.progress,
     )
     if report is not None and not report.embeddings_ok:
+        bar.close()
         typer.echo("; ".join(report.errors) or "embeddings failed", err=True)
         raise typer.Exit(code=1)
 
     from grain.ingest import StampMismatchError
 
     try:
-        written = mill.ingest(rebuild=rebuild, on_status=_status_err)
+        written = mill.ingest(
+            rebuild=rebuild, on_status=bar.status, on_progress=bar.progress
+        )
+        bar.close()
     except StampMismatchError as exc:
+        bar.close()
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
+    except Exception:
+        bar.close()
+        raise
     coverage = corpus_coverage_for(mill.settings, store=mill.store)
     typer.echo(f"Wrote {written} chunks.")
     typer.echo(format_coverage(coverage))
@@ -278,25 +309,31 @@ def query_cmd(
     """Hybrid retrieve + cross-encoder rerank (+ opt-in LLM stages) → viable SpanRefs."""
     stages = parse_llm_stages(llm_stages) if llm_stages is not None else None
     want_chat = bool(stages) if stages is not None else None
-    mill, report = open_mill(
-        warmup=True,
-        chat=want_chat,
-        embeddings=True,
-        index=True,
-        on_status=_status_err,
-    )
-    if report is not None and not report.ok:
-        typer.echo("; ".join(report.errors) or "warmup failed", err=True)
-        raise typer.Exit(code=1)
+    bar = _progress()
+    try:
+        mill, report = open_mill(
+            warmup=True,
+            chat=want_chat,
+            embeddings=True,
+            index=True,
+            on_status=bar.status,
+            on_progress=bar.progress,
+        )
+        if report is not None and not report.ok:
+            typer.echo("; ".join(report.errors) or "warmup failed", err=True)
+            raise typer.Exit(code=1)
 
-    res = mill.query(
-        question,
-        k=k,
-        top_n=top_n,
-        include_text=full,
-        llm_stages=stages,
-        on_status=_status_err,
-    )
+        res = mill.query(
+            question,
+            k=k,
+            top_n=top_n,
+            include_text=full,
+            llm_stages=stages,
+            on_status=bar.status,
+            on_progress=bar.progress,
+        )
+    finally:
+        bar.close()
     if as_json:
         payload = {
             "query": res.query,
@@ -331,19 +368,24 @@ def retrieve_cmd(
     ),
 ) -> None:
     """Raw hybrid retrieval (vector + BM25 + exact tokens, before rerank)."""
-    mill, report = open_mill(
-        warmup=True,
-        chat=False,
-        embeddings=True,
-        reranker=False,
-        index=True,
-        on_status=_status_err,
-    )
-    if report is not None and (not report.embeddings_ok or not report.index_ok):
-        typer.echo("; ".join(report.errors) or "index warmup failed", err=True)
-        raise typer.Exit(code=1)
+    bar = _progress()
+    try:
+        mill, report = open_mill(
+            warmup=True,
+            chat=False,
+            embeddings=True,
+            reranker=False,
+            index=True,
+            on_status=bar.status,
+            on_progress=bar.progress,
+        )
+        if report is not None and (not report.embeddings_ok or not report.index_ok):
+            typer.echo("; ".join(report.errors) or "index warmup failed", err=True)
+            raise typer.Exit(code=1)
 
-    hits = mill.retrieve(question, k=k)
+        hits = mill.retrieve(question, k=k)
+    finally:
+        bar.close()
     if as_json:
         typer.echo(
             json.dumps(
@@ -366,21 +408,31 @@ def retrieve_cmd(
 def resolve_cmd(
     ids: list[str] = typer.Argument(..., help="Durable span id(s)."),
     as_json: bool = typer.Option(False, "--json", help="Emit full Spans as JSON."),
+    expand: bool = typer.Option(
+        False,
+        "--expand",
+        help="Attach enclosing-section text under the same headings.",
+    ),
 ) -> None:
     """Fetch passage text by durable span id (no embedding, no LLM)."""
-    mill, report = open_mill(
-        warmup=True,
-        chat=False,
-        embeddings=False,
-        reranker=False,
-        index=True,
-        on_status=_status_err,
-    )
-    if report is not None and not report.index_ok:
-        typer.echo("; ".join(report.errors) or "index warmup failed", err=True)
-        raise typer.Exit(code=1)
+    bar = _progress()
+    try:
+        mill, report = open_mill(
+            warmup=True,
+            chat=False,
+            embeddings=False,
+            reranker=False,
+            index=True,
+            on_status=bar.status,
+            on_progress=bar.progress,
+        )
+        if report is not None and not report.index_ok:
+            typer.echo("; ".join(report.errors) or "index warmup failed", err=True)
+            raise typer.Exit(code=1)
 
-    hits = mill.resolve(ids)
+        hits = mill.resolve(ids, expand=expand)
+    finally:
+        bar.close()
     missing = [sid for sid in ids if sid not in {h["id"] for h in hits}]
     if as_json:
         payload: dict[str, Any] = {
@@ -419,23 +471,31 @@ def needles_discover_cmd(
     """Scan the index; write needles.discovered.yaml (does not touch needles.yaml)."""
     from grain.needles import overrides_path
 
-    mill, report = open_mill(
-        warmup=True,
-        chat=False,
-        embeddings=False,
-        reranker=False,
-        index=True,
-        on_status=_status_err,
-    )
-    if report is not None and not report.index_ok:
-        typer.echo("; ".join(report.errors) or "index failed", err=True)
-        raise typer.Exit(code=1)
-    if mill.store.count() == 0:
-        typer.echo("Index is empty — ingest first.", err=True)
-        raise typer.Exit(code=1)
-    candidates, path = mill.needles_discover(
-        min_df=min_df, max_df_fraction=max_df_fraction
-    )
+    bar = _progress()
+    try:
+        mill, report = open_mill(
+            warmup=True,
+            chat=False,
+            embeddings=False,
+            reranker=False,
+            index=True,
+            on_status=bar.status,
+            on_progress=bar.progress,
+        )
+        if report is not None and not report.index_ok:
+            typer.echo("; ".join(report.errors) or "index failed", err=True)
+            raise typer.Exit(code=1)
+        if mill.store.count() == 0:
+            typer.echo("Index is empty — ingest first.", err=True)
+            raise typer.Exit(code=1)
+        candidates, path = mill.needles_discover(
+            min_df=min_df,
+            max_df_fraction=max_df_fraction,
+            on_status=bar.status,
+            on_progress=bar.progress,
+        )
+    finally:
+        bar.close()
     layer1 = sum(1 for c in candidates if c.layer == 1)
     layer2 = sum(1 for c in candidates if c.layer == 2)
     typer.echo(f"Wrote {path}")
@@ -448,22 +508,27 @@ def needles_apply_cmd() -> None:
     """Rebuild needles table from spans + discovered + config/needles.yaml (no re-embed)."""
     from grain.needles import overrides_path
 
-    mill, report = open_mill(
-        warmup=True,
-        chat=False,
-        embeddings=False,
-        reranker=False,
-        index=True,
-        on_status=_status_err,
-    )
-    if report is not None and not report.index_ok:
-        typer.echo("; ".join(report.errors) or "index failed", err=True)
-        raise typer.Exit(code=1)
-    if mill.store.count() == 0:
-        typer.echo("Index is empty — ingest first.", err=True)
-        raise typer.Exit(code=1)
+    bar = _progress()
+    try:
+        mill, report = open_mill(
+            warmup=True,
+            chat=False,
+            embeddings=False,
+            reranker=False,
+            index=True,
+            on_status=bar.status,
+            on_progress=bar.progress,
+        )
+        if report is not None and not report.index_ok:
+            typer.echo("; ".join(report.errors) or "index failed", err=True)
+            raise typer.Exit(code=1)
+        if mill.store.count() == 0:
+            typer.echo("Index is empty — ingest first.", err=True)
+            raise typer.Exit(code=1)
 
-    stats = mill.needles_apply()
+        stats = mill.needles_apply(on_status=bar.status, on_progress=bar.progress)
+    finally:
+        bar.close()
     typer.echo(
         "Applied needles: "
         f"spans={stats['spans']} written={stats['needles_written']} "
@@ -584,13 +649,18 @@ def review_shortlist_cmd(
 
     settings = load_settings()
     report_path = _resolve_diff_report(report)
-    result = shortlist_readers(
-        settings,
-        load_diff_rows(report_path),
-        report_path=report_path,
-        on_status=_status_err,
-    )
-    stamp_compare_report(report_path, result)
+    bar = _progress()
+    try:
+        result = shortlist_readers(
+            settings,
+            load_diff_rows(report_path),
+            report_path=report_path,
+            on_status=bar.status,
+            on_progress=bar.progress,
+        )
+        stamp_compare_report(report_path, result)
+    finally:
+        bar.close()
     typer.echo(f"suggested: {result.path}")
     typer.echo(
         f"llm_model={result.llm_model or '(none)'} "

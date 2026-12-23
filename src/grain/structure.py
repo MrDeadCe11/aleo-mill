@@ -146,7 +146,7 @@ def write_active_sidecar(
             )
             if str(reader).strip()
         }
-    body = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
     atomic_write_text(dest, body)
     return dest
 
@@ -225,7 +225,7 @@ def drop_orphan_active_sidecars(
     settings: Settings,
     keep_sources: list[Path] | tuple[Path, ...] | set[Path],
 ) -> int:
-    """Delete active sidecars whose recorded source is no longer kept."""
+    """Delete active sidecars and bakeoff shadows whose source is no longer kept."""
     root = structure_root(settings)
     if not root.is_dir() or not keep_sources:
         return 0
@@ -248,4 +248,14 @@ def drop_orphan_active_sidecars(
             continue
         path.unlink()
         removed += 1
+    for reader_dir in root.iterdir():
+        if not reader_dir.is_dir():
+            continue
+        for path in reader_dir.glob("*.json"):
+            if not path.is_file():
+                continue
+            if any(path.stem.endswith(f"-{digest}") for digest in keep_digests):
+                continue
+            path.unlink()
+            removed += 1
     return removed

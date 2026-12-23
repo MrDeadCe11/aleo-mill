@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from grain.compare import (
     compare_readers,
@@ -412,6 +413,99 @@ class ComparePhase2Tests(unittest.TestCase):
         self.assertEqual(right.calls, [])
         self.assertEqual(second.flagged_files, 0)
         self.assertTrue(any(row.get("kind") == "file_agree" for row in second.rows))
+
+    def test_compare_reuses_current_sidecars_and_report(self):
+        left = _StubPdf("cmp-reuse-a", "Shared lockout procedure text " * 12)
+        right = _StubPdf("cmp-reuse-b", "Shared lockout procedure text " * 12)
+        register_reader(left)
+        register_reader(right)
+        self.addCleanup(unregister_reader, "cmp-reuse-a")
+        self.addCleanup(unregister_reader, "cmp-reuse-b")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            pdf = raw / "reuse.pdf"
+            pdf.write_bytes(b"%PDF-1.4 stub")
+            settings = _settings(root)
+            runs = root / "runs"
+            runs.mkdir()
+            with patch("grain.compare.RUNS_DIR", runs):
+                first = compare_readers(
+                    settings,
+                    readers_raw=".pdf:cmp-reuse-a,cmp-reuse-b",
+                    disable_raw="",
+                )
+                left.calls.clear()
+                right.calls.clear()
+                second = compare_readers(
+                    settings,
+                    readers_raw=".pdf:cmp-reuse-a,cmp-reuse-b",
+                    disable_raw="",
+                )
+            self.assertEqual(left.calls, [])
+            self.assertEqual(right.calls, [])
+            self.assertEqual(second.report_path, first.report_path)
+            self.assertEqual(second.flagged_files, first.flagged_files)
+
+    def test_compare_reads_only_missing_or_changed_files(self):
+        left = _StubPdf("cmp-miss-a", "Shared lockout procedure text " * 12)
+        right = _StubPdf("cmp-miss-b", "Shared lockout procedure text " * 12)
+        register_reader(left)
+        register_reader(right)
+        self.addCleanup(unregister_reader, "cmp-miss-a")
+        self.addCleanup(unregister_reader, "cmp-miss-b")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            first_pdf = raw / "one.pdf"
+            first_pdf.write_bytes(b"%PDF-1.4 one")
+            settings = _settings(root)
+            compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-miss-a,cmp-miss-b",
+                disable_raw="",
+                report_path=root / "first.jsonl",
+            )
+            left.calls.clear()
+            right.calls.clear()
+            second_pdf = raw / "two.pdf"
+            second_pdf.write_bytes(b"%PDF-1.4 two")
+            compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-miss-a,cmp-miss-b",
+                disable_raw="",
+                report_path=root / "second.jsonl",
+            )
+            self.assertEqual(left.calls, ["cmp-miss-a"])
+            self.assertEqual(right.calls, ["cmp-miss-b"])
+
+            left.calls.clear()
+            right.calls.clear()
+            first_pdf.write_bytes(b"%PDF-1.4 one-changed")
+            compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-miss-a,cmp-miss-b",
+                disable_raw="",
+                report_path=root / "third.jsonl",
+            )
+            self.assertEqual(left.calls, ["cmp-miss-a"])
+            self.assertEqual(right.calls, ["cmp-miss-b"])
+
+            left.calls.clear()
+            right.calls.clear()
+            compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-miss-a,cmp-miss-b",
+                disable_raw="",
+                report_path=root / "forced.jsonl",
+                force=True,
+            )
+            self.assertEqual(left.calls, ["cmp-miss-a", "cmp-miss-a"])
+            self.assertEqual(right.calls, ["cmp-miss-b", "cmp-miss-b"])
 
 
 if __name__ == "__main__":

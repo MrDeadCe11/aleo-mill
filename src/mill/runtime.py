@@ -27,7 +27,7 @@ from mill.budget import ContextProfile, context_profile_for
 from mill.config import ChatProbe, Settings, probe_chat
 
 
-StatusFn = Callable[[str], None]
+from mill.progress import ProgressFn, StatusFn, notify
 
 
 @dataclass
@@ -110,12 +110,9 @@ class Mill:
         reranker: bool | None = None,
         discover_chat: bool = False,
         on_status: StatusFn | None = None,
+        on_progress: ProgressFn | None = None,
     ) -> WarmupReport:
         """Load requested resources once. Chat LLM is opt-in (off unless configured or requested)."""
-
-        def status(text: str) -> None:
-            if on_status is not None:
-                on_status(text)
 
         want_chat = bool(self._settings.llm_stages) if chat is None else bool(chat)
         report = WarmupReport(chat_requested=want_chat)
@@ -124,6 +121,28 @@ class Mill:
             if reranker is None
             else bool(reranker and self._settings.reranker_model)
         )
+        steps = [
+            name
+            for name, enabled in (
+                ("chat", want_chat),
+                ("embeddings", embeddings),
+                ("reranker", want_reranker),
+                ("index", index),
+            )
+            if enabled
+        ]
+        total = max(len(steps), 1)
+        done = 0
+
+        def status(text: str) -> None:
+            notify(
+                on_status,
+                on_progress,
+                current=done,
+                total=total,
+                message=text,
+                stage="Warmup",
+            )
 
         if want_chat:
             status("Checking chat server…")
@@ -131,8 +150,10 @@ class Mill:
                 self.ensure_chat(discover=discover_chat)
                 report.chat_ok = True
                 report.served_model = self._settings.llm_model
+                done += 1
                 status(f"Chat ready ({self._settings.llm_model}).")
             except Exception as exc:
+                done += 1
                 report.errors.append(f"chat: {exc}")
                 status(f"Chat unavailable: {exc}")
 
@@ -141,8 +162,10 @@ class Mill:
             try:
                 self.ensure_embeddings()
                 report.embeddings_ok = True
+                done += 1
                 status(f"Embeddings ready ({self._settings.embedding_model}).")
             except Exception as exc:
+                done += 1
                 report.errors.append(f"embeddings: {exc}")
                 status(f"Embeddings failed: {exc}")
 
@@ -151,8 +174,10 @@ class Mill:
             try:
                 self.ensure_reranker()
                 report.reranker_ok = True
+                done += 1
                 status(f"Reranker ready ({self._settings.reranker_model}).")
             except Exception as exc:
+                done += 1
                 report.errors.append(f"reranker: {exc}")
                 status(f"Reranker failed: {exc}")
 
@@ -162,10 +187,12 @@ class Mill:
                 store = self.ensure_store()
                 report.index_ok = True
                 report.index_count = store.count()
+                done += 1
                 status(
                     f"Index ready ({store.backend}, {report.index_count} chunks)."
                 )
             except Exception as exc:
+                done += 1
                 report.errors.append(f"index: {exc}")
                 status(f"Index failed: {exc}")
 
@@ -250,18 +277,36 @@ class Mill:
         *,
         min_df: int = 2,
         max_df_fraction: float = 0.2,
+        on_status: StatusFn | None = None,
+        on_progress: ProgressFn | None = None,
     ):
         """Scan index; write needles.discovered.yaml."""
         candidates = discover_needles(
-            self.store, min_df=min_df, max_df_fraction=max_df_fraction
+            self.store,
+            min_df=min_df,
+            max_df_fraction=max_df_fraction,
+            on_status=on_status,
+            on_progress=on_progress,
         )
         path = write_discovered(self.settings, candidates)
         return candidates, path
 
-    def needles_apply(self, *, overrides: NeedleOverrides | None = None):
+    def needles_apply(
+        self,
+        *,
+        overrides: NeedleOverrides | None = None,
+        on_status: StatusFn | None = None,
+        on_progress: ProgressFn | None = None,
+    ):
         """Rebuild needles table from discovered + overrides (no re-embed)."""
         ov = overrides if overrides is not None else self.needle_overrides()
-        stats = apply_needles(self.store, self.settings, overrides=ov)
+        stats = apply_needles(
+            self.store,
+            self.settings,
+            overrides=ov,
+            on_status=on_status,
+            on_progress=on_progress,
+        )
         self.refresh_needle_cache()
         return stats
 
@@ -269,6 +314,9 @@ class Mill:
         """Raw hybrid retrieval hits (vector + FTS + needles), before filter/rerank."""
         from grain.retrieve import retrieve
 
+        checkout = getattr(self.store, "checkout_latest", None)
+        if callable(checkout):
+            checkout()
         return retrieve(
             self.settings,
             question,
@@ -289,10 +337,14 @@ class Mill:
         llm_stages: tuple[str, ...] | None = None,
         write_run: bool = True,
         on_status: StatusFn | None = None,
+        on_progress: ProgressFn | None = None,
     ):
         """Primary Mill contract: retrieve → filter → rerank → [opt-in LLM] → QueryResult."""
         from mill.pipeline import run_query
 
+        checkout = getattr(self.store, "checkout_latest", None)
+        if callable(checkout):
+            checkout()
         return run_query(
             self,
             text,
@@ -302,16 +354,52 @@ class Mill:
             llm_stages=llm_stages,
             write_run=write_run,
             on_status=on_status,
+            on_progress=on_progress,
         )
 
-    def resolve(self, ids: list[str]) -> list[dict]:
-        """Load full Spans by durable id. No embedding, no LLM. Missing ids omitted."""
+    def resolve(
+        self,
+        ids: list[str],
+        *,
+        expand: bool = False,
+        include_bbox: bool = True,
+    ) -> list[dict]:
+        """Load full Spans by durable id. No embedding, no LLM. Missing ids omitted.
+
+        `expand=True` attaches enclosing-section text under the same headings,
+        bounded by a char budget. Empty headings leave the hit unchanged.
+        Page-local `bbox` is loaded from the structure sidecar when present
+        (pass `include_bbox=False` when geometry is unused).
+        """
         if not ids:
             return []
-        return self.ensure_store().resolve(ids)
+        store = self.ensure_store()
+        checkout = getattr(store, "checkout_latest", None)
+        if callable(checkout):
+            checkout()
+        hits = store.resolve(ids)
+        if include_bbox:
+            from grain.bbox import attach_bboxes
 
-    def resolve_one(self, span: str) -> dict | None:
-        hits = self.resolve([span])
+            hits = attach_bboxes(hits, self.settings)
+        if not expand:
+            return hits
+        from grain.expand import expand_budget, expand_hits
+
+        return expand_hits(
+            hits,
+            store,
+            budget=expand_budget(self.settings.chunk_size),
+        )
+
+    def resolve_one(
+        self,
+        span: str,
+        *,
+        expand: bool = False,
+        include_bbox: bool = True,
+    ) -> dict | None:
+        hits = self.resolve([span], expand=expand, include_bbox=include_bbox)
         return hits[0] if hits else None
 
     def ingest(
@@ -320,6 +408,7 @@ class Mill:
         rebuild: bool = False,
         paths=None,
         on_status: StatusFn | None = None,
+        on_progress: ProgressFn | None = None,
     ) -> int:
         """Index grain using warmed embeddings and store; refresh handle after rebuild."""
         from grain.ingest import ingest
@@ -329,6 +418,7 @@ class Mill:
             rebuild=rebuild,
             paths=paths,
             on_status=on_status,
+            on_progress=on_progress,
             embeddings=self.embeddings,
             store=self.store,
         )

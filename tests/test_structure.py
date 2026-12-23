@@ -16,6 +16,7 @@ from grain.structure import (
     active_sidecar_path,
     atomic_write_text,
     delete_sidecars_for_source,
+    drop_orphan_active_sidecars,
     drop_stale_write_temps,
     load_active_sidecar,
     ok_sidecar_coverage,
@@ -130,6 +131,26 @@ class StructureSidecarTests(unittest.TestCase):
             self.assertGreaterEqual(removed, 2)
             self.assertFalse(shadow.is_file())
             self.assertFalse(active_sidecar_path(settings, source).is_file())
+
+    def test_drop_orphan_sidecars_removes_stale_shadows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            keep = settings.raw_docs_dir / "keep.pdf"
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            keep.write_bytes(b"%PDF-1.4\n")
+            keep_source = str(keep.resolve())
+            keep_digest = source_digest(keep_source)
+            stale_digest = source_digest("/docs/removed.pdf")
+            shadow_dir = Path(settings.lance_dir) / "structure" / "docling"
+            shadow_dir.mkdir(parents=True)
+            keep_shadow = shadow_dir / f"keep-{keep_digest}.json"
+            stale_shadow = shadow_dir / f"removed-{stale_digest}.json"
+            keep_shadow.write_text("{}", encoding="utf-8")
+            stale_shadow.write_text("{}", encoding="utf-8")
+            removed = drop_orphan_active_sidecars(settings, [keep])
+            self.assertGreaterEqual(removed, 1)
+            self.assertTrue(keep_shadow.is_file())
+            self.assertFalse(stale_shadow.is_file())
 
     def test_atomic_write_removes_temp_on_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

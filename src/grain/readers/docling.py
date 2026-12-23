@@ -8,7 +8,7 @@ from typing import Any
 
 from grain.readers.base import BBox, MillDocument, MillItem
 from grain.readers.mapping import bbox_from_xyxy, kind_from_label, label_key, push_heading
-from grain.readers.optional import OptionalPdfReader, module_available
+from grain.readers.optional import OptionalPdfReader, module_available, release_memory
 from grain.spans import normalize_source
 
 
@@ -25,6 +25,7 @@ class DoclingReader(OptionalPdfReader):
     def unload(self) -> None:
         self._converter = None
         self._converter_key = None
+        release_memory()
 
     def _get_converter(self) -> Any:
         from docling.datamodel.base_models import InputFormat  # type: ignore
@@ -91,27 +92,53 @@ class DoclingReader(OptionalPdfReader):
             bbox: BBox | None = None
             prov_list = list(getattr(item, "prov", None) or [])
             if prov_list:
-                prov = prov_list[0]
-                page = int(getattr(prov, "page_no", 1) or 1)
-                raw = getattr(prov, "bbox", None)
-                if raw is not None:
+                page = int(getattr(prov_list[0], "page_no", 1) or 1)
+                page_w = None
+                page_h = None
+                try:
+                    size = doc.pages[page].size
+                    page_w = float(size.width)
+                    page_h = float(size.height)
+                except Exception:
+                    page_w = None
+                    page_h = None
+                page_boxes: list[BBox] = []
+                for prov in prov_list:
+                    if int(getattr(prov, "page_no", page) or page) != page:
+                        continue
+                    raw = getattr(prov, "bbox", None)
+                    if raw is None:
+                        continue
                     origin = str(
                         getattr(getattr(raw, "coord_origin", "TOPLEFT"), "value", None)
                         or getattr(raw, "coord_origin", "TOPLEFT")
                         or "TOPLEFT"
                     )
-                    page_h = None
-                    try:
-                        page_h = float(doc.pages[page].size.height)
-                    except Exception:
-                        page_h = None
-                    bbox = bbox_from_xyxy(
+                    converted = bbox_from_xyxy(
                         float(raw.l),
                         float(raw.t),
                         float(raw.r),
                         float(raw.b),
+                        page_w=page_w,
                         page_h=page_h,
                         origin="bottom-left" if "BOTTOM" in origin.upper() else "top-left",
+                    )
+                    if converted is not None:
+                        page_boxes.append(converted)
+                if len(page_boxes) == 1:
+                    bbox = page_boxes[0]
+                elif len(page_boxes) > 1:
+                    x0 = min(b.x for b in page_boxes)
+                    y0 = min(b.y for b in page_boxes)
+                    x1 = max(b.x + b.w for b in page_boxes)
+                    y1 = max(b.y + b.h for b in page_boxes)
+                    bbox = BBox(
+                        x=x0,
+                        y=y0,
+                        w=max(0.0, x1 - x0),
+                        h=max(0.0, y1 - y0),
+                        page_w=page_w,
+                        page_h=page_h,
                     )
             if kind == "heading":
                 heading_level = getattr(item, "level", None)

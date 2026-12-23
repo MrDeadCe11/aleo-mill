@@ -239,6 +239,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(payload["spans"][0]["id"], "deadbeefcafebabe")
         self.assertEqual(payload["spans"][0]["text"], "LOTO isolates energy.")
         self.assertEqual(payload["spans"][0]["headings"], [])
+        mill.resolve.assert_called_once_with(["deadbeefcafebabe"], expand=False)
 
 
 if __name__ == "__main__":

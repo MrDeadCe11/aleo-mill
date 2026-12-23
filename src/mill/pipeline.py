@@ -22,13 +22,12 @@ from grain.spans import to_span_ref
 from mill.budget import count_messages, pack
 from mill.evidence import EvidenceStore, filter_candidates, format_offered, search_query
 from mill.llm import complete_result
+from mill.progress import ProgressFn, StatusFn, notify
 from mill.prompts import ASSESS_SYSTEM, REWRITE_SYSTEM
 from mill.runs import append_run, citations_from_contexts, new_run_id, stamp_for
 
 if TYPE_CHECKING:
     from mill.runtime import Mill
-
-StatusFn = Callable[[str], None]
 
 REWRITE_JSON_SCHEMA = {
     "type": "object",
@@ -105,17 +104,26 @@ def run_query(
     llm_stages: tuple[str, ...] | None = None,
     write_run: bool = True,
     on_status: StatusFn | None = None,
+    on_progress: ProgressFn | None = None,
 ) -> QueryResult:
     """Retrieve, filter, rerank, and optionally run opt-in LLM stages."""
-
-    def status(text: str) -> None:
-        if on_status is not None:
-            on_status(text)
 
     settings = mill.settings
     stages = settings.llm_stages if llm_stages is None else llm_stages
     use_rewrite = "rewrite" in stages
     use_assess = "assess" in stages
+    query_step = {"n": 0, "total": 5 + (6 if use_rewrite else 0) + (1 if use_assess else 0)}
+
+    def status(text: str) -> None:
+        query_step["n"] = min(query_step["total"], query_step["n"] + 1)
+        notify(
+            on_status,
+            on_progress,
+            current=query_step["n"],
+            total=query_step["total"],
+            message=text,
+            stage="Query",
+        )
     max_results = top_n if top_n is not None else settings.reranker_top_n
 
     trace: list[str] = []

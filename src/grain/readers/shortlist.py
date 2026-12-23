@@ -17,6 +17,7 @@ from grain.compare import flagged_rows
 from grain.readers.review import review_key, save_suggestions
 from mill.config import Settings, probe_chat
 from mill.llm import complete_result
+from mill.progress import ProgressFn, notify
 from mill.prompts import READER_SELECT_SYSTEM
 
 CompleteFn = Callable[..., Any]
@@ -227,6 +228,7 @@ def shortlist_readers(
     complete_fn: CompleteFn | None = None,
     probe_fn: ProbeFn | None = None,
     on_status: Callable[[str], None] | None = None,
+    on_progress: ProgressFn | None = None,
 ) -> ShortlistResult:
     """Call the local chat endpoint for each flagged diff and write suggestions.
 
@@ -267,6 +269,14 @@ def shortlist_readers(
             report_path=report_path,
             error=error,
         )
+        notify(
+            on_status,
+            on_progress,
+            current=max(len(flagged), 1),
+            total=max(len(flagged), 1),
+            message=error,
+            stage="Shortlist",
+        )
         return ShortlistResult(
             path=path,
             llm_model=llm_model,
@@ -281,11 +291,17 @@ def shortlist_readers(
     completer = complete_fn or complete_result
     total = len(flagged)
     for index, row in enumerate(flagged, 1):
-        if on_status is not None:
-            key = review_key(str(row.get("source") or ""), raw_docs_dir=settings.raw_docs_dir)
-            page = row.get("page")
-            label = f"{key} p.{page}" if page is not None else key
-            on_status(f"LLM shortlist {index} of {total}: {label}")
+        key = review_key(str(row.get("source") or ""), raw_docs_dir=settings.raw_docs_dir)
+        page = row.get("page")
+        label = f"{key} p.{page}" if page is not None else key
+        notify(
+            on_status,
+            on_progress,
+            current=index,
+            total=max(total, 1),
+            message=f"LLM shortlist {index} of {total}: {label}",
+            stage="Shortlist",
+        )
         allowed = _candidate_readers(row)
         user = _prompt_for_row(
             row,

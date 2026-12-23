@@ -12,12 +12,12 @@ import signal
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from grain.ingest import corpus_files
+from grain.ingest import corpus_files, file_fingerprint
 from grain.readers import (
     PDF_READER_PREFERENCE,
     MillDocument,
@@ -30,6 +30,7 @@ from grain.readers.codec import document_from_dict, document_to_dict
 from grain.spans import normalize_source
 from grain.structure import atomic_write_text, source_digest, structure_root as _structure_root
 from mill.config import Settings
+from mill.progress import ProgressFn, notify
 from mill.runs import RUNS_DIR
 
 # Kept for tests / callers that still import the old length thresholds.
@@ -110,6 +111,93 @@ def sidecar_path(settings: Settings, reader_id: str, source: str) -> Path:
     return structure_root(settings) / reader_id / f"{stem}-{digest}.json"
 
 
+def _load_shadow_document(settings: Settings, reader_id: str, source: str) -> MillDocument | None:
+    path = sidecar_path(settings, reader_id, source)
+    if not path.is_file():
+        return None
+    try:
+        return document_from_dict(json.loads(path.read_text(encoding="utf-8")))
+    except Exception:
+        return None
+
+
+def document_from_bakeoff_shadows(
+    settings: Settings,
+    source: str,
+    *,
+    readers_raw: str | None = None,
+    disable_raw: str | None = None,
+    prefer: str | None = None,
+    page_prefers: dict[int, str] | None = None,
+) -> MillDocument | None:
+    """Pick indexed flour from bakeoff shadows. None means the caller should re-read."""
+    source = normalize_source(source)
+    path = Path(source)
+    enabled = list(
+        enabled_readers_for_path(path, readers_raw=readers_raw, disable_raw=disable_raw)
+    )
+    prefer_id = (prefer or "").strip().lower()
+    page_pref_map = {
+        int(page): str(rid).strip().lower()
+        for page, rid in (page_prefers or {}).items()
+        if str(rid or "").strip()
+    }
+    wanted = [reader.id for reader in enabled]
+    for rid in (prefer_id, *page_pref_map.values()):
+        if rid and rid not in wanted:
+            wanted.append(rid)
+
+    docs_by_reader: dict[str, MillDocument] = {}
+    for reader_id in wanted:
+        if not sidecar_is_current(settings, reader_id, source, path):
+            continue
+        doc = _load_shadow_document(settings, reader_id, source)
+        if doc is not None:
+            docs_by_reader[reader_id] = doc
+
+    if prefer_id and prefer_id not in docs_by_reader:
+        return None
+    if any(rid not in docs_by_reader for rid in page_pref_map.values()):
+        return None
+    if not docs_by_reader:
+        return None
+
+    ordered = [docs_by_reader[rid] for rid in wanted if rid in docs_by_reader]
+    successes = [doc for doc in ordered if doc.items]
+    if not successes:
+        # Missing or empty shadows: live ingest can still try remaining readers / fallback.
+        return None
+
+    preferred = prefer_id or (enabled[0].id if enabled else successes[0].reader_id)
+    pool = successes
+    winner = pool[0]
+    for doc in pool:
+        if doc.reader_id == preferred:
+            winner = doc
+            break
+
+    if page_pref_map:
+        merged_items = list(winner.items)
+        for page_num, target_rid in sorted(page_pref_map.items()):
+            alt_doc = docs_by_reader.get(target_rid)
+            if alt_doc is None:
+                continue
+            alt_page_items = [it for it in alt_doc.items if it.locator == page_num]
+            if not alt_page_items:
+                continue
+            before = [it for it in merged_items if it.locator < page_num]
+            after = [it for it in merged_items if it.locator > page_num]
+            merged_items = before + alt_page_items + after
+        winner = replace(winner, items=tuple(merged_items))
+
+    fallback_from = preferred if winner.reader_id != preferred else ""
+    return replace(
+        winner,
+        fallback_from=fallback_from,
+        readers_ran=tuple(docs_by_reader),
+    )
+
+
 def latest_diff_report(directory: Path | None = None) -> Path | None:
     root = directory or RUNS_DIR
     if not root.is_dir():
@@ -177,9 +265,12 @@ def _read_with_timeout(reader, path: Path, timeout_s: int) -> MillDocument:
 
 
 def _unload(reader) -> None:
+    from grain.readers.optional import release_memory
+
     unload = getattr(reader, "unload", None)
     if callable(unload):
         unload()
+    release_memory()
 
 
 def _page_map(doc: MillDocument) -> dict[int, list]:
@@ -485,6 +576,106 @@ def _agree_prefer_id(runs: Sequence[ReaderRun]) -> str:
     return ok_ids[0] if ok_ids else ""
 
 
+def sidecar_is_current(
+    settings: Settings,
+    reader_id: str,
+    source: str,
+    path: Path,
+    *,
+    sha256: str | None = None,
+) -> bool:
+    """True when the bakeoff shadow matches the PDF on disk."""
+    dest = sidecar_path(settings, reader_id, source)
+    if not dest.is_file():
+        return False
+    try:
+        raw = json.loads(dest.read_text(encoding="utf-8"))
+        document_from_dict(raw)
+    except Exception:
+        return False
+    digest = sha256 if sha256 is not None else file_fingerprint(path)[0]
+    stored = str(raw.get("sha256") or "")
+    if stored:
+        return stored == digest
+    try:
+        return dest.stat().st_mtime + 1e-6 >= path.stat().st_mtime
+    except OSError:
+        return False
+
+
+def _write_shadow_sidecar(
+    dest: Path,
+    doc: MillDocument,
+    *,
+    sha256: str,
+    mtime: float,
+    size: int,
+) -> None:
+    payload = document_to_dict(doc)
+    payload["sha256"] = sha256
+    payload["mtime"] = mtime
+    payload["size"] = size
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        dest,
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
+    )
+
+
+def _report_covers(
+    rows: Sequence[dict[str, Any]],
+    pdfs: Sequence[Path],
+    *,
+    readers_raw: str,
+    disable_raw: str,
+) -> bool:
+    if not rows or rows[0].get("kind") != "report":
+        return False
+    header = rows[0]
+    if str(header.get("readers_raw") or "") != readers_raw:
+        return False
+    if str(header.get("readers_disable") or "") != disable_raw:
+        return False
+    if int(header.get("files") or 0) != len(pdfs):
+        return False
+    wanted = {normalize_source(path) for path in pdfs}
+    reported = {
+        str(row.get("source") or "")
+        for row in rows
+        if row.get("kind") == "metrics"
+    }
+    return wanted == reported
+
+
+def _serve_existing_report(
+    *,
+    pdfs: Sequence[Path],
+    readers_raw: str,
+    disable_raw: str,
+    report_path: Path | None,
+    llm: bool,
+) -> CompareResult | None:
+    candidate = report_path if report_path is not None else latest_diff_report()
+    if candidate is None or not candidate.is_file():
+        return None
+    rows = load_diff_rows(candidate)
+    if not _report_covers(
+        rows, pdfs, readers_raw=readers_raw, disable_raw=disable_raw
+    ):
+        return None
+    header = rows[0]
+    if llm and not header.get("llm_shortlist"):
+        return None
+    return CompareResult(
+        report_path=candidate,
+        structure_dir=Path("."),
+        files=len(pdfs),
+        flagged_files=int(header.get("flagged_files") or 0),
+        flagged_pages=int(header.get("flagged_pages") or 0),
+        rows=list(rows),
+    )
+
+
 def _load_sidecar_run(settings: Settings, reader_id: str, source: str) -> ReaderRun:
     path = sidecar_path(settings, reader_id, source)
     run = ReaderRun(reader_id=reader_id, state="active", sidecar=str(path))
@@ -624,7 +815,9 @@ def compare_readers(
     timeout_s: int = DEFAULT_TIMEOUT_S,
     report_path: Path | None = None,
     on_status: Callable[[str], None] | None = None,
+    on_progress: ProgressFn | None = None,
     from_sidecars: bool = False,
+    force: bool = False,
     llm: bool = False,
     llm_client: Any = None,
     llm_complete: Callable[..., Any] | None = None,
@@ -632,8 +825,11 @@ def compare_readers(
 ) -> CompareResult:
     """Run enabled PDF readers sequentially and write sidecars + a diff report.
 
+    Default: reuse current shadows, re-read only missing or stale reader/file
+    pairs, and serve the latest matching report when nothing changed.
     When `from_sidecars=True`, skip reader execution and re-flag existing Mill
     sidecars. Use this after changing compare rules.
+    When `force=True`, re-run every enabled reader even if shadows are current.
     When `llm=True`, run the opt-in local shortlist after flags are written.
     """
     readers_raw = (
@@ -643,6 +839,55 @@ def compare_readers(
         disable_raw if disable_raw is not None else ",".join(settings.readers_disable)
     )
     pdfs = _pdf_paths(settings, paths)
+    fingerprints = {
+        normalize_source(path): file_fingerprint(path) for path in pdfs
+    }
+    reuse_all = False
+    if not force and not from_sidecars:
+        reuse_all = True
+        for path in pdfs:
+            source = normalize_source(path)
+            sha256 = fingerprints[source][0]
+            enabled = enabled_readers_for_path(
+                path, readers_raw=readers_raw, disable_raw=disable_raw
+            )
+            if not enabled or any(
+                not sidecar_is_current(
+                    settings, reader.id, source, path, sha256=sha256
+                )
+                for reader in enabled
+            ):
+                reuse_all = False
+                break
+        if reuse_all:
+            served = _serve_existing_report(
+                pdfs=pdfs,
+                readers_raw=readers_raw,
+                disable_raw=disable_raw,
+                report_path=report_path,
+                llm=llm,
+            )
+            if served is not None:
+                served.structure_dir = structure_root(settings)
+                notify(
+                    on_status,
+                    on_progress,
+                    current=1,
+                    total=1,
+                    message=f"Compare reused existing report: {served.report_path.name}",
+                    stage="Compare",
+                )
+                return served
+            from_sidecars = True
+            notify(
+                on_status,
+                on_progress,
+                current=0,
+                total=1,
+                message="Compare sidecars current; reflagging without re-reading",
+                stage="Compare",
+            )
+
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     out = report_path or (RUNS_DIR / f"{stamp}-reader-diff.jsonl")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -666,6 +911,7 @@ def compare_readers(
         "readers_disable": disable_raw,
         "timeout_s": timeout_s,
         "from_sidecars": from_sidecars,
+        "force": force,
         "compare_rule": "stripped_words",
         "agree_prefer": PDF_READER_PREFERENCE[0],
         "allow_external_calls": settings.allow_external_calls,
@@ -682,6 +928,16 @@ def compare_readers(
     flagged_pages = 0
     agreed_files = 0
     active_reader = None
+    step = 0
+    total_steps = 0
+    for path in pdfs:
+        enabled_n = len(
+            enabled_readers_for_path(
+                path, readers_raw=readers_raw, disable_raw=disable_raw
+            )
+        )
+        total_steps += max(enabled_n, 1)
+    total_steps = max(total_steps, 1)
 
     for index, path in enumerate(pdfs, 1):
         source = normalize_source(path)
@@ -702,33 +958,56 @@ def compare_readers(
                     and sidecar_path(settings, reader.id, source).is_file()
                 ]
             for reader_id in reader_ids:
-                if on_status is not None:
-                    on_status(
-                        f"Reflag {index} of {len(pdfs)}: {path.name} [{reader_id}]"
-                    )
+                step += 1
+                notify(
+                    on_status,
+                    on_progress,
+                    current=step,
+                    total=total_steps,
+                    message=f"Reflag {index} of {len(pdfs)}: {path.name} [{reader_id}]",
+                    stage="Compare",
+                )
                 run = _load_sidecar_run(settings, reader_id, source)
                 runs.append(run)
                 rows.append(_metrics_row(source, run))
         else:
+            sha256, mtime, size = fingerprints[source]
             for reader in enabled:
+                step += 1
+                if not force and sidecar_is_current(
+                    settings, reader.id, source, path, sha256=sha256
+                ):
+                    notify(
+                        on_status,
+                        on_progress,
+                        current=step,
+                        total=total_steps,
+                        message=f"Reuse {index} of {len(pdfs)}: {path.name} [{reader.id}]",
+                        stage="Compare",
+                    )
+                    run = _load_sidecar_run(settings, reader.id, source)
+                    runs.append(run)
+                    rows.append(_metrics_row(source, run))
+                    continue
                 if active_reader is not None and active_reader is not reader:
                     _unload(active_reader)
                 active_reader = reader
-                if on_status is not None:
-                    on_status(
-                        f"Compare {index} of {len(pdfs)}: {path.name} [{reader.id}]"
-                    )
+                notify(
+                    on_status,
+                    on_progress,
+                    current=step,
+                    total=total_steps,
+                    message=f"Compare {index} of {len(pdfs)}: {path.name} [{reader.id}]",
+                    stage="Compare",
+                )
                 started = time.perf_counter()
                 run = ReaderRun(reader_id=reader.id, state="active")
                 try:
                     doc = _read_with_timeout(reader, path, timeout_s)
                     run.doc = doc
                     dest = sidecar_path(settings, reader.id, source)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    atomic_write_text(
-                        dest,
-                        json.dumps(document_to_dict(doc), ensure_ascii=False, indent=2)
-                        + "\n",
+                    _write_shadow_sidecar(
+                        dest, doc, sha256=sha256, mtime=mtime, size=size
                     )
                     run.sidecar = str(dest)
                 except ReaderTimeout as exc:
@@ -770,6 +1049,7 @@ def compare_readers(
             complete_fn=llm_complete,
             probe_fn=llm_probe,
             on_status=on_status,
+            on_progress=on_progress,
         )
         stamp_compare_report(out, shortlist)
         header["llm_shortlist"] = True

@@ -252,3 +252,75 @@ class ReviewFixTests(unittest.TestCase):
             )
             self.assertGreater(ingestor.run(), 0)
             self.assertEqual(ingestor.run(), 0)
+
+    def test_finalize_ingest_prunes_lancedb_versions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(_settings(Path(tmp)), ingest_batch_size=1)
+            settings.raw_docs_dir.mkdir(parents=True)
+            for i in range(6):
+                (settings.raw_docs_dir / f"doc{i}.txt").write_text(
+                    f"OSHA 29 CFR 1910.147 lockout tagout document {i}.",
+                    encoding="utf-8",
+                )
+            store = LanceStore(settings.lance_dir, settings.collection_name)
+            Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run(
+                rebuild=True
+            )
+            spans_tbl = store._open_table()
+            files_tbl = store._open_files()
+            needles_tbl = store._open_needles()
+            self.assertIsNotNone(spans_tbl)
+            assert spans_tbl is not None
+            self.assertEqual(len(spans_tbl.list_versions()), 1)
+            if files_tbl is not None:
+                self.assertEqual(len(files_tbl.list_versions()), 1)
+            if needles_tbl is not None:
+                self.assertEqual(len(needles_tbl.list_versions()), 1)
+            meta_tbl = store._open_meta()
+            if meta_tbl is not None:
+                self.assertEqual(len(meta_tbl.list_versions()), 1)
+
+    def test_batch_ingest_keeps_reader_loaded_across_files_and_unloads_once(self) -> None:
+        events: list[str] = []
+
+        class _ReusePdf:
+            extensions = frozenset({".pdf"})
+            id = "reusepdf"
+
+            def available(self) -> bool:
+                return True
+
+            def read(self, path: Path) -> MillDocument:
+                events.append(f"read:{path.name}")
+                return MillDocument(
+                    source=str(path.resolve()),
+                    reader_id=self.id,
+                    locator_type="page",
+                    items=(
+                        MillItem(
+                            kind="paragraph",
+                            text=f"Lockout energy isolation for {path.stem}.",
+                        ),
+                    ),
+                )
+
+            def unload(self) -> None:
+                events.append("unload")
+
+        register_reader(_ReusePdf())
+        self.addCleanup(unregister_reader, "reusepdf")
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(
+                _settings(Path(tmp)),
+                readers=("reusepdf",),
+                readers_disable=(),
+                pdf_reader_fallback="none",
+            )
+            settings.raw_docs_dir.mkdir(parents=True)
+            (settings.raw_docs_dir / "a.pdf").write_bytes(b"%PDF-1.4\n%a\n")
+            (settings.raw_docs_dir / "b.pdf").write_bytes(b"%PDF-1.4\n%b\n")
+            store = LanceStore(settings.lance_dir, settings.collection_name)
+            Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run(
+                rebuild=True
+            )
+        self.assertEqual(events, ["read:a.pdf", "read:b.pdf", "unload"])

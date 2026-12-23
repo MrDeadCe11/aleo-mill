@@ -37,7 +37,7 @@ print('chunks', ingest(load_settings()))
 
 ## Rebuild the corpus
 
-When the user says to rebuild or re-ingest, run this from the repo root. `rebuild=True` deletes the collection first, then embeds every PDF again.
+When the user says to rebuild or re-ingest, run this from the repo root. `rebuild=True` deletes the collection first, runs the all-reader PDF bakeoff when two or more readers are enabled, then embeds reviewed/default flour.
 
 ```bash
 uv run python -c "

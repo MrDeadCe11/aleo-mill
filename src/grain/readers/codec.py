@@ -34,15 +34,21 @@ def bbox_from_dict(raw: dict[str, Any] | None) -> BBox | None:
 
 
 def item_to_dict(item: MillItem) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "kind": item.kind,
         "text": item.text,
-        "headings": list(item.headings),
         "locator": item.locator,
-        "locator_type": item.locator_type,
-        "bbox": bbox_to_dict(item.bbox),
-        "prov": item.prov,
     }
+    if item.headings:
+        out["headings"] = list(item.headings)
+    if item.locator_type != "page":
+        out["locator_type"] = item.locator_type
+    box = bbox_to_dict(item.bbox)
+    if box is not None:
+        out["bbox"] = box
+    if item.prov is not None:
+        out["prov"] = item.prov
+    return out
 
 
 def item_from_dict(raw: dict[str, Any]) -> MillItem:

@@ -65,6 +65,18 @@ def to_span(hit: dict) -> dict[str, Any]:
     role = meta.get("role") or hit.get("role")
     if role:
         out["role"] = str(role)
+    if "expanded_text" in hit:
+        out["expanded_text"] = str(hit.get("expanded_text") or "")
+    if "expanded_ids" in hit:
+        raw_ids = hit.get("expanded_ids") or []
+        try:
+            out["expanded_ids"] = [str(item) for item in raw_ids if str(item)]
+        except TypeError:
+            out["expanded_ids"] = []
+    if "bbox" in hit:
+        out["bbox"] = hit.get("bbox")
+    else:
+        out["bbox"] = None
     return out
 
 

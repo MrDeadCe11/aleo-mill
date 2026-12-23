@@ -45,6 +45,8 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `grain/hygiene.py` | NFKC/ligature/de-hyphen, Unicode tokenize, layout roles, header/footer strip, path guards, diversity |
 | `grain/packs/` | `language/` + `context/` packs; `LANGUAGE_PACKS` (default `en`) / `CONTEXT_PACKS` (default `base`) |
 | `grain/spans.py` | Content-addressed `span_id`, `SpanRef` builders |
+| `grain/expand.py` | Query-time `resolve(..., expand=True)` section context, heading-bounded |
+| `grain/bbox.py` | On-demand `resolve()` page-local boxes from the active structure sidecar |
 | `grain/ingest.py` | Digester: walk corpus → **reader interface** → structure-aware chunk (window fallback) → manifest → batched embed → Layer-1 needles |
 | `grain/embeddings.py` | Local SentenceTransformer embedder (offline-first HF cache) |
 | `grain/store.py` | `SpanStore` protocol + `LanceStore` (vectors, FTS, files manifest, meta stamp, needles) |

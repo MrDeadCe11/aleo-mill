@@ -177,6 +177,8 @@ def items_from_page_boxes(
     boxes: list[Any],
     *,
     locator: int,
+    page_w: float | None = None,
+    page_h: float | None = None,
 ) -> list[MillItem]:
     items: list[MillItem] = []
     crumb: list[str] = []
@@ -208,6 +210,8 @@ def items_from_page_boxes(
                 float(raw_bbox[1]),
                 float(raw_bbox[2]),
                 float(raw_bbox[3]),
+                page_w=page_w,
+                page_h=page_h,
             )
         if kind == "heading":
             crumb = push_heading(crumb, snippet)

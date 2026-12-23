@@ -31,6 +31,7 @@ from grain.readers import (
 )
 from mill.config import load_settings, probe_chat, save_env_values
 from mill.pipeline import QueryResult
+from mill.progress import Progress
 from mill.runtime import Mill
 
 try:
@@ -149,7 +150,13 @@ def main() -> None:
         try:
             while True:
                 fn, args = ui_q.get_nowait()
-                fn(*args)  # type: ignore[operator]
+                try:
+                    fn(*args)  # type: ignore[operator]
+                except Exception as callback_exc:
+                    try:
+                        status_var.set(f"UI error: {callback_exc}")
+                    except Exception:
+                        pass
         except queue.Empty:
             pass
         try:
@@ -162,8 +169,11 @@ def main() -> None:
 
     status_var = tk.StringVar(value="Starting Mill…")
     ttk.Label(root, textvariable=status_var, anchor="w").pack(
-        fill="x", padx=10, pady=(0, 6)
+        fill="x", padx=10, pady=(0, 2)
     )
+    progress_bar = ttk.Progressbar(root, mode="determinate", maximum=100, value=0)
+    progress_bar.pack(fill="x", padx=10, pady=(0, 6))
+    progress_bar.pack_forget()
 
     mill_ref: dict[str, Mill | None] = {"mill": None}
     busy = False
@@ -411,6 +421,28 @@ def main() -> None:
     refresh_reader_toggles()
 
     # --- Helpers ---
+    def show_progress_bar() -> None:
+        if not progress_bar.winfo_ismapped():
+            progress_bar.pack(fill="x", padx=10, pady=(0, 6))
+
+    def hide_progress_bar() -> None:
+        progress_bar.stop()
+        progress_bar.configure(mode="determinate", value=0)
+        progress_bar.pack_forget()
+
+    def apply_progress(event: Progress) -> None:
+        show_progress_bar()
+        progress_bar.stop()
+        total = max(event.total, 1)
+        progress_bar.configure(mode="determinate", maximum=total, value=min(event.current, total))
+        status_var.set(event.label())
+
+    def start_progress(message: str) -> None:
+        show_progress_bar()
+        progress_bar.configure(mode="indeterminate", maximum=100, value=0)
+        progress_bar.start(12)
+        status_var.set(message)
+
     def set_inspector(text: str) -> None:
         inspector.configure(state="normal")
         inspector.delete("1.0", "end")
@@ -493,17 +525,26 @@ def main() -> None:
         def on_status(msg: str) -> None:
             ui(status_var.set, msg)
 
+        def on_progress(event: Progress) -> None:
+            ui(apply_progress, event)
+
+        ui(start_progress, "Starting Mill…")
         try:
             settings = load_settings()
             ui(populate_config_form, settings)
-            mill, report = open_mill(settings, warmup=True, on_status=on_status)
+            mill, report = open_mill(
+                settings, warmup=True, on_status=on_status, on_progress=on_progress
+            )
             assert report is not None
             cov_line = refresh_coverage_text(mill)
-        except Exception as exc:
+        except Exception as boot_exc:
+            err_msg = str(boot_exc)
+
             def _fail() -> None:
                 nonlocal busy
                 busy = False
-                status_var.set(f"Setup failed: {exc}")
+                hide_progress_bar()
+                status_var.set(f"Setup failed: {err_msg}")
                 save_btn.configure(state="normal")
             ui(_fail)
             return
@@ -513,6 +554,7 @@ def main() -> None:
             busy = False
             mill_ref["mill"] = mill
             coverage_var.set(cov_line)
+            hide_progress_bar()
             nonlocal ingest_after_boot
             should_ingest = ingest_after_boot
             ingest_after_boot = False
@@ -551,7 +593,7 @@ def main() -> None:
         if len(values) < 4:
             return
         span_id = str(values[3])
-        hit = mill.resolve_one(span_id)
+        hit = mill.resolve_one(span_id, include_bbox=False)
         if hit is None:
             set_inspector(f"Span {span_id} not found in index.")
             return
@@ -572,20 +614,25 @@ def main() -> None:
         for item in tree.get_children():
             tree.delete(item)
         set_inspector("Searching…")
+        start_progress("Searching…")
 
         def _worker() -> None:
             try:
                 res: QueryResult = mill.query(
                     q,
                     on_status=lambda m: ui(status_var.set, m),
+                    on_progress=lambda event: ui(apply_progress, event),
                 )
-            except Exception as exc:
+            except Exception as query_exc:
+                err_msg = str(query_exc)
+
                 def _err() -> None:
                     nonlocal busy
                     busy = False
                     set_controls(True)
-                    status_var.set(f"Query error: {exc}")
-                    set_inspector(f"Error: {exc}")
+                    hide_progress_bar()
+                    status_var.set(f"Query error: {err_msg}")
+                    set_inspector(f"Error: {err_msg}")
                 ui(_err)
                 return
 
@@ -593,6 +640,7 @@ def main() -> None:
                 nonlocal busy
                 busy = False
                 set_controls(True)
+                hide_progress_bar()
                 for span in res.spans:
                     tree.insert(
                         "",
@@ -628,6 +676,7 @@ def main() -> None:
         set_controls(False)
         use_llm = bool(llm_shortlist_var.get())
         status_var.set("Comparing readers…")
+        start_progress("Comparing readers…")
         compare_pane.set_busy_message(
             "Sequential compare running…"
             + (" LLM shortlist after flags." if use_llm else "")
@@ -636,19 +685,27 @@ def main() -> None:
         def _worker() -> None:
             from grain.compare import compare_readers
 
+            def _progress(event: Progress) -> None:
+                ui(apply_progress, event)
+                ui(compare_pane.set_busy_message, event.label())
+
             try:
                 result = compare_readers(
                     mill.settings,
                     on_status=lambda m: ui(status_var.set, m),
+                    on_progress=_progress,
                     llm=use_llm,
                 )
-            except Exception as exc:
+            except Exception as compare_exc:
+                err_msg = str(compare_exc)
+
                 def _err() -> None:
                     nonlocal busy
                     busy = False
                     set_controls(True)
-                    status_var.set(f"Compare error: {exc}")
-                    compare_pane.set_busy_message(f"Error: {exc}")
+                    hide_progress_bar()
+                    status_var.set(f"Compare error: {err_msg}")
+                    compare_pane.set_busy_message(f"Error: {err_msg}")
 
                 ui(_err)
                 return
@@ -657,6 +714,7 @@ def main() -> None:
                 nonlocal busy
                 busy = False
                 set_controls(True)
+                hide_progress_bar()
                 show_compare_report(result.report_path)
                 notebook.select(compare_tab)
                 extra = ""
@@ -690,24 +748,33 @@ def main() -> None:
         busy = True
         set_controls(False)
         status_var.set("LLM shortlist…")
+        start_progress("LLM shortlist…")
         compare_pane.set_busy_message("LLM shortlist running…")
 
         def _worker() -> None:
+            def _progress(event: Progress) -> None:
+                ui(apply_progress, event)
+                ui(compare_pane.set_busy_message, event.label())
+
             try:
                 result = shortlist_readers(
                     mill.settings,
                     load_diff_rows(report_path),
                     report_path=report_path,
                     on_status=lambda m: ui(status_var.set, m),
+                    on_progress=_progress,
                 )
                 stamp_compare_report(report_path, result)
-            except Exception as exc:
+            except Exception as shortlist_exc:
+                err_msg = str(shortlist_exc)
+
                 def _err() -> None:
                     nonlocal busy
                     busy = False
                     set_controls(True)
-                    status_var.set(f"Shortlist error: {exc}")
-                    compare_pane.set_busy_message(f"Error: {exc}")
+                    hide_progress_bar()
+                    status_var.set(f"Shortlist error: {err_msg}")
+                    compare_pane.set_busy_message(f"Error: {err_msg}")
 
                 ui(_err)
                 return
@@ -716,6 +783,7 @@ def main() -> None:
                 nonlocal busy
                 busy = False
                 set_controls(True)
+                hide_progress_bar()
                 show_compare_report(report_path)
                 notebook.select(compare_tab)
                 status_var.set(
@@ -734,7 +802,7 @@ def main() -> None:
             return
         if rebuild and not messagebox.askyesno(
             "Rebuild corpus",
-            "Delete the current index and re-embed every document under raw_docs_dir?",
+            "Delete the current index, run all enabled PDF readers, then re-embed reviewed/default flour?",
             parent=root,
         ):
             return
@@ -747,6 +815,7 @@ def main() -> None:
         else:
             msg = "Ingesting new documents…"
         set_inspector(msg)
+        start_progress(msg)
 
         def _worker() -> None:
             try:
@@ -754,17 +823,21 @@ def main() -> None:
                     rebuild=rebuild,
                     paths=paths,
                     on_status=lambda m: ui(status_var.set, m),
+                    on_progress=lambda event: ui(apply_progress, event),
                 )
                 cov = corpus_coverage_for(mill.settings, store=mill.store)
                 cov_line = refresh_coverage_text(mill)
                 summary = f"Wrote {written} chunks.\n\n{format_coverage(cov)}"
-            except Exception as exc:
+            except Exception as ingest_exc:
+                err_msg = str(ingest_exc)
+
                 def _err() -> None:
                     nonlocal busy
                     busy = False
                     set_controls(True)
-                    status_var.set(f"Ingest error: {exc}")
-                    set_inspector(f"Error: {exc}")
+                    hide_progress_bar()
+                    status_var.set(f"Ingest error: {err_msg}")
+                    set_inspector(f"Error: {err_msg}")
                 ui(_err)
                 return
 
@@ -772,6 +845,7 @@ def main() -> None:
                 nonlocal busy
                 busy = False
                 set_controls(True)
+                hide_progress_bar()
                 coverage_var.set(cov_line)
                 status_var.set(f"Ingest done ({written} chunks).")
                 set_inspector(summary)

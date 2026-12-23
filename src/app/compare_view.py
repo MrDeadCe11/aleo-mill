@@ -149,7 +149,7 @@ class CompareReviewPane:
 
         # Reader tabs inside the right-hand notebook
         self._reader_tabs: dict[str, scrolledtext.ScrolledText] = {}
-        self._sidecar_docs: dict[tuple[str, str], MillDocument | None] = {}
+        self._sidecar_docs: OrderedDict[tuple[str, str], MillDocument | None] = OrderedDict()
         self._resize_job: str | None = None
 
         self._build_ui()
@@ -897,10 +897,14 @@ class CompareReviewPane:
             err = str(m.get("error") or "")
             fallback = str(samples.get(rid) or "")
             cache_key = (rid, source)
-            if cache_key not in self._sidecar_docs:
+            if cache_key in self._sidecar_docs:
+                self._sidecar_docs.move_to_end(cache_key)
+            else:
                 self._sidecar_docs[cache_key] = load_sidecar_document(
                     settings, rid, source
                 )
+                while len(self._sidecar_docs) > 24:
+                    self._sidecar_docs.popitem(last=False)
             views[rid] = load_sidecar_view(
                 settings,
                 rid,

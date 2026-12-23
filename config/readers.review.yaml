@@ -25,9 +25,44 @@ files:
     - ok
     notes: docling provides the most comprehensive extraction with 454 pages of text,
       468 tables, and 627 headings, matching the page content well.
+  niosh/niosh-2016-161-portable-ladder-safety.pdf:
+    prefer: docling
+    tags:
+    - ok
+    notes: docling provides the most complete extraction with 39 pages of text, 27
+      tables, and 24 headings, matching the page count and content structure of the
+      source PDF.
   niosh/niosh-87-113-confined-spaces.pdf:
+    prefer: docling
+    tags:
+    - ok
+    notes: docling provides the most complete and readable extraction with 21 pages
+      of text, 41 headings, and 14 figures, matching the page content well.
     pages:
       5:
         prefer: marker
         tags:
         - ok
+  osha/osha2254-training-requirements.pdf:
+    prefer: marker
+  osha/osha3148-workplace-violence.pdf:
+    prefer: docling
+    tags:
+    - ok
+    notes: docling provides the most complete and readable text extraction with 58
+      pages with text, 201609 characters, 66 headings, and 22 tables, matching the
+      page content well.
+  osha/osha3170-safeguarding-equipment-amputations.pdf:
+    prefer: docling
+    tags:
+    - ok
+    notes: docling provides the most complete and readable extraction with 57 pages
+      with text, 184k characters, 147 headings, 4 tables, and 76 figures, matching
+      the page content well.
+  osha/osha3666-fall-prevention-training-guide.pdf:
+    prefer: docling
+    tags:
+    - ok
+    notes: docling provides the most complete and readable extraction with 22 pages
+      with text, 27340 characters, 53 headings, and 40 figures. The excerpt shows
+      the full table of contents and section headers which are well-preserved.

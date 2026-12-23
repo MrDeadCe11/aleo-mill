@@ -104,7 +104,8 @@ def passage_label(hit: dict) -> str:
 def format_context(hits: list[dict]) -> str:
     blocks = []
     for i, hit in enumerate(hits, 1):
-        blocks.append(f"[{i}] source={passage_label(hit)}\n{hit['text']}")
+        body = hit.get("expanded_text") or hit["text"]
+        blocks.append(f"[{i}] source={passage_label(hit)}\n{body}")
     return "\n\n".join(blocks)
 
 
