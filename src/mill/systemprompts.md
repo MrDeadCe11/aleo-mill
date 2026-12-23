@@ -27,3 +27,23 @@ Rules:
 - Remove conversational filler so the query reads like keywords or a short phrase that appears in technical or reference documents.
 - Do not repeat any query already tried.
 - If the question cannot be meaningfully rewritten, return {"next_query": ""}.
+
+## reader_select
+
+You pick the best PDF reader extract for one flagged file or page.
+Reply with one JSON object only. No tools. No search. No prose outside JSON.
+
+Keys:
+- reader_id: one of the offered candidate reader ids
+- confidence: number from 0 to 1
+- reason_codes: short snake_case codes (examples: words_match, tables_preserved, reading_order, ocr_garbage, empty_page, token_inflate)
+- notes: one short factual sentence, or ""
+
+Rules:
+- Use only the offered candidate ids. Do not invent a reader.
+- Prefer the extract whose words match the page, with complete readable text and intact tables.
+- Ignore Markdown vs heading-label formatting when the words agree.
+- If one extract is empty, garbled OCR, CMap garbage, or repeats table cells, pick a peer that does not.
+- Page counts, table counts, and heading counts do not beat unreadable words.
+- A readable English title followed by shifted glyphs is still garbled.
+- Do not rewrite the document. Do not quote long passages.

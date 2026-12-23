@@ -6,7 +6,7 @@ registered in `open_store()` without touching `ingest`, `retrieve`, or `Mill`.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -14,10 +14,10 @@ from typing import Any, Protocol
 import lancedb
 from lancedb.index import FTS
 
-from grain.needles import Needle
+from grain.needles.model import Needle
 from mill.config import ROOT, Settings
 
-_SELECT_COLUMNS = ["id", "text", "source", "page", "ordinal", "role"]
+_SELECT_COLUMNS = ["id", "text", "source", "page", "ordinal", "role", "headings"]
 _MANIFEST_COLUMNS = [
     "source",
     "sha256",
@@ -31,6 +31,7 @@ _MANIFEST_COLUMNS = [
     "error",
     "reader",
     "fallback_from",
+    "review_tags",
 ]
 _NEEDLE_COLUMNS = [
     "id",
@@ -53,15 +54,52 @@ def _manifest_select(tbl: lancedb.table.Table) -> list[str]:
 MANIFEST_STATUS_OK = "ok"
 MANIFEST_STATUS_FAILED = "failed"
 MANIFEST_STATUS_DUPLICATE = "duplicate"
+MANIFEST_STATUS_SKIPPED = "skipped"
 
 
 def _sql_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _span_schema(rows: Sequence[dict[str, Any]]):
+    import pyarrow as pa
+
+    dim = len(rows[0]["vector"]) if rows else 1
+    return pa.schema(
+        [
+            pa.field("id", pa.string()),
+            pa.field("text", pa.string()),
+            pa.field("source", pa.string()),
+            pa.field("page", pa.int64()),
+            pa.field("ordinal", pa.int64()),
+            pa.field("role", pa.string()),
+            pa.field("headings", pa.list_(pa.string())),
+            pa.field("vector", pa.list_(pa.float32(), dim)),
+        ]
+    )
+
+
 def _resolve_source_path(raw: str) -> Path:
     path = Path(raw)
     return path.resolve() if path.is_absolute() else (ROOT / path).resolve()
+
+
+def _normalize_headings(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        return [text] if text else []
+    try:
+        items = list(raw)
+    except TypeError:
+        return []
+    out: list[str] = []
+    for item in items:
+        text = str(item or "").strip()
+        if text:
+            out.append(text)
+    return out
 
 
 def _row_to_hit(
@@ -71,14 +109,17 @@ def _row_to_hit(
     cosine: float | None = None,
     bm25: float | None = None,
 ) -> dict[str, Any]:
+    headings = _normalize_headings(row.get("headings"))
     hit: dict[str, Any] = {
         "id": str(row["id"]),
         "text": str(row.get("text") or ""),
+        "headings": headings,
         "metadata": {
             "source": str(row.get("source") or ""),
             "page": int(row.get("page", 0)),
             "ordinal": int(row.get("ordinal", 0)),
             "role": str(row.get("role") or "body"),
+            "headings": headings,
         },
         "distance": distance,
     }
@@ -105,6 +146,7 @@ class FileManifest:
     error: str = ""
     reader: str = ""
     fallback_from: str = ""
+    review_tags: str = ""
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> FileManifest:
@@ -121,6 +163,7 @@ class FileManifest:
             error=str(row.get("error") or ""),
             reader=str(row.get("reader") or ""),
             fallback_from=str(row.get("fallback_from") or ""),
+            review_tags=str(row.get("review_tags") or ""),
         )
 
     def to_row(self) -> dict[str, Any]:
@@ -173,7 +216,7 @@ class SpanStore(Protocol):
 
     def clear_needles(self) -> None: ...
 
-    def iter_spans(self) -> Sequence[dict[str, Any]]: ...
+    def iter_spans(self) -> Iterable[dict[str, Any]]: ...
 
     def upsert(
         self,
@@ -200,6 +243,14 @@ class SpanStore(Protocol):
     def exact_search(self, token: str, *, limit: int = 50) -> list[dict[str, Any]]: ...
 
     def resolve(self, ids: Sequence[str]) -> list[dict[str, Any]]: ...
+
+    def spans_have_headings(self) -> bool: ...
+
+    def ensure_span_columns(self) -> None: ...
+
+    def update_span_headings(self, chunks: Sequence[dict[str, Any]]) -> None: ...
+
+    def index_needles_key(self) -> None: ...
 
     def finalize_ingest(self) -> None: ...
 
@@ -353,12 +404,31 @@ class LanceStore:
             return None
         return FileManifest.from_row(rows[0])
 
+    def _ensure_manifest_columns(self, tbl: lancedb.table.Table) -> lancedb.table.Table:
+        missing = [name for name in _MANIFEST_COLUMNS if name not in set(tbl.schema.names)]
+        if not missing:
+            return tbl
+        defaults = {
+            "chunk_count": "0",
+            "mtime": "0.0",
+            "size": "0",
+        }
+        transforms = {name: defaults.get(name, "''") for name in missing}
+        try:
+            tbl.add_columns(transforms)
+        except Exception:
+            return tbl
+        self._files = None
+        opened = self._open_files()
+        return opened if opened is not None else tbl
+
     def upsert_manifest(self, entry: FileManifest) -> None:
         row = entry.to_row()
         tbl = self._open_files()
         if tbl is None:
             self._files = self._connect().create_table(self.files_table_name, data=[row])
             return
+        tbl = self._ensure_manifest_columns(tbl)
         names = set(tbl.schema.names)
         row = {k: v for k, v in row.items() if k in names}
         (
@@ -475,8 +545,10 @@ class LanceStore:
         written = self._merge_insert_rows(
             "_needles", self.needles_table_name, "id", rows
         )
-        self._maybe_index_needles_key()
         return written
+
+    def index_needles_key(self) -> None:
+        self._maybe_index_needles_key()
 
     def _maybe_index_needles_key(self) -> None:
         """Best-effort BTree index on needles.key (ignore if unsupported)."""
@@ -557,15 +629,20 @@ class LanceStore:
             self._connect().drop_table(self.needles_table_name)
         self._needles = None
 
-    def iter_spans(self) -> list[dict[str, Any]]:
-        """All span rows needed for needle discover/apply (no vectors)."""
+    def iter_spans(self) -> Iterable[dict[str, Any]]:
+        """Yield span rows needed for needle discover/apply (no vectors)."""
         tbl = self._open_table()
         if tbl is None or tbl.count_rows() == 0:
-            return []
-        cols = [c for c in ("id", "text", "source", "page", "ordinal", "role") if c in set(tbl.schema.names)]
+            return
+        cols = [
+            c
+            for c in ("id", "text", "source", "page", "ordinal", "role", "headings")
+            if c in set(tbl.schema.names)
+        ]
         if "id" not in cols or "text" not in cols:
-            return []
-        return tbl.search().select(cols).to_list()
+            return
+        for batch in tbl.search().select(cols).to_batches():
+            yield from batch.to_pylist()
 
     def upsert(
         self,
@@ -582,20 +659,25 @@ class LanceStore:
                 "page": int(chunk["page_number"]),
                 "ordinal": int(chunk["ordinal"]),
                 "role": str(chunk.get("role") or "body"),
+                "headings": _normalize_headings(chunk.get("headings")),
                 "vector": [float(x) for x in vec],
             }
             for chunk, vec in zip(chunks, vectors)
         ]
         tbl = self._open_table()
         if tbl is None:
-            self._table = self._connect().create_table(self.table_name, data=rows)
+            self._table = self._connect().create_table(
+                self.table_name, data=rows, schema=_span_schema(rows)
+            )
             self._fts_ready = False
         else:
-            # Older indexes may lack `role`; drop it so merge_insert still works.
+            tbl = self._ensure_span_columns(tbl)
             schema_names = set(tbl.schema.names)
-            if "role" not in schema_names:
-                for row in rows:
-                    row.pop("role", None)
+            # Older indexes may lack `role` / `headings`; drop them so merge_insert still works.
+            for optional in ("role", "headings"):
+                if optional not in schema_names:
+                    for row in rows:
+                        row.pop(optional, None)
             (
                 tbl.merge_insert("id")
                 .when_matched_update_all()
@@ -603,6 +685,58 @@ class LanceStore:
                 .execute(rows)
             )
         return len(rows)
+
+    def spans_have_headings(self) -> bool:
+        tbl = self._open_table()
+        if tbl is None:
+            return True
+        return "headings" in set(tbl.schema.names)
+
+    def ensure_span_columns(self) -> None:
+        tbl = self._open_table()
+        if tbl is not None:
+            self._ensure_span_columns(tbl)
+
+    def update_span_headings(self, chunks: Sequence[dict[str, Any]]) -> None:
+        tbl = self._open_table()
+        if tbl is None or not chunks:
+            return
+        tbl = self._ensure_span_columns(tbl)
+        if "headings" not in set(tbl.schema.names):
+            return
+        grouped: dict[tuple[str, ...], list[str]] = {}
+        for chunk in chunks:
+            cid = str(chunk.get("id") or "")
+            if not cid:
+                continue
+            key = tuple(_normalize_headings(chunk.get("headings")))
+            grouped.setdefault(key, []).append(cid)
+        for headings, ids in grouped.items():
+            unique = list(dict.fromkeys(ids))
+            for start in range(0, len(unique), _IN_BATCH_SIZE):
+                batch = unique[start : start + _IN_BATCH_SIZE]
+                quoted = ", ".join(_sql_quote(cid) for cid in batch)
+                tbl.update(
+                    where=f"id IN ({quoted})",
+                    values={"headings": list(headings)},
+                )
+
+    def _ensure_span_columns(self, tbl: lancedb.table.Table) -> lancedb.table.Table:
+        names = set(tbl.schema.names)
+        transforms: dict[str, str] = {}
+        if "role" not in names:
+            transforms["role"] = "'body'"
+        if "headings" not in names:
+            transforms["headings"] = "CAST([] AS list<string>)"
+        if not transforms:
+            return tbl
+        try:
+            tbl.add_columns(transforms)
+        except Exception:
+            return tbl
+        self._table = None
+        opened = self._open_table()
+        return opened if opened is not None else tbl
 
     def delete_ids(self, ids: Sequence[str]) -> None:
         tbl = self._open_table()
@@ -617,13 +751,18 @@ class LanceStore:
         self.delete_needles_for_ids(unique)
 
     def delete_source(self, source: str) -> None:
+        from grain.structure import delete_sidecars_for_source
+
         tbl = self._open_table()
         if tbl is not None:
             tbl.delete(f"source = {_sql_quote(source)}")
         self.delete_manifest(source)
         self.delete_needles_for_source(source)
+        delete_sidecars_for_source(self.path, source)
 
     def rebuild(self) -> None:
+        from grain.structure import delete_active_sidecars
+
         db = self._connect()
         names = self._table_names()
         if self.table_name in names:
@@ -639,17 +778,26 @@ class LanceStore:
         self._meta = None
         self._needles = None
         self._fts_ready = False
+        delete_active_sidecars(self.path)
 
     def finalize_ingest(self) -> None:
         tbl = self._open_table()
-        if tbl is None or tbl.count_rows() == 0:
-            return
-        tbl.create_index(
-            "text",
-            config=FTS(with_position=True, lower_case=True, remove_stop_words=True),
-            replace=True,
-        )
-        self._fts_ready = True
+        if tbl is not None and tbl.count_rows() > 0:
+            tbl.create_index(
+                "text",
+                config=FTS(with_position=True, lower_case=True, remove_stop_words=True),
+                replace=True,
+            )
+            self._fts_ready = True
+            try:
+                tbl.optimize()
+            except Exception:
+                try:
+                    tbl.compact_files()
+                except Exception:
+                    pass
+            self._table = None
+        self._maybe_index_needles_key()
 
     def _ensure_fts(self, tbl: lancedb.table.Table) -> None:
         if self._fts_ready:

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,16 +22,28 @@ from grain.needles import load_needle_policy, needles_for_chunk_dicts
 from grain.readers import (
     SUPPORTED_EXTENSIONS,
     mill_document_to_pages,
+    pages_to_document,
     read_document,
     read_epub,
     read_mill_document,
     read_pdf,
 )
+from grain.readers.base import MillDocument, MillItem
 from grain.spans import normalize_source, span_id
+from grain.structure import (
+    active_sidecar_path,
+    delete_sidecars_for_source,
+    drop_orphan_active_sidecars,
+    drop_stale_write_temps,
+    sidecar_page_prefers,
+    structure_root,
+    write_active_sidecar,
+)
 from grain.store import (
     MANIFEST_STATUS_DUPLICATE,
     MANIFEST_STATUS_FAILED,
     MANIFEST_STATUS_OK,
+    MANIFEST_STATUS_SKIPPED,
     FileManifest,
     SpanStore,
     open_store,
@@ -100,6 +113,7 @@ class CorpusCoverage:
     extra: list[Path]
     failed: list[Path]
     duplicates: list[Path]
+    skipped: list[Path] = field(default_factory=list)
 
 
 def corpus_coverage(
@@ -118,11 +132,13 @@ def corpus_coverage(
             extra=[],
             failed=[],
             duplicates=[],
+            skipped=[],
         )
 
     ok: set[Path] = set()
     failed: set[Path] = set()
     duplicates: set[Path] = set()
+    skipped: set[Path] = set()
     known: set[Path] = set()
     for entry in store.list_manifest():
         path = Path(entry.source).resolve()
@@ -133,6 +149,8 @@ def corpus_coverage(
             failed.add(path)
         elif entry.status == MANIFEST_STATUS_DUPLICATE:
             duplicates.add(path)
+        elif entry.status == MANIFEST_STATUS_SKIPPED:
+            skipped.add(path)
 
     # Indexes written before the files table: fall back to span sources.
     if not known:
@@ -143,10 +161,11 @@ def corpus_coverage(
     return CorpusCoverage(
         corpus=corpus,
         ingested=sorted(corpus_set & covered),
-        missing=sorted(corpus_set - covered - failed),
+        missing=sorted(corpus_set - covered - failed - skipped),
         extra=sorted(known - corpus_set),
         failed=sorted(corpus_set & failed),
         duplicates=sorted(corpus_set & duplicates),
+        skipped=sorted(corpus_set & skipped),
     )
 
 
@@ -168,6 +187,10 @@ def format_coverage(coverage: CorpusCoverage) -> str:
         lines.append(f"{len(coverage.missing)} have not been ingested.")
     else:
         lines.append("Every corpus file has at least one stored chunk or duplicate marker.")
+    skipped = getattr(coverage, "skipped", ())
+    if skipped:
+        lines.append(f"{len(skipped)} human-skipped (skip_index):")
+        lines.extend(f"- {_display_path(path)}" for path in skipped[:12])
     if coverage.failed:
         lines.append(f"{len(coverage.failed)} failed:")
         lines.extend(f"- {_display_path(path)}" for path in coverage.failed[:12])
@@ -199,6 +222,201 @@ def file_fingerprint(path: Path) -> tuple[str, float, int]:
     return digest.hexdigest(), float(stat.st_mtime), int(stat.st_size)
 
 
+_STRUCTURE_KINDS = frozenset({"heading", "table", "list", "figure", "footnote"})
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$")
+
+
+def has_usable_structure(items: Sequence[MillItem] | None) -> bool:
+    """True when the reader emitted headings or typed items, not flat page text."""
+    if not items:
+        return False
+    for item in items:
+        if item.kind in _STRUCTURE_KINDS:
+            return True
+        if any(str(h).strip() for h in item.headings):
+            return True
+    return False
+
+
+def _item_text(item: MillItem) -> str:
+    return normalize_text(str(item.text or "")).strip()
+
+
+def _strip_running_from_item(item: MillItem, noise: set[str]) -> MillItem | None:
+    """Drop running-header lines from an item. None means the item was only noise."""
+    if not noise:
+        return item
+    kept = [
+        line
+        for line in str(item.text or "").splitlines()
+        if line.strip() and line.strip() not in noise
+    ]
+    body = "\n".join(kept).strip()
+    if not body:
+        return None
+    if body == str(item.text or "").strip():
+        return item
+    return replace(item, text=body)
+
+
+def page_structure_items(
+    items: Sequence[MillItem] | None,
+    page: int,
+    content: str,
+    stripped_running: Sequence[str] | None = None,
+) -> list[MillItem]:
+    """Items on `page` whose text still appears after running-header strip."""
+    if not items:
+        return []
+    haystack = normalize_text(content)
+    noise = {str(line).strip() for line in (stripped_running or ()) if str(line).strip()}
+    kept: list[MillItem] = []
+    for item in items:
+        if int(item.locator) != int(page):
+            continue
+        cleaned = _strip_running_from_item(item, noise)
+        if cleaned is None:
+            continue
+        body = _item_text(cleaned)
+        if not body:
+            continue
+        needle = body.splitlines()[0].strip()
+        if (needle and needle in haystack) or body in haystack:
+            kept.append(cleaned)
+    return kept
+
+
+def split_text_windows(text: str, size: int, overlap: int) -> list[str]:
+    """Hard-split one oversized string on newline/space, then character windows."""
+    body = (text or "").strip()
+    if not body:
+        return []
+    if size <= 0 or len(body) <= size:
+        return [body]
+    overlap = max(0, min(overlap, size - 1)) if size > 1 else 0
+    chunks: list[str] = []
+    start = 0
+    n = len(body)
+    while start < n:
+        end = min(n, start + size)
+        if end < n:
+            cut = body.rfind("\n", start + 1, end)
+            if cut <= start:
+                cut = body.rfind(" ", start + 1, end)
+            if cut > start:
+                end = cut
+        piece = body[start:end].strip()
+        if piece:
+            chunks.append(piece)
+        if end >= n:
+            break
+        nxt = end - overlap if overlap else end
+        start = nxt if nxt > start else end
+        while start < n and body[start].isspace():
+            start += 1
+    return chunks or [body]
+
+
+def _pack_table_rows(prefix: str, rows: Sequence[str], size: int) -> list[str]:
+    if not rows:
+        return [prefix] if prefix else []
+    chunks: list[str] = []
+    current = [prefix] if prefix else []
+    length = len(prefix)
+    for row in rows:
+        extra = len(row) + (1 if current else 0)
+        if current and length + extra > size and (len(current) > (1 if prefix else 0)):
+            chunks.append("\n".join(current))
+            current = [prefix, row] if prefix else [row]
+            length = (len(prefix) + 1 + len(row)) if prefix else len(row)
+            continue
+        current.append(row)
+        length += extra
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
+
+def split_table_chunks(text: str, size: int) -> list[str]:
+    """Split a table, repeating the header on each chunk when one is present."""
+    body = (text or "").strip()
+    if not body:
+        return []
+    if size <= 0 or len(body) <= size:
+        return [body]
+    lines = [line for line in body.splitlines() if line.strip()]
+    if len(lines) >= 3 and _TABLE_SEP_RE.match(lines[1]):
+        return _pack_table_rows(f"{lines[0]}\n{lines[1]}", lines[2:], size)
+    if len(lines) >= 2 and "|" in lines[0]:
+        return _pack_table_rows(lines[0], lines[1:], size)
+    return split_text_windows(body, size, 0)
+
+
+def pack_structure_items(
+    items: Sequence[MillItem],
+    size: int,
+) -> list[tuple[str, list[str]]]:
+    """Pack items on heading/item/table boundaries. Oversized items window-split."""
+    packed: list[tuple[str, list[str]]] = []
+    current: list[str] = []
+    current_headings: tuple[str, ...] | None = None
+    length = 0
+
+    def flush() -> None:
+        nonlocal current, current_headings, length
+        if not current:
+            return
+        crumb = [str(h).strip() for h in (current_headings or ()) if str(h).strip()]
+        packed.append(("\n\n".join(current), crumb))
+        current = []
+        current_headings = None
+        length = 0
+
+    def split_oversized(text: str, headings: tuple[str, ...], *, table: bool) -> None:
+        nonlocal current, current_headings, length
+        prefix = ""
+        if current and current_headings == headings:
+            prefix = "\n\n".join(current)
+            current = []
+            current_headings = None
+            length = 0
+        else:
+            flush()
+        pieces = split_table_chunks(text, size) if table else pack_blocks(
+            [block.strip() for block in text.split("\n\n") if block.strip()] or [text],
+            size,
+            0,
+        )
+        if prefix and pieces:
+            pieces = [f"{prefix}\n\n{pieces[0]}", *pieces[1:]]
+        crumb = [str(h).strip() for h in headings if str(h).strip()]
+        for piece in pieces:
+            packed.append((piece, crumb))
+
+    for item in items:
+        text = _item_text(item)
+        if not text:
+            continue
+        headings = tuple(str(h).strip() for h in item.headings if str(h).strip())
+        if item.kind == "heading" and current:
+            flush()
+        if item.kind == "table" and size > 0 and len(text) > size:
+            split_oversized(text, headings, table=True)
+            continue
+        if size > 0 and len(text) > size:
+            split_oversized(text, headings, table=False)
+            continue
+        extra = len(text) + (2 if current else 0)
+        heading_break = current_headings is not None and headings != current_headings
+        if current and (heading_break or (size > 0 and length + extra > size)):
+            flush()
+        current.append(text)
+        current_headings = headings
+        length += extra
+    flush()
+    return packed
+
+
 def pack_blocks(blocks: list[str], size: int, overlap: int) -> list[str]:
     """Join blank-line blocks up to `size` characters, repeating `overlap` at each boundary."""
     if not blocks:
@@ -222,7 +440,11 @@ def pack_blocks(blocks: list[str], size: int, overlap: int) -> list[str]:
         if not chosen:
             chosen = [blocks[start]]
             end = start + 1
-        chunks.append("\n\n".join(chosen))
+        joined = "\n\n".join(chosen)
+        if len(chosen) == 1 and len(joined) > size:
+            chunks.extend(split_text_windows(joined, size, overlap))
+        else:
+            chunks.append(joined)
         if end >= len(blocks):
             break
         back = end
@@ -234,16 +456,60 @@ def pack_blocks(blocks: list[str], size: int, overlap: int) -> list[str]:
     return chunks
 
 
+def headings_for_chunk(
+    chunk: str,
+    items: Sequence[MillItem] | None,
+    page: int,
+) -> list[str]:
+    """Breadcrumb for a chunk from the first overlapping Mill item on `page`.
+
+    Thin-structure items carry empty headings. Do not invent a crumb.
+    """
+    if not items:
+        return []
+    page_items = [
+        item
+        for item in items
+        if int(item.locator) == int(page) and str(item.text or "").strip()
+    ]
+    if not page_items:
+        return []
+    haystack = normalize_text(chunk)
+    for item in page_items:
+        body = normalize_text(str(item.text or "")).strip()
+        if not body:
+            continue
+        needle = body.splitlines()[0].strip()
+        if (needle and needle in haystack) or body in haystack:
+            return [str(h).strip() for h in item.headings if str(h).strip()]
+    return []
+
+
 def missing_lines(content: str, chunks: list[str]) -> list[str]:
-    """Non-empty page lines that no chunk carries in full."""
+    """Non-empty page lines that no chunk carries, allowing oversized-line splits."""
     have: set[str] = set()
+    blob = " ".join(" ".join(chunk.split()) for chunk in chunks)
     for chunk in chunks:
         have.update(line.strip() for line in chunk.splitlines() if line.strip())
-    return [
-        line.strip()
-        for line in content.splitlines()
-        if line.strip() and line.strip() not in have
-    ]
+    missing: list[str] = []
+    for line in content.splitlines():
+        text = line.strip()
+        if not text or text in have:
+            continue
+        tokens = text.split()
+        blob_tokens = blob.split()
+        cursor = 0
+        covered = bool(tokens)
+        for token in tokens:
+            try:
+                cursor = blob_tokens.index(token, cursor) + 1
+            except ValueError:
+                covered = False
+                break
+        if covered:
+            continue
+        missing.append(text)
+    return missing
 
 
 def _display_path(path: Path) -> str:
@@ -277,13 +543,42 @@ class Ingestor:
         )
         self._needle_policy = None
 
-    def chunk_page(self, page: dict) -> list[dict] | None:
-        """Pack the page into windows. None means a line never landed in a chunk."""
+    def chunk_page(
+        self,
+        page: dict,
+        items: Sequence[MillItem] | None = None,
+        *,
+        structured: bool = False,
+    ) -> list[dict] | None:
+        """Pack heading/item/table bounds, or char windows. None if a line is missing."""
         content = normalize_text(str(page.get("content") or ""))
-        blocks = [block.strip() for block in content.split("\n\n") if block.strip()]
-        texts = pack_blocks(
-            blocks, self.settings.chunk_size, self.settings.chunk_overlap
+        page_number = int(page["page_number"])
+        structured_items = (
+            page_structure_items(
+                items,
+                page_number,
+                content,
+                stripped_running=page.get("stripped_running") or (),
+            )
+            if structured
+            else []
         )
+        packed_headings: list[list[str]] | None = None
+        if structured and structured_items:
+            packed = pack_structure_items(structured_items, self.settings.chunk_size)
+            texts = [text for text, _crumb in packed]
+            packed_headings = [crumb for _text, crumb in packed]
+            if missing_lines(content, texts):
+                packed_headings = None
+                texts = []
+        else:
+            texts = []
+        if not texts:
+            blocks = [block.strip() for block in content.split("\n\n") if block.strip()]
+            texts = pack_blocks(
+                blocks, self.settings.chunk_size, self.settings.chunk_overlap
+            )
+            packed_headings = None
         missing = missing_lines(content, texts)
         if missing:
             label = _display_path(Path(page["path"]))
@@ -295,17 +590,28 @@ class Ingestor:
                 print(f"  {line}")
             return None
         source = normalize_source(page["path"])
-        return [
-            {
-                "path": source,
-                "page_number": page["page_number"],
-                "ordinal": ordinal,
-                "chunk": text,
-                "role": infer_role(text),
-                "id": span_id(source, page["page_number"], ordinal, text),
-            }
-            for ordinal, text in enumerate(texts)
-        ]
+        rows: list[dict] = []
+        for ordinal, text in enumerate(texts):
+            if packed_headings is not None:
+                crumb = packed_headings[ordinal]
+            else:
+                crumb = headings_for_chunk(
+                    text,
+                    structured_items or items,
+                    page_number,
+                )
+            rows.append(
+                {
+                    "path": source,
+                    "page_number": page_number,
+                    "ordinal": ordinal,
+                    "chunk": text,
+                    "role": infer_role(text),
+                    "headings": crumb,
+                    "id": span_id(source, page_number, ordinal, text),
+                }
+            )
+        return rows
 
     def upsert(self, chunks: list[dict]) -> int:
         """Embed and write chunks in fixed batches. Skip ids already present (dedup)."""
@@ -406,6 +712,7 @@ class Ingestor:
         doc_date: str = "",
         reader: str = "",
         fallback_from: str = "",
+        review_tags: str = "",
     ) -> None:
         self.store.upsert_manifest(
             FileManifest(
@@ -421,7 +728,33 @@ class Ingestor:
                 error=error,
                 reader=reader,
                 fallback_from=fallback_from,
+                review_tags=review_tags,
             )
+        )
+
+    def _drop_sidecars(self, source: str) -> None:
+        delete_sidecars_for_source(self.settings.lance_dir, source)
+
+    def _write_source_sidecar(
+        self,
+        doc: MillDocument,
+        file_review,
+    ) -> None:
+        prefer = file_review.prefer if file_review is not None else ""
+        tags = file_review.tags if file_review is not None else ()
+        notes = file_review.notes if file_review is not None else ""
+        page_prefers = (
+            {p: d.prefer for p, d in file_review.pages.items() if d.prefer}
+            if file_review is not None
+            else {}
+        )
+        write_active_sidecar(
+            self.settings,
+            doc,
+            review_prefer=prefer,
+            review_tags=tags,
+            review_notes=notes,
+            page_prefers=page_prefers,
         )
 
     def _mark_failed(
@@ -438,6 +771,7 @@ class Ingestor:
     ) -> None:
         print(f"skip {label}: {error}")
         self._clear_source_content(source)
+        self._drop_sidecars(source)
         self._write_manifest(
             source=source,
             sha256=sha256,
@@ -454,12 +788,23 @@ class Ingestor:
         rebuild: bool = False,
         on_status: Callable[[str], None] | None = None,
     ) -> int:
+        from grain.readers.review import file_review_for, load_review, review_path
+
         files = corpus_files(self.settings.raw_docs_dir, self.paths)
+        drop_stale_write_temps(structure_root(self.settings))
         self._needle_policy = None
+        review = load_review(review_path(self.settings))
         if rebuild:
             self.store.rebuild()
         else:
             self._require_matching_stamp()
+        need_heading_backfill = False
+        checker = getattr(self.store, "spans_have_headings", None)
+        if callable(checker) and self.store.count() > 0:
+            need_heading_backfill = not bool(checker())
+            ensurer = getattr(self.store, "ensure_span_columns", None)
+            if need_heading_backfill and callable(ensurer):
+                ensurer()
         written = 0
         for index, file in enumerate(files, 1):
             if on_status is not None:
@@ -468,6 +813,7 @@ class Ingestor:
             try:
                 sha256, mtime, size = file_fingerprint(file)
             except Exception as exc:
+                self._drop_sidecars(source)
                 self._mark_failed(
                     source=source,
                     sha256="",
@@ -477,6 +823,35 @@ class Ingestor:
                     label=str(file),
                 )
                 continue
+
+            file_review = file_review_for(
+                review,
+                source,
+                raw_docs_dir=self.settings.raw_docs_dir,
+            )
+            review_tags = (
+                ",".join(file_review.tags) if file_review is not None else ""
+            )
+            if file_review is not None and file_review.skip_index:
+                self._clear_source_content(source)
+                self._drop_sidecars(source)
+                self._write_manifest(
+                    source=source,
+                    sha256=sha256,
+                    mtime=mtime,
+                    size=size,
+                    status=MANIFEST_STATUS_SKIPPED,
+                    error=file_review.notes or "skip_index",
+                    review_tags=review_tags,
+                )
+                continue
+
+            preferred_reader = file_review.prefer if file_review is not None else ""
+            page_prefers = (
+                {p: d.prefer for p, d in file_review.pages.items() if d.prefer}
+                if file_review is not None
+                else {}
+            )
 
             max_bytes = int(getattr(self.settings, "ingest_max_file_bytes", 0) or 0)
             if max_bytes > 0 and size > max_bytes:
@@ -491,13 +866,34 @@ class Ingestor:
                 continue
 
             existing = self.store.get_manifest(source)
-            # Skip unchanged ok / still-valid duplicates. Failed rows always retry.
+            # Skip unchanged ok / still-valid duplicates. Failed/skipped or newly preferred rows retry.
+            prefer_matches = (
+                not preferred_reader or (existing is not None and existing.reader == preferred_reader)
+            )
+            sidecar_ready = active_sidecar_path(self.settings, source).is_file()
+            headings_ready = not need_heading_backfill
+            stored_prefers = {
+                str(k): str(v).strip().lower()
+                for k, v in sidecar_page_prefers(self.settings, source).items()
+            }
+            current_prefers = {
+                str(k): str(v).strip().lower()
+                for k, v in page_prefers.items()
+                if str(v).strip()
+            }
+            page_prefers_match = stored_prefers == current_prefers
             if (
                 existing is not None
                 and existing.sha256 == sha256
                 and existing.stamp == self._stamp
+                and prefer_matches
+                and page_prefers_match
             ):
-                if existing.status == MANIFEST_STATUS_OK:
+                if (
+                    existing.status == MANIFEST_STATUS_OK
+                    and sidecar_ready
+                    and headings_ready
+                ):
                     continue
                 if existing.status == MANIFEST_STATUS_DUPLICATE and self._duplicate_still_valid(
                     existing, sha256
@@ -507,6 +903,7 @@ class Ingestor:
             canonical = self.store.find_manifest_by_sha256(sha256)
             if canonical is not None and canonical.source != source:
                 self._clear_source_content(source)
+                self._drop_sidecars(source)
                 self._write_manifest(
                     source=source,
                     sha256=sha256,
@@ -520,6 +917,7 @@ class Ingestor:
 
             reader_id = ""
             fallback_from = ""
+            doc: MillDocument | None = None
             try:
                 if self.reader is read_document:
                     def _on_reader(rid: str, *, _index=index, _name=file.name) -> None:
@@ -533,6 +931,8 @@ class Ingestor:
                         readers_raw=",".join(self.settings.readers),
                         disable_raw=",".join(self.settings.readers_disable),
                         fallback=self.settings.pdf_reader_fallback,
+                        prefer=preferred_reader or None,
+                        page_prefers=page_prefers or None,
                         on_reader=_on_reader,
                     )
                     pages = mill_document_to_pages(doc)
@@ -549,6 +949,12 @@ class Ingestor:
                         )
                 else:
                     pages = self.reader(Path(source))
+                    reader_id = "custom"
+                    doc = pages_to_document(
+                        source,
+                        pages,
+                        reader_id=reader_id,
+                    )
             except Exception as exc:
                 self._mark_failed(
                     source=source,
@@ -565,10 +971,15 @@ class Ingestor:
             pages = strip_running_headers_footers(pages)
             packaged: list[dict] = []
             packaging_failed = False
+            structured = has_usable_structure(doc.items if doc is not None else None)
             for page in pages:
                 if not str(page.get("content") or "").strip():
                     continue
-                chunks = self.chunk_page(page)
+                chunks = self.chunk_page(
+                    page,
+                    items=doc.items if doc is not None else None,
+                    structured=structured,
+                )
                 if chunks is None:
                     packaging_failed = True
                     packaged = []
@@ -589,6 +1000,11 @@ class Ingestor:
 
             try:
                 wrote = self.sync_file(packaged) if packaged else 0
+                checker = getattr(self.store, "spans_have_headings", None)
+                if packaged and callable(checker) and not bool(checker()):
+                    updater = getattr(self.store, "update_span_headings", None)
+                    if callable(updater):
+                        updater(packaged)
                 if not packaged:
                     self._clear_source_content(source)
                 written += wrote
@@ -605,6 +1021,33 @@ class Ingestor:
                 )
                 continue
 
+            if doc is None:
+                self._mark_failed(
+                    source=source,
+                    sha256=sha256,
+                    mtime=mtime,
+                    size=size,
+                    error="missing Mill document for sidecar",
+                    label=str(file),
+                    reader=reader_id,
+                    fallback_from=fallback_from,
+                )
+                continue
+            try:
+                self._write_source_sidecar(doc, file_review)
+            except Exception as exc:
+                self._mark_failed(
+                    source=source,
+                    sha256=sha256,
+                    mtime=mtime,
+                    size=size,
+                    error=f"sidecar: {exc}",
+                    label=str(file),
+                    reader=reader_id,
+                    fallback_from=fallback_from,
+                )
+                continue
+
             self._write_manifest(
                 source=source,
                 sha256=sha256,
@@ -615,7 +1058,14 @@ class Ingestor:
                 doc_date=datetime.fromtimestamp(mtime, tz=timezone.utc).date().isoformat(),
                 reader=reader_id,
                 fallback_from=fallback_from,
+                review_tags=review_tags,
             )
+        if not self.paths and files:
+            coverage = corpus_coverage(self.settings.raw_docs_dir, store=self.store)
+            for extra in coverage.extra:
+                self.store.delete_source(normalize_source(extra))
+            drop_orphan_active_sidecars(self.settings, coverage.corpus)
+            drop_stale_write_temps(structure_root(self.settings), max_age_s=0)
         self.store.finalize_ingest()
         self.store.write_stamp(self._stamp)
         return written

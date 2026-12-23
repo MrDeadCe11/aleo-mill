@@ -8,7 +8,8 @@
   aleo-mill retrieve "…" [--k N] [--full] [--json]
   aleo-mill resolve ID [ID…] [--json]
   aleo-mill readers
-  aleo-mill compare-readers [--readers IDS] [--timeout SEC]
+  aleo-mill compare-readers [--readers IDS] [--timeout SEC] [--from-sidecars] [--llm]
+  aleo-mill review status|list|shortlist|set|clear
   aleo-mill gui
 """
 
@@ -24,7 +25,7 @@ import typer
 from app.lifecycle import open_mill
 from grain.ingest import corpus_coverage_for, format_coverage
 from grain.retrieve import format_context, passage_label
-from grain.spans import hits_to_span_refs, to_span_ref
+from grain.spans import hits_to_span_refs, to_span, to_span_ref
 from mill.config import load_settings, parse_llm_stages, probe_chat
 
 app = typer.Typer(
@@ -125,9 +126,20 @@ def compare_readers_cmd(
         "--out",
         help="Diff JSONL path (default: data/runs/YYYYMMDD-HHMMSS-reader-diff.jsonl).",
     ),
+    from_sidecars: bool = typer.Option(
+        False,
+        "--from-sidecars",
+        help="Reflag existing Mill sidecars without re-running readers.",
+    ),
+    llm: bool = typer.Option(
+        False,
+        "--llm",
+        help="Opt-in local LLM shortlist for flagged diffs (advisory; does not index).",
+    ),
 ) -> None:
     """Run enabled PDF readers sequentially and write sidecars plus a diff report."""
     from grain.compare import compare_readers, flagged_rows, format_side_by_side
+    from grain.readers.review import suggested_path
 
     settings = load_settings()
     result = compare_readers(
@@ -136,6 +148,8 @@ def compare_readers_cmd(
         timeout_s=timeout,
         report_path=None if not out.strip() else Path(out),
         on_status=_status_err,
+        from_sidecars=from_sidecars,
+        llm=llm,
     )
     typer.echo(f"report: {result.report_path}")
     typer.echo(f"sidecars: {result.structure_dir}")
@@ -143,7 +157,20 @@ def compare_readers_cmd(
         f"files={result.files} flagged_files={result.flagged_files} "
         f"flagged_pages={result.flagged_pages}"
     )
+    if llm:
+        header = result.rows[0] if result.rows else {}
+        typer.echo(f"suggested: {suggested_path(settings)}")
+        typer.echo(
+            f"llm_model={header.get('llm_model') or '(none)'} "
+            f"suggested={header.get('llm_suggested', 0)} "
+            f"pending_llm={header.get('llm_pending', 0)} "
+            f"failed={header.get('llm_failed', 0)}"
+        )
+        if header.get("llm_error"):
+            typer.echo(f"llm_error: {header.get('llm_error')}")
     for row in flagged_rows(result.rows):
+        if row.get("kind") != "file_flag":
+            continue
         typer.echo("---")
         typer.echo(format_side_by_side(row).rstrip())
 
@@ -153,20 +180,53 @@ def status_cmd(
     as_json: bool = typer.Option(False, "--json", help="Emit coverage as JSON."),
 ) -> None:
     """Corpus coverage vs the index."""
+    from grain.compare import latest_diff_report, load_diff_rows
+    from grain.readers.review import load_review, queue_stats, review_path
+
+    from grain.store import open_store
+    from grain.structure import ok_sidecar_coverage
+
     settings = load_settings()
-    coverage = corpus_coverage_for(settings)
+    store = open_store(settings)
+    coverage = corpus_coverage_for(settings, store=store)
+    _present, missing_sidecars = ok_sidecar_coverage(settings, store)
+    rev_path = review_path(settings)
+    review = load_review(rev_path)
+    latest = latest_diff_report()
+    stats = (
+        queue_stats(load_diff_rows(latest), review, raw_docs_dir=settings.raw_docs_dir)
+        if latest is not None
+        else None
+    )
     if as_json:
-        payload = {
+        payload: dict[str, Any] = {
             "corpus": len(coverage.corpus),
             "ingested": len(coverage.ingested),
             "missing": [str(p) for p in coverage.missing],
             "extra": [str(p) for p in coverage.extra],
             "failed": [str(p) for p in coverage.failed],
             "duplicates": [str(p) for p in coverage.duplicates],
+            "skipped": [str(p) for p in getattr(coverage, "skipped", ())],
+            "sidecars_missing": [str(p) for p in missing_sidecars],
+            "review_file": str(rev_path),
+            "review_pending": stats.pending if stats is not None else 0,
+            "review_preferred": stats.preferred_files if stats is not None else sum(1 for e in review.files.values() if e.prefer),
+            "review_skipped": stats.skipped_files if stats is not None else sum(1 for e in review.files.values() if e.skip_index),
         }
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         return
     typer.echo(format_coverage(coverage))
+    if missing_sidecars:
+        typer.echo(f"{len(missing_sidecars)} ingested files missing structure sidecars.")
+    elif coverage.ingested:
+        typer.echo("Structure sidecars are present for indexed files.")
+    if stats is not None:
+        typer.echo(
+            f"Reader review ({latest.name}): {stats.pending} pending "
+            f"({stats.pending_files} files, {stats.pending_pages} pages), "
+            f"{stats.reviewed}/{stats.total_flagged} reviewed, "
+            f"{stats.preferred_files} prefer, {stats.skipped_files} skip_index."
+        )
 
 
 @app.command("ingest")
@@ -324,7 +384,7 @@ def resolve_cmd(
     missing = [sid for sid in ids if sid not in {h["id"] for h in hits}]
     if as_json:
         payload: dict[str, Any] = {
-            "spans": [to_span_ref(h, include_text=True) for h in hits],
+            "spans": [to_span(h) for h in hits],
         }
         if missing:
             payload["missing"] = missing
@@ -410,6 +470,199 @@ def needles_apply_cmd() -> None:
         f"layer2_keys={stats['layer2_keys']} include_keys={stats['include_keys']}"
     )
     typer.echo(f"overrides: {overrides_path(mill.settings)}")
+
+
+review_app = typer.Typer(
+    help="Human verification and tagging for PDF reader diffs (config/readers.review.yaml).",
+    no_args_is_help=True,
+)
+app.add_typer(review_app, name="review")
+
+
+def _resolve_diff_report(report: str) -> Path:
+    from grain.compare import latest_diff_report
+
+    if report.strip():
+        path = Path(report)
+        if not path.is_file():
+            typer.echo(f"Report not found: {path}", err=True)
+            raise typer.Exit(code=1)
+        return path
+    latest = latest_diff_report()
+    if latest is None:
+        typer.echo("No reader-diff report found. Run: aleo-mill compare-readers", err=True)
+        raise typer.Exit(code=1)
+    return latest
+
+
+@review_app.command("status")
+def review_status_cmd(
+    report: str = typer.Option("", "--report", help="Diff JSONL path (default: latest)."),
+) -> None:
+    """Show pending/reviewed counts and active human overrides."""
+    from grain.compare import load_diff_rows
+    from grain.readers.review import load_review, queue_stats, review_path
+
+    settings = load_settings()
+    rpath = review_path(settings)
+    review = load_review(rpath)
+    report_path = _resolve_diff_report(report)
+    stats = queue_stats(
+        load_diff_rows(report_path),
+        review,
+        raw_docs_dir=settings.raw_docs_dir,
+    )
+    typer.echo(f"report: {report_path}")
+    typer.echo(f"review_file: {rpath}")
+    typer.echo(
+        f"flagged={stats.total_flagged} reviewed={stats.reviewed} "
+        f"pending={stats.pending} (files={stats.pending_files}, pages={stats.pending_pages})"
+    )
+    typer.echo(
+        f"overrides: prefer={stats.preferred_files} skip_index={stats.skipped_files}"
+    )
+
+
+@review_app.command("list")
+def review_list_cmd(
+    all_rows: bool = typer.Option(False, "--all", help="Include already-reviewed rows."),
+    kind: str = typer.Option("all", "--kind", help="Filter kind: all|file|page."),
+    file_filter: str = typer.Option("", "--file", help="Substring match on source path."),
+    limit: int = typer.Option(40, "--limit", help="Max rows to print (0 = all)."),
+    report: str = typer.Option("", "--report", help="Diff JSONL path (default: latest)."),
+) -> None:
+    """List flagged reader-diff rows with review status and LLM suggestions."""
+    from grain.compare import flagged_rows, load_diff_rows
+    from grain.readers.review import (
+        effective_status_for_row,
+        load_review,
+        load_suggestions,
+        review_key,
+        review_path,
+        suggestion_for_row,
+    )
+
+    settings = load_settings()
+    review = load_review(review_path(settings))
+    suggestions = load_suggestions(settings)
+    report_path = _resolve_diff_report(report)
+    rows = flagged_rows(load_diff_rows(report_path))
+
+    shown = 0
+    for row in rows:
+        is_rev, status_label = effective_status_for_row(
+            review, row, raw_docs_dir=settings.raw_docs_dir
+        )
+        if not all_rows and is_rev:
+            continue
+        rkind = "file" if row.get("kind") == "file_flag" else "page"
+        if kind != "all" and rkind != kind:
+            continue
+        src = str(row.get("source") or "")
+        if file_filter and file_filter.lower() not in src.lower():
+            continue
+        key = review_key(src, raw_docs_dir=settings.raw_docs_dir)
+        page_str = f"p.{row['page']}" if row.get("page") is not None else "-"
+        reasons = ",".join(row.get("reasons") or [])
+        sug = suggestion_for_row(suggestions, row, raw_docs_dir=settings.raw_docs_dir)
+        sug_str = f"  llm={sug.label()}" if sug is not None else ""
+        typer.echo(f"[{status_label}] {rkind:4s} {key} {page_str:5s} ({reasons}){sug_str}")
+        shown += 1
+        if limit > 0 and shown >= limit:
+            break
+    if shown == 0:
+        typer.echo("No matching rows.")
+
+
+@review_app.command("shortlist")
+def review_shortlist_cmd(
+    report: str = typer.Option("", "--report", help="Diff JSONL path (default: latest)."),
+) -> None:
+    """Run the opt-in local LLM shortlist on an existing reader-diff report."""
+    from grain.compare import load_diff_rows
+    from grain.readers.shortlist import shortlist_readers, stamp_compare_report
+
+    settings = load_settings()
+    report_path = _resolve_diff_report(report)
+    result = shortlist_readers(
+        settings,
+        load_diff_rows(report_path),
+        report_path=report_path,
+        on_status=_status_err,
+    )
+    stamp_compare_report(report_path, result)
+    typer.echo(f"suggested: {result.path}")
+    typer.echo(
+        f"llm_model={result.llm_model or '(none)'} "
+        f"suggested={result.suggested} pending_llm={result.pending_llm} "
+        f"failed={result.failed}"
+    )
+    if result.error:
+        typer.echo(f"llm_error: {result.error}")
+
+
+@review_app.command("set")
+def review_set_cmd(
+    source: str = typer.Argument(..., help="Source file path, relative key, or filename."),
+    page: int | None = typer.Option(None, "--page", help="Optional 1-based page number."),
+    prefer: str = typer.Option("", "--prefer", help="Preferred reader id (e.g. docling, marker, mineru)."),
+    tag: list[str] = typer.Option([], "--tag", help="Tag(s): ok, bad_ocr, needs_rescan, layout_fail, skip_index, or custom."),
+    notes: str = typer.Option("", "--notes", help="Free-text operator notes."),
+) -> None:
+    """Record a human reader override in config/readers.review.yaml."""
+    from grain.readers.review import (
+        load_review,
+        review_path,
+        save_review,
+        set_file_review,
+        set_page_review,
+    )
+
+    settings = load_settings()
+    rpath = review_path(settings)
+    review = load_review(rpath)
+    if page is not None:
+        key = set_page_review(
+            review,
+            source,
+            page,
+            prefer=prefer,
+            tags=tag,
+            notes=notes,
+            raw_docs_dir=settings.raw_docs_dir,
+        )
+        scope = f"{key} p.{page}"
+    else:
+        key = set_file_review(
+            review,
+            source,
+            prefer=prefer,
+            tags=tag,
+            notes=notes,
+            raw_docs_dir=settings.raw_docs_dir,
+        )
+        scope = key
+    save_review(review, rpath)
+    typer.echo(f"Saved {scope} -> {rpath}")
+
+
+@review_app.command("clear")
+def review_clear_cmd(
+    source: str = typer.Argument(..., help="Source file path, relative key, or filename."),
+    page: int | None = typer.Option(None, "--page", help="Optional 1-based page number."),
+) -> None:
+    """Remove a human reader override from config/readers.review.yaml."""
+    from grain.readers.review import clear_review, load_review, review_path, save_review
+
+    settings = load_settings()
+    rpath = review_path(settings)
+    review = load_review(rpath)
+    changed = clear_review(review, source, page=page, raw_docs_dir=settings.raw_docs_dir)
+    if changed:
+        save_review(review, rpath)
+        typer.echo(f"Cleared override for {source}" + (f" p.{page}" if page is not None else ""))
+    else:
+        typer.echo("No matching override found.")
 
 
 @app.command("gui")

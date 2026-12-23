@@ -45,6 +45,29 @@ def to_span_ref(hit: dict, *, include_text: bool = False) -> dict[str, Any]:
     return out
 
 
+def to_span(hit: dict) -> dict[str, Any]:
+    """Full Span from `resolve()`: text, headings, role. Query JSON stays SpanRef."""
+    out = to_span_ref(hit, include_text=True)
+    meta = hit.get("metadata") or {}
+    raw = hit.get("headings")
+    if raw is None:
+        raw = meta.get("headings") or []
+    headings: list[str] = []
+    if isinstance(raw, str):
+        if raw.strip():
+            headings = [raw.strip()]
+    else:
+        try:
+            headings = [str(item).strip() for item in raw if str(item).strip()]
+        except TypeError:
+            headings = []
+    out["headings"] = headings
+    role = meta.get("role") or hit.get("role")
+    if role:
+        out["role"] = str(role)
+    return out
+
+
 def hits_to_span_refs(
     hits: list[dict],
     *,

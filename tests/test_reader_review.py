@@ -1,0 +1,366 @@
+"""Tests for Step 4 Phase 4: human reader review, sidecar/PDF viewer helpers, and ingest overrides."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from grain.compare import sidecar_path
+from grain.ingest import Ingestor, corpus_coverage
+from grain.readers import (
+    MillDocument,
+    MillItem,
+    get_reader,
+    read_mill_document,
+    register_reader,
+)
+from grain.readers.codec import document_to_dict
+from grain.readers.review import (
+    ReaderReview,
+    clear_review,
+    decision_for_row,
+    effective_status_for_row,
+    file_review_for,
+    load_review,
+    load_sidecar_view,
+    load_suggestions,
+    pdf_page_count,
+    queue_stats,
+    render_pdf_page_png,
+    review_path,
+    save_review,
+    set_file_review,
+    set_page_review,
+    suggested_path,
+    suggestion_for_row,
+)
+from grain.spans import normalize_source
+from grain.store import MANIFEST_STATUS_OK, MANIFEST_STATUS_SKIPPED, LanceStore
+from mill.config import Settings, load_settings
+
+SEED_PDF = (
+    Path(__file__).resolve().parent.parent
+    / "data"
+    / "raw"
+    / "osha"
+    / "osha-fs3529-lockout-tagout-factsheet.pdf"
+)
+
+
+class _StubEmbeddings:
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return [1.0, 0.0, 0.0, 0.0]
+
+
+class _FakePdfReader:
+    extensions = frozenset({".pdf"})
+
+    def __init__(self, reader_id: str, pages: dict[int, str]) -> None:
+        self.id = reader_id
+        self._pages = pages
+
+    def available(self) -> bool:
+        return True
+
+    def read(self, path: Path) -> MillDocument:
+        items = tuple(
+            MillItem(
+                kind="paragraph",
+                text=text,
+                locator=page,
+                locator_type="page",
+            )
+            for page, text in sorted(self._pages.items())
+        )
+        return MillDocument(
+            source=normalize_source(path),
+            reader_id=self.id,
+            locator_type="page",
+            items=items,
+        )
+
+
+def _temp_settings(root: Path) -> Settings:
+    base = load_settings()
+    raw = root / "raw"
+    lance = root / "lance"
+    raw.mkdir(parents=True, exist_ok=True)
+    lance.mkdir(parents=True, exist_ok=True)
+    return replace(
+        base,
+        raw_docs_dir=raw,
+        lance_dir=lance,
+        collection_name="review_test",
+        store_backend="lance",
+        reranker_model="",
+    )
+
+
+class ReaderReviewTests(unittest.TestCase):
+    def test_review_yaml_roundtrip_and_key_matching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_dir = root / "raw"
+            pdf = raw_dir / "niosh" / "sample.pdf"
+            pdf.parent.mkdir(parents=True, exist_ok=True)
+            pdf.write_bytes(b"%PDF-1.4\n")
+            yaml_path = root / "readers.review.yaml"
+
+            rev = ReaderReview()
+            key = set_file_review(
+                rev,
+                pdf,
+                prefer="docling",
+                tags=["ok", "Layout Fail"],
+                notes="clean tables",
+                raw_docs_dir=raw_dir,
+            )
+            self.assertEqual(key, "niosh/sample.pdf")
+            set_page_review(
+                rev,
+                pdf,
+                5,
+                prefer="marker",
+                tags=["ok"],
+                notes="diagram labels",
+                raw_docs_dir=raw_dir,
+            )
+            save_review(rev, yaml_path)
+
+            loaded = load_review(yaml_path)
+            entry = file_review_for(loaded, str(pdf), raw_docs_dir=raw_dir)
+            self.assertIsNotNone(entry)
+            assert entry is not None
+            self.assertEqual(entry.prefer, "docling")
+            self.assertEqual(entry.tags, ("ok", "layout_fail"))
+            self.assertEqual(entry.notes, "clean tables")
+            self.assertEqual(entry.pages[5].prefer, "marker")
+            self.assertEqual(entry.pages[5].notes, "diagram labels")
+
+            # Basename lookup also resolves
+            self.assertIsNotNone(file_review_for(loaded, "sample.pdf", raw_docs_dir=raw_dir))
+
+            # Clear page only preserves file override
+            self.assertTrue(clear_review(loaded, pdf, page=5, raw_docs_dir=raw_dir))
+            self.assertNotIn(5, loaded.files[key].pages)
+            self.assertEqual(loaded.files[key].prefer, "docling")
+
+            # Clear file removes empty entry
+            self.assertTrue(clear_review(loaded, pdf, raw_docs_dir=raw_dir))
+            self.assertNotIn(key, loaded.files)
+
+    def test_queue_stats_and_file_level_inheritance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_dir = Path(tmp) / "raw"
+            pdf = raw_dir / "doc.pdf"
+            rows = [
+                {"kind": "file_flag", "source": str(pdf), "page": None, "reasons": ["char_delta"]},
+                {"kind": "page_flag", "source": str(pdf), "page": 1, "reasons": ["char_delta"]},
+                {"kind": "page_flag", "source": str(pdf), "page": 2, "reasons": ["empty_page"]},
+            ]
+            rev = ReaderReview()
+            stats0 = queue_stats(rows, rev, raw_docs_dir=raw_dir)
+            self.assertEqual(stats0.total_flagged, 3)
+            self.assertEqual(stats0.pending, 3)
+            self.assertEqual(stats0.pending_files, 1)
+            self.assertEqual(stats0.pending_pages, 2)
+
+            # Page-level decision resolves only page 2
+            set_page_review(rev, pdf, 2, prefer="marker", tags=["ok"], raw_docs_dir=raw_dir)
+            is_rev, label = effective_status_for_row(rev, rows[2], raw_docs_dir=raw_dir)
+            self.assertTrue(is_rev)
+            self.assertIn("prefer:marker", label)
+            stats1 = queue_stats(rows, rev, raw_docs_dir=raw_dir)
+            self.assertEqual(stats1.pending, 2)
+
+            # File-level decision resolves file + inherits to unreviewed pages
+            set_file_review(rev, pdf, prefer="docling", tags=["ok"], raw_docs_dir=raw_dir)
+            is_rev_p1, label_p1 = effective_status_for_row(rev, rows[1], raw_docs_dir=raw_dir)
+            self.assertTrue(is_rev_p1)
+            self.assertTrue(label_p1.startswith("file:"))
+            self.assertFalse(decision_for_row(rev, rows[1], raw_docs_dir=raw_dir).is_set)
+            stats2 = queue_stats(rows, rev, raw_docs_dir=raw_dir)
+            self.assertEqual(stats2.pending, 0)
+            self.assertEqual(stats2.preferred_files, 1)
+
+    def test_load_suggestions_phase3_slot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _temp_settings(Path(tmp))
+            self.assertEqual(load_suggestions(settings), {})
+            pdf = settings.raw_docs_dir / "a.pdf"
+            suggested_path(settings).write_text(
+                "suggestions:\n"
+                "  - source: a.pdf\n"
+                "    page: 3\n"
+                "    reader_id: mineru\n"
+                "    confidence: 0.91\n"
+                "    reason_codes: [tables_preserved]\n"
+                "    notes: cleaner table rows\n",
+                encoding="utf-8",
+            )
+            sugs = load_suggestions(settings)
+            row = {"kind": "page_flag", "source": str(pdf), "page": 3}
+            sug = suggestion_for_row(sugs, row, raw_docs_dir=settings.raw_docs_dir)
+            self.assertIsNotNone(sug)
+            assert sug is not None
+            self.assertEqual(sug.reader_id, "mineru")
+            self.assertAlmostEqual(sug.confidence or 0.0, 0.91)
+            self.assertEqual(sug.label(), "mineru (0.91)")
+
+    def test_load_sidecar_view_formats_full_page_items(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _temp_settings(Path(tmp))
+            src = normalize_source(settings.raw_docs_dir / "manual.pdf")
+            doc = MillDocument(
+                source=src,
+                reader_id="docling",
+                locator_type="page",
+                items=(
+                    MillItem(kind="heading", text="Safety Rules", headings=("Safety Rules",), locator=1),
+                    MillItem(kind="table", text="| A | B |\n|---|---|\n| 1 | 2 |", headings=("Safety Rules",), locator=1),
+                    MillItem(kind="paragraph", text="Page two body", locator=2),
+                ),
+            )
+            sc = sidecar_path(settings, "docling", src)
+            sc.parent.mkdir(parents=True, exist_ok=True)
+            sc.write_text(json.dumps(document_to_dict(doc)), encoding="utf-8")
+
+            v1 = load_sidecar_view(settings, "docling", src, page=1)
+            self.assertTrue(v1.exists)
+            self.assertEqual(v1.headings, 1)
+            self.assertEqual(v1.tables, 1)
+            self.assertEqual(v1.page_count, 2)
+            self.assertIn("[HEADING] Safety Rules", v1.text)
+            self.assertIn("[TABLE]", v1.text)
+            self.assertNotIn("Page two body", v1.text)
+
+            missing = load_sidecar_view(
+                settings, "marker", src, page=1, fallback_sample="fallback text"
+            )
+            self.assertFalse(missing.exists)
+            self.assertEqual(missing.text, "fallback text")
+
+    def test_pdf_render_on_seed_pdf(self) -> None:
+        if not SEED_PDF.is_file():
+            self.skipTest("seed PDF not present")
+        count = pdf_page_count(SEED_PDF)
+        self.assertGreaterEqual(count, 2)
+        png, w, h = render_pdf_page_png(SEED_PDF, 1, dpi=72)
+        self.assertTrue(png.startswith(b"\x89PNG"))
+        self.assertGreater(w, 100)
+        self.assertGreater(h, 100)
+
+    def test_read_mill_document_prefer_and_page_prefers(self) -> None:
+        from grain.readers import _READERS
+
+        ra = _FakePdfReader("test_pref_a", {1: "A page 1", 2: "A page 2"})
+        rb = _FakePdfReader("test_pref_b", {1: "B page 1", 2: "B page 2"})
+        register_reader(ra)
+        register_reader(rb)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                pdf = Path(tmp) / "doc.pdf"
+                pdf.write_bytes(b"%PDF-1.4\n")
+
+                doc = read_mill_document(
+                    pdf,
+                    readers_raw="test_pref_a,test_pref_b",
+                    disable_raw="",
+                    fallback="none",
+                    prefer="test_pref_b",
+                )
+                self.assertEqual(doc.reader_id, "test_pref_b")
+                self.assertEqual([it.text for it in doc.items], ["B page 1", "B page 2"])
+
+                spliced = read_mill_document(
+                    pdf,
+                    readers_raw="test_pref_a,test_pref_b",
+                    disable_raw="",
+                    fallback="none",
+                    prefer="test_pref_a",
+                    page_prefers={2: "test_pref_b"},
+                )
+                self.assertEqual(spliced.reader_id, "test_pref_a")
+                self.assertEqual([it.text for it in spliced.items], ["A page 1", "B page 2"])
+        finally:
+            _READERS.pop("test_pref_a", None)
+            _READERS.pop("test_pref_b", None)
+
+    def test_ingest_honors_skip_index_and_prefer_review(self) -> None:
+        from grain.readers import _READERS
+
+        ra = _FakePdfReader("test_ing_a", {1: "Alpha reader text for lockout procedure."})
+        rb = _FakePdfReader("test_ing_b", {1: "Beta reader text for lockout procedure."})
+        register_reader(ra)
+        register_reader(rb)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                settings = replace(
+                    _temp_settings(root),
+                    readers=("test_ing_a", "test_ing_b"),
+                    readers_disable=(),
+                    pdf_reader_fallback="",
+                )
+                pdf = settings.raw_docs_dir / "manual.pdf"
+                pdf.write_bytes(b"%PDF-1.4\n")
+                local_review = root / "readers.review.yaml"
+                local_review.write_text("files: {}\n", encoding="utf-8")
+
+                store = LanceStore(settings.lance_dir, settings.collection_name)
+                emb = _StubEmbeddings()
+
+                # 1. Default ingest uses test_ing_a
+                wrote = Ingestor(settings, embeddings=emb, store=store).run(rebuild=True)
+                self.assertGreater(wrote, 0)
+                m1 = store.get_manifest(normalize_source(pdf))
+                self.assertIsNotNone(m1)
+                assert m1 is not None
+                self.assertEqual(m1.status, MANIFEST_STATUS_OK)
+                self.assertEqual(m1.reader, "test_ing_a")
+
+                # 2. Human prefers test_ing_b -> next ingest re-reads with test_ing_b
+                rev = ReaderReview()
+                set_file_review(
+                    rev, pdf, prefer="test_ing_b", tags=["ok"], raw_docs_dir=settings.raw_docs_dir
+                )
+                save_review(rev, local_review)
+                self.assertEqual(review_path(settings), local_review)
+                Ingestor(settings, embeddings=emb, store=store).run(rebuild=False)
+                m2 = store.get_manifest(normalize_source(pdf))
+                assert m2 is not None
+                self.assertEqual(m2.reader, "test_ing_b")
+                texts = [r["text"] for r in store.iter_spans()]
+                self.assertTrue(any("Beta reader text" in t for t in texts))
+
+                # 3. Human tags skip_index -> removes spans and marks manifest skipped
+                set_file_review(
+                    rev,
+                    pdf,
+                    tags=["skip_index", "bad_ocr"],
+                    notes="garbled scan",
+                    raw_docs_dir=settings.raw_docs_dir,
+                )
+                save_review(rev, local_review)
+                Ingestor(settings, embeddings=emb, store=store).run(rebuild=False)
+                m3 = store.get_manifest(normalize_source(pdf))
+                assert m3 is not None
+                self.assertEqual(m3.status, MANIFEST_STATUS_SKIPPED)
+                self.assertEqual(store.count(), 0)
+                cov = corpus_coverage(settings.raw_docs_dir, store=store)
+                self.assertEqual(len(cov.skipped), 1)
+                self.assertEqual(len(cov.missing), 0)
+        finally:
+            _READERS.pop("test_ing_a", None)
+            _READERS.pop("test_ing_b", None)
+
+
+if __name__ == "__main__":
+    unittest.main()

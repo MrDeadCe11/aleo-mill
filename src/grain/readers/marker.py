@@ -68,18 +68,7 @@ class MarkerReader(OptionalPdfReader):
             from marker.converters.pdf import PdfConverter  # type: ignore
             from marker.models import create_model_dict  # type: ignore
             from marker.output import text_from_rendered  # type: ignore
-
-            if self._models is None:
-                self._models = create_model_dict()
-            if self._converter is None:
-                self._converter = PdfConverter(
-                    artifact_dict=self._models,
-                    config={"paginate_output": True},
-                )
-            rendered = self._converter(str(path))
-            text, _, _ = text_from_rendered(rendered)
-            return str(text or "")
-        except Exception:
+        except ImportError:
             from marker.convert import convert_single_pdf  # type: ignore
             from marker.models import load_all_models  # type: ignore
 
@@ -87,3 +76,14 @@ class MarkerReader(OptionalPdfReader):
                 self._models = load_all_models()
             text, _, _ = convert_single_pdf(str(path), self._models)
             return str(text or "")
+
+        if self._models is None:
+            self._models = create_model_dict()
+        if self._converter is None:
+            self._converter = PdfConverter(
+                artifact_dict=self._models,
+                config={"paginate_output": True},
+            )
+        rendered = self._converter(str(path))
+        text, _, _ = text_from_rendered(rendered)
+        return str(text or "")

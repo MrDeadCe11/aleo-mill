@@ -12,6 +12,7 @@ Tabs:
 from __future__ import annotations
 
 import os
+import queue
 import re
 import shutil
 import threading
@@ -137,7 +138,24 @@ def main() -> None:
     else:
         root = tk.Tk()
     root.title("Aleo Mill — Workbench")
-    root.geometry("900x680")
+    root.geometry("1240x820")
+
+    ui_q: queue.Queue = queue.Queue()
+
+    def ui(fn: object, *args: object) -> None:
+        ui_q.put((fn, args))
+
+    def pump() -> None:
+        try:
+            while True:
+                fn, args = ui_q.get_nowait()
+                fn(*args)  # type: ignore[operator]
+        except queue.Empty:
+            pass
+        try:
+            root.after(40, pump)
+        except tk.TclError:
+            return
 
     notebook = ttk.Notebook(root)
     notebook.pack(fill="both", expand=True, padx=8, pady=(8, 4))
@@ -165,6 +183,7 @@ def main() -> None:
     ingest_btn.pack(side="right", padx=(6, 0))
     compare_btn = ttk.Button(corpus_bar, text="Compare readers", state="disabled")
     compare_btn.pack(side="right", padx=(6, 0))
+    llm_shortlist_var = tk.BooleanVar(value=False)
 
     drop_frame = ttk.LabelFrame(flour_tab, text="Import grain", padding=8)
     drop_frame.pack(fill="x", pady=(0, 8))
@@ -221,85 +240,32 @@ def main() -> None:
     paned.add(inspector, weight=2)
 
     # --- Tab: Compare ---
+    from app.compare_view import CompareReviewPane
+
     compare_tab = ttk.Frame(notebook, padding=8)
     notebook.add(compare_tab, text="Compare")
-    compare_status = tk.StringVar(value="No reader-diff report yet.")
-    ttk.Label(compare_tab, textvariable=compare_status, anchor="w").pack(fill="x")
-    compare_paned = ttk.PanedWindow(compare_tab, orient="vertical")
-    compare_paned.pack(fill="both", expand=True, pady=(8, 0))
-    compare_tree_frame = ttk.Frame(compare_paned)
-    compare_cols = ("kind", "source", "page", "reasons")
-    compare_tree = ttk.Treeview(
-        compare_tree_frame, columns=compare_cols, show="headings", height=8
-    )
-    compare_tree.heading("kind", text="Kind")
-    compare_tree.heading("source", text="Source")
-    compare_tree.heading("page", text="Page")
-    compare_tree.heading("reasons", text="Reasons")
-    compare_tree.column("kind", width=90, anchor="w")
-    compare_tree.column("source", width=360, anchor="w")
-    compare_tree.column("page", width=60, anchor="e")
-    compare_tree.column("reasons", width=240, anchor="w")
-    compare_scroll = ttk.Scrollbar(
-        compare_tree_frame, orient="vertical", command=compare_tree.yview
-    )
-    compare_tree.configure(yscrollcommand=compare_scroll.set)
-    compare_tree.pack(side="left", fill="both", expand=True)
-    compare_scroll.pack(side="right", fill="y")
-    compare_paned.add(compare_tree_frame, weight=1)
-    compare_inspector = scrolledtext.ScrolledText(
-        compare_paned, wrap="word", state="disabled", height=12
-    )
-    compare_paned.add(compare_inspector, weight=2)
-    compare_rows: dict[str, dict] = {}
 
-    def set_compare_inspector(text: str) -> None:
-        compare_inspector.configure(state="normal")
-        compare_inspector.delete("1.0", "end")
-        compare_inspector.insert("end", text)
-        compare_inspector.configure(state="disabled")
+    def _current_settings():
+        mill = mill_ref["mill"]
+        return mill.settings if mill is not None else load_settings()
+
+    def _on_review_changed() -> None:
+        mill = mill_ref["mill"]
+        if mill is not None:
+            coverage_var.set(refresh_coverage_text(mill))
+
+    compare_pane = CompareReviewPane(
+        compare_tab,
+        get_settings=_current_settings,
+        on_review_changed=_on_review_changed,
+        on_shortlist=lambda: run_shortlist(),
+        on_compare=lambda: run_compare(),
+        llm_var=llm_shortlist_var,
+    )
 
     def show_compare_report(path) -> None:
-        from grain.compare import flagged_rows, load_diff_rows
-
-        compare_rows.clear()
-        for item in compare_tree.get_children():
-            compare_tree.delete(item)
-        rows = flagged_rows(load_diff_rows(path))
-        for row in rows:
-            iid = compare_tree.insert(
-                "",
-                "end",
-                values=(
-                    row.get("kind"),
-                    row.get("source"),
-                    row.get("page") if row.get("page") is not None else "",
-                    ", ".join(row.get("reasons") or []),
-                ),
-            )
-            compare_rows[iid] = row
-        compare_status.set(
-            f"{path.name} · {len(rows)} flagged file/page rows"
-        )
-        if rows:
-            first = compare_tree.get_children()[0]
-            compare_tree.selection_set(first)
-            on_select_compare()
-        else:
-            set_compare_inspector("No flagged pages or files. Agreement within noise.")
-
-    def on_select_compare(_event: object | None = None) -> None:
-        from grain.compare import format_side_by_side
-
-        sel = compare_tree.selection()
-        if not sel:
-            return
-        row = compare_rows.get(sel[0])
-        if row is None:
-            return
-        set_compare_inspector(format_side_by_side(row))
-
-    compare_tree.bind("<<TreeviewSelect>>", on_select_compare)
+        compare_pane.show_report(path)
+        _on_review_changed()
 
     # --- Tab 2: Config ---
     config_tab = ttk.Frame(notebook, padding=10)
@@ -457,6 +423,7 @@ def main() -> None:
         search_btn.configure(state=state)
         ingest_btn.configure(state=state)
         compare_btn.configure(state=state)
+        compare_pane.set_controls_enabled(enabled)
         rebuild_btn.configure(state=state)
         browse_import_btn.configure(state=state)
         use_root_btn.configure(state=state)
@@ -485,13 +452,33 @@ def main() -> None:
         assess_var.set("assess" in settings.llm_stages)
 
     def refresh_coverage_text(mill: Mill) -> str:
+        from grain.compare import latest_diff_report, load_diff_rows
+        from grain.readers.review import load_review, queue_stats, review_path
+
+        from grain.structure import ok_sidecar_coverage
+
         cov = corpus_coverage_for(mill.settings, store=mill.store)
         chunks = mill.store.count() if mill.index_ready else 0
         extras = []
+        if cov.skipped:
+            extras.append(f"{len(cov.skipped)} skip_index")
         if cov.failed:
             extras.append(f"{len(cov.failed)} failed")
         if cov.duplicates:
             extras.append(f"{len(cov.duplicates)} dup")
+        _present, missing_sidecars = ok_sidecar_coverage(mill.settings, mill.store)
+        if missing_sidecars:
+            extras.append(f"{len(missing_sidecars)} missing sidecars")
+        latest = latest_diff_report()
+        if latest is not None:
+            review = load_review(review_path(mill.settings))
+            stats = queue_stats(
+                load_diff_rows(latest),
+                review,
+                raw_docs_dir=mill.settings.raw_docs_dir,
+            )
+            if stats.pending:
+                extras.append(f"{stats.pending} review pending")
         suffix = f" · {', '.join(extras)}" if extras else ""
         return (
             f"{len(cov.ingested)}/{len(cov.corpus)} files indexed · "
@@ -501,14 +488,14 @@ def main() -> None:
     def boot() -> None:
         nonlocal busy
         busy = True
-        root.after(0, lambda: set_controls(False))
+        ui(set_controls, False)
 
         def on_status(msg: str) -> None:
-            root.after(0, status_var.set, msg)
+            ui(status_var.set, msg)
 
         try:
             settings = load_settings()
-            root.after(0, populate_config_form, settings)
+            ui(populate_config_form, settings)
             mill, report = open_mill(settings, warmup=True, on_status=on_status)
             assert report is not None
             cov_line = refresh_coverage_text(mill)
@@ -518,7 +505,7 @@ def main() -> None:
                 busy = False
                 status_var.set(f"Setup failed: {exc}")
                 save_btn.configure(state="normal")
-            root.after(0, _fail)
+            ui(_fail)
             return
 
         def _done() -> None:
@@ -551,7 +538,7 @@ def main() -> None:
                 set_controls(report.embeddings_ok and report.index_ok)
                 save_btn.configure(state="normal")
 
-        root.after(0, _done)
+        ui(_done)
 
     def on_select_row(_event: object | None = None) -> None:
         mill = mill_ref["mill"]
@@ -590,7 +577,7 @@ def main() -> None:
             try:
                 res: QueryResult = mill.query(
                     q,
-                    on_status=lambda m: root.after(0, status_var.set, m),
+                    on_status=lambda m: ui(status_var.set, m),
                 )
             except Exception as exc:
                 def _err() -> None:
@@ -599,7 +586,7 @@ def main() -> None:
                     set_controls(True)
                     status_var.set(f"Query error: {exc}")
                     set_inspector(f"Error: {exc}")
-                root.after(0, _err)
+                ui(_err)
                 return
 
             def _show() -> None:
@@ -628,7 +615,7 @@ def main() -> None:
                 else:
                     set_inspector("No viable passages cleared the threshold.")
 
-            root.after(0, _show)
+            ui(_show)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -639,8 +626,12 @@ def main() -> None:
             return
         busy = True
         set_controls(False)
+        use_llm = bool(llm_shortlist_var.get())
         status_var.set("Comparing readers…")
-        set_compare_inspector("Sequential compare running…")
+        compare_pane.set_busy_message(
+            "Sequential compare running…"
+            + (" LLM shortlist after flags." if use_llm else "")
+        )
 
         def _worker() -> None:
             from grain.compare import compare_readers
@@ -648,7 +639,8 @@ def main() -> None:
             try:
                 result = compare_readers(
                     mill.settings,
-                    on_status=lambda m: root.after(0, status_var.set, m),
+                    on_status=lambda m: ui(status_var.set, m),
+                    llm=use_llm,
                 )
             except Exception as exc:
                 def _err() -> None:
@@ -656,9 +648,9 @@ def main() -> None:
                     busy = False
                     set_controls(True)
                     status_var.set(f"Compare error: {exc}")
-                    set_compare_inspector(f"Error: {exc}")
+                    compare_pane.set_busy_message(f"Error: {exc}")
 
-                root.after(0, _err)
+                ui(_err)
                 return
 
             def _done() -> None:
@@ -667,12 +659,71 @@ def main() -> None:
                 set_controls(True)
                 show_compare_report(result.report_path)
                 notebook.select(compare_tab)
+                extra = ""
+                if use_llm and result.rows:
+                    header = result.rows[0]
+                    extra = (
+                        f" · LLM {header.get('llm_suggested', 0)} suggested"
+                        f" / {header.get('llm_pending', 0)} pending"
+                    )
                 status_var.set(
                     f"Compare done · {result.flagged_files} files · "
-                    f"{result.flagged_pages} pages flagged"
+                    f"{result.flagged_pages} pages flagged{extra}"
                 )
 
-            root.after(0, _done)
+            ui(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def run_shortlist() -> None:
+        nonlocal busy
+        mill = mill_ref["mill"]
+        if busy or mill is None:
+            return
+        from grain.compare import latest_diff_report, load_diff_rows
+        from grain.readers.shortlist import shortlist_readers, stamp_compare_report
+
+        report_path = latest_diff_report()
+        if report_path is None:
+            status_var.set("No reader-diff report. Compare readers first.")
+            return
+        busy = True
+        set_controls(False)
+        status_var.set("LLM shortlist…")
+        compare_pane.set_busy_message("LLM shortlist running…")
+
+        def _worker() -> None:
+            try:
+                result = shortlist_readers(
+                    mill.settings,
+                    load_diff_rows(report_path),
+                    report_path=report_path,
+                    on_status=lambda m: ui(status_var.set, m),
+                )
+                stamp_compare_report(report_path, result)
+            except Exception as exc:
+                def _err() -> None:
+                    nonlocal busy
+                    busy = False
+                    set_controls(True)
+                    status_var.set(f"Shortlist error: {exc}")
+                    compare_pane.set_busy_message(f"Error: {exc}")
+
+                ui(_err)
+                return
+
+            def _done() -> None:
+                nonlocal busy
+                busy = False
+                set_controls(True)
+                show_compare_report(report_path)
+                notebook.select(compare_tab)
+                status_var.set(
+                    f"LLM shortlist · {result.suggested} suggested · "
+                    f"{result.pending_llm} pending · {result.failed} failed"
+                )
+
+            ui(_done)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -702,7 +753,7 @@ def main() -> None:
                 written = mill.ingest(
                     rebuild=rebuild,
                     paths=paths,
-                    on_status=lambda m: root.after(0, status_var.set, m),
+                    on_status=lambda m: ui(status_var.set, m),
                 )
                 cov = corpus_coverage_for(mill.settings, store=mill.store)
                 cov_line = refresh_coverage_text(mill)
@@ -714,7 +765,7 @@ def main() -> None:
                     set_controls(True)
                     status_var.set(f"Ingest error: {exc}")
                     set_inspector(f"Error: {exc}")
-                root.after(0, _err)
+                ui(_err)
                 return
 
             def _done() -> None:
@@ -725,7 +776,7 @@ def main() -> None:
                 status_var.set(f"Ingest done ({written} chunks).")
                 set_inspector(summary)
 
-            root.after(0, _done)
+            ui(_done)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -816,7 +867,7 @@ def main() -> None:
                 if probe.ok
                 else f"LLM FAIL: {probe.error}"
             )
-            root.after(0, status_var.set, msg)
+            ui(status_var.set, msg)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -836,6 +887,7 @@ def main() -> None:
             widget.drop_target_register(DND_FILES)
             widget.dnd_bind("<<Drop>>", on_drop)
 
+    pump()
     threading.Thread(target=boot, daemon=True).start()
     root.mainloop()
 

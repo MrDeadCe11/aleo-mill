@@ -238,6 +238,7 @@ class CliTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertEqual(payload["spans"][0]["id"], "deadbeefcafebabe")
         self.assertEqual(payload["spans"][0]["text"], "LOTO isolates energy.")
+        self.assertEqual(payload["spans"][0]["headings"], [])
 
 
 if __name__ == "__main__":

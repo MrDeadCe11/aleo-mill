@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from grain.spans import durable_ids_for, normalize_source, span_id, to_span_ref
+from grain.spans import durable_ids_for, normalize_source, span_id, to_span, to_span_ref
 from mill.config import Settings
 from mill.evidence import EvidenceStore, Span
 from mill.runtime import Mill
@@ -68,6 +68,7 @@ class SpanRefTests(unittest.TestCase):
         self.assertEqual(ref["source"], "osha.pdf")
         self.assertEqual(ref["page"], 4)
         self.assertNotIn("text", ref)
+        self.assertNotIn("headings", ref)
 
     def test_ref_include_text(self):
         ref = to_span_ref(

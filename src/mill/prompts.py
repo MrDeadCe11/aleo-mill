@@ -31,3 +31,4 @@ _PROMPTS = load_prompts()
 
 ASSESS_SYSTEM = _PROMPTS["assess"]
 REWRITE_SYSTEM = _PROMPTS["rewrite"]
+READER_SELECT_SYSTEM = _PROMPTS["reader_select"]

@@ -118,11 +118,11 @@ class ComparePhase2Tests(unittest.TestCase):
             flags = flagged_rows(rows)
             kinds = {row["kind"] for row in flags}
             self.assertIn("file_flag", kinds)
-            self.assertIn("page_flag", kinds)
-            page = next(row for row in flags if row["kind"] == "page_flag")
-            self.assertIn("cmp-a", page["samples"])
-            self.assertIn("cmp-b", page["samples"])
-            rendered = format_side_by_side(page)
+            file_row = next(row for row in flags if row["kind"] == "file_flag")
+            self.assertIn("word_delta", file_row["reasons"])
+            self.assertIn("cmp-a", file_row["samples"])
+            self.assertIn("cmp-b", file_row["samples"])
+            rendered = format_side_by_side(file_row)
             self.assertIn("=== cmp-a ===", rendered)
             self.assertIn("=== cmp-b ===", rendered)
             from grain.spans import normalize_source
@@ -261,6 +261,157 @@ class ComparePhase2Tests(unittest.TestCase):
             )
         self.assertEqual(result.flagged_files, 0)
         self.assertEqual(result.flagged_pages, 0)
+        agree = [row for row in result.rows if row.get("kind") == "file_agree"]
+        self.assertEqual(len(agree), 1)
+        self.assertEqual(agree[0]["prefer"], "cmp-flat")
+
+    def test_markdown_formatting_does_not_flag(self):
+        class _DocStub:
+            extensions = frozenset({".pdf"})
+
+            def __init__(self, reader_id: str, items: tuple[MillItem, ...]) -> None:
+                self.id = reader_id
+                self._items = items
+
+            def available(self) -> bool:
+                return True
+
+            def read(self, path: Path) -> MillDocument:
+                return MillDocument(
+                    source=str(path),
+                    reader_id=self.id,
+                    locator_type="page",
+                    items=self._items,
+                )
+
+        markdown = _DocStub(
+            "cmp-md",
+            (
+                MillItem(
+                    kind="paragraph",
+                    text="### **Training Requirements**\n\nBody paragraph for lockout.",
+                    locator=1,
+                ),
+            ),
+        )
+        typed = _DocStub(
+            "cmp-typed",
+            (
+                MillItem(
+                    kind="heading",
+                    text="Training Requirements",
+                    headings=("Training Requirements",),
+                    locator=1,
+                ),
+                MillItem(
+                    kind="paragraph",
+                    text="Body paragraph for lockout.",
+                    headings=("Training Requirements",),
+                    locator=1,
+                ),
+            ),
+        )
+        register_reader(markdown)
+        register_reader(typed)
+        self.addCleanup(unregister_reader, "cmp-md")
+        self.addCleanup(unregister_reader, "cmp-typed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            pdf = raw / "fmt.pdf"
+            pdf.write_bytes(b"%PDF-1.4 stub")
+            result = compare_readers(
+                _settings(root),
+                readers_raw=".pdf:cmp-md,cmp-typed",
+                disable_raw="",
+                report_path=root / "fmt-diff.jsonl",
+            )
+        self.assertEqual(result.flagged_files, 0)
+        self.assertEqual(result.flagged_pages, 0)
+
+    def test_token_inflation_flags_even_when_unique_words_match(self):
+        class _DocStub:
+            extensions = frozenset({".pdf"})
+
+            def __init__(self, reader_id: str, text: str) -> None:
+                self.id = reader_id
+                self.text = text
+
+            def available(self) -> bool:
+                return True
+
+            def read(self, path: Path) -> MillDocument:
+                return MillDocument(
+                    source=str(path),
+                    reader_id=self.id,
+                    locator_type="page",
+                    items=(MillItem(kind="paragraph", text=self.text, locator=1),),
+                )
+
+        base = "alpha bravo charlie delta echo foxtrot golf hotel " * 8
+        inflated = (base + " ") * 3
+        left = _DocStub("cmp-base", base)
+        right = _DocStub("cmp-inflate", inflated)
+        register_reader(left)
+        register_reader(right)
+        self.addCleanup(unregister_reader, "cmp-base")
+        self.addCleanup(unregister_reader, "cmp-inflate")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            pdf = raw / "dup.pdf"
+            pdf.write_bytes(b"%PDF-1.4 stub")
+            result = compare_readers(
+                _settings(root),
+                readers_raw=".pdf:cmp-base,cmp-inflate",
+                disable_raw="",
+                report_path=root / "dup-diff.jsonl",
+            )
+        self.assertEqual(result.flagged_files, 1)
+        reasons = next(
+            row["reasons"] for row in result.rows if row.get("kind") == "file_flag"
+        )
+        self.assertIn("word_delta", reasons)
+
+    def test_from_sidecars_reflags_without_reread(self):
+        left = _StubPdf("cmp-side-a", "Shared lockout procedure text " * 12)
+        right = _StubPdf("cmp-side-b", "Shared lockout procedure text " * 12)
+        register_reader(left)
+        register_reader(right)
+        self.addCleanup(unregister_reader, "cmp-side-a")
+        self.addCleanup(unregister_reader, "cmp-side-b")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            pdf = raw / "side.pdf"
+            pdf.write_bytes(b"%PDF-1.4 stub")
+            settings = _settings(root)
+            first = compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-side-a,cmp-side-b",
+                disable_raw="",
+                report_path=root / "first.jsonl",
+            )
+            self.assertEqual(first.flagged_files, 0)
+            left.calls.clear()
+            right.calls.clear()
+            second = compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-side-a,cmp-side-b",
+                disable_raw="",
+                report_path=root / "second.jsonl",
+                from_sidecars=True,
+            )
+        self.assertEqual(left.calls, [])
+        self.assertEqual(right.calls, [])
+        self.assertEqual(second.flagged_files, 0)
+        self.assertTrue(any(row.get("kind") == "file_agree" for row in second.rows))
 
 
 if __name__ == "__main__":

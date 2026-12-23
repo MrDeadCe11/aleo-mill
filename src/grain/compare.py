@@ -6,7 +6,6 @@ Does not write the live index.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import signal
@@ -20,17 +19,20 @@ from typing import Any
 
 from grain.ingest import corpus_files
 from grain.readers import (
+    PDF_READER_PREFERENCE,
     MillDocument,
     configured_allow_disable,
     enabled_readers_for_path,
     list_readers,
     reader_state,
 )
-from grain.readers.codec import document_to_dict
+from grain.readers.codec import document_from_dict, document_to_dict
 from grain.spans import normalize_source
+from grain.structure import atomic_write_text, source_digest, structure_root as _structure_root
 from mill.config import Settings
 from mill.runs import RUNS_DIR
 
+# Kept for tests / callers that still import the old length thresholds.
 PAGE_CHAR_DELTA_ABS = 80
 PAGE_CHAR_DELTA_RATIO = 0.25
 PAGE_EMPTY_MIN_CHARS = 20
@@ -44,9 +46,21 @@ STRUCT_TABLE_MISSING_MIN = 3
 SAMPLE_CHARS = 1200
 DEFAULT_TIMEOUT_S = 0
 
+# Word-level compare after stripping Markdown / table chrome.
+WORD_JACCARD_MIN = 0.90
+FILE_TOKEN_DELTA_ABS = 40
+FILE_TOKEN_DELTA_RATIO = 0.35
+PAGE_TOKEN_DELTA_ABS = 12
+PAGE_TOKEN_DELTA_RATIO = 0.35
+PAGE_EMPTY_MIN_WORDS = 4
+
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
+_MD_EMPHASIS_RE = re.compile(r"(\*\*|__|~~|`+)")
+_MD_HEADING_RE = re.compile(r"^#{1,6}\s+", re.M)
 _MD_CHROME_RE = re.compile(r"[|\-]+")
 _WS_RE = re.compile(r"\s+")
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 HOT_PAGES: tuple[tuple[str, int], ...] = (
     ("niosh-87-113-confined-spaces.pdf", 5),
@@ -87,11 +101,11 @@ class CompareResult:
 
 
 def structure_root(settings: Settings) -> Path:
-    return Path(settings.lance_dir) / "structure"
+    return _structure_root(settings)
 
 
 def sidecar_path(settings: Settings, reader_id: str, source: str) -> Path:
-    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
+    digest = source_digest(source)
     stem = Path(source).stem[:48] or "doc"
     return structure_root(settings) / reader_id / f"{stem}-{digest}.json"
 
@@ -100,8 +114,10 @@ def latest_diff_report(directory: Path | None = None) -> Path | None:
     root = directory or RUNS_DIR
     if not root.is_dir():
         return None
-    found = sorted(root.glob("*-reader-diff.jsonl"))
-    return found[-1] if found else None
+    found = list(root.glob("*-reader-diff.jsonl"))
+    if not found:
+        return None
+    return max(found, key=lambda path: path.stat().st_mtime)
 
 
 def load_diff_rows(path: Path) -> list[dict[str, Any]]:
@@ -192,11 +208,74 @@ def _char_delta_flag(a: int, b: int, *, abs_min: int, ratio: float) -> bool:
     return (delta / scale) >= ratio
 
 
-def _normalized_len(text: str) -> int:
-    """Measure content length without markdown table padding or HTML comments."""
-    cleaned = _HTML_COMMENT_RE.sub(" ", text)
+def strip_formatting(text: str) -> str:
+    """Drop Markdown / HTML / table chrome so compare sees words, not markup."""
+    cleaned = _HTML_COMMENT_RE.sub(" ", text or "")
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    cleaned = _MD_EMPHASIS_RE.sub(" ", cleaned)
+    cleaned = cleaned.replace("*", " ").replace("_", " ")
+    cleaned = _MD_HEADING_RE.sub("", cleaned)
     cleaned = _MD_CHROME_RE.sub(" ", cleaned)
-    return len(_WS_RE.sub(" ", cleaned).strip())
+    return _WS_RE.sub(" ", cleaned).strip()
+
+
+def compare_words(text: str) -> list[str]:
+    """Casefolded Unicode word tokens after `strip_formatting`."""
+    return _WORD_RE.findall(strip_formatting(text).casefold())
+
+
+def word_jaccard(left: Sequence[str], right: Sequence[str]) -> float:
+    a, b = set(left), set(right)
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def _normalized_len(text: str) -> int:
+    """Measure stripped content length (legacy helper used by review diagnostics)."""
+    return len(strip_formatting(text))
+
+
+def _token_delta_flag(a: int, b: int, *, abs_min: int, ratio: float) -> bool:
+    """True when one side dropped or inflated word tokens vs the other."""
+    delta = abs(a - b)
+    if delta < abs_min:
+        return False
+    lo, hi = min(a, b), max(a, b)
+    if lo == 0:
+        return hi >= abs_min
+    return (hi / lo) >= (1.0 + ratio)
+
+
+def _word_lists_disagree(
+    left_words: Sequence[str],
+    right_words: Sequence[str],
+    *,
+    abs_min: int,
+    ratio: float,
+) -> bool:
+    if word_jaccard(left_words, right_words) < WORD_JACCARD_MIN:
+        return True
+    return _token_delta_flag(
+        len(left_words), len(right_words), abs_min=abs_min, ratio=ratio
+    )
+
+
+def _words_disagree(
+    left_text: str,
+    right_text: str,
+    *,
+    abs_min: int,
+    ratio: float,
+) -> bool:
+    return _word_lists_disagree(
+        compare_words(left_text),
+        compare_words(right_text),
+        abs_min=abs_min,
+        ratio=ratio,
+    )
 
 
 def _has_structure(doc: MillDocument) -> bool:
@@ -251,6 +330,10 @@ def _metrics_row(source: str, run: ReaderRun) -> dict[str, Any]:
     }
 
 
+def _doc_text(doc: MillDocument) -> str:
+    return " ".join(item.text for item in doc.items)
+
+
 def _pair_file_reasons(left: ReaderRun, right: ReaderRun) -> list[str]:
     reasons: list[str] = []
     if bool(left.error) != bool(right.error):
@@ -261,17 +344,68 @@ def _pair_file_reasons(left: ReaderRun, right: ReaderRun) -> list[str]:
         reasons.append("empty_doc")
     if left.doc is None or right.doc is None:
         return reasons
-    left_chars = _normalized_len(" ".join(item.text for item in left.doc.items))
-    right_chars = _normalized_len(" ".join(item.text for item in right.doc.items))
-    if _char_delta_flag(
-        left_chars, right_chars, abs_min=FILE_CHAR_DELTA_ABS, ratio=FILE_CHAR_DELTA_RATIO
+    if _word_lists_disagree(
+        compare_words(_doc_text(left.doc)),
+        compare_words(_doc_text(right.doc)),
+        abs_min=FILE_TOKEN_DELTA_ABS,
+        ratio=FILE_TOKEN_DELTA_RATIO,
     ):
-        reasons.append("char_delta")
-    if _has_structure(left.doc) and _has_structure(right.doc):
-        if _structure_delta_flag(
-            _structure_counts(left.doc), _structure_counts(right.doc)
-        ):
-            reasons.append("structure_count")
+        reasons.append("word_delta")
+    return reasons
+
+
+def _consensus_file_reasons(runs: Sequence[ReaderRun]) -> list[str]:
+    """Flag when the default preferred reader disagrees with the majority, or token counts inflate."""
+    successes = [run for run in runs if run.doc is not None]
+    reasons: list[str] = []
+    word_cache = {
+        run.reader_id: compare_words(_doc_text(run.doc))
+        for run in successes
+        if run.doc is not None
+    }
+    for i, left in enumerate(successes):
+        for right in successes[i + 1 :]:
+            left_empty = left.doc is None or not left.doc.items
+            right_empty = right.doc is None or not right.doc.items
+            if left_empty != right_empty and "empty_doc" not in reasons:
+                reasons.append("empty_doc")
+            if left.doc is None or right.doc is None:
+                continue
+            if _word_lists_disagree(
+                word_cache[left.reader_id],
+                word_cache[right.reader_id],
+                abs_min=FILE_TOKEN_DELTA_ABS,
+                ratio=FILE_TOKEN_DELTA_RATIO,
+            ) and "word_delta" not in reasons:
+                reasons.append("word_delta")
+    if len(successes) < 2:
+        return reasons
+    prefer_id = _agree_prefer_id(runs)
+    prefer = next((run for run in successes if run.reader_id == prefer_id), successes[0])
+    others = [run for run in successes if run.reader_id != prefer.reader_id]
+    if not others or prefer.doc is None:
+        return reasons
+    prefer_words = word_cache.get(prefer.reader_id) or compare_words(_doc_text(prefer.doc))
+    disagree = 0
+    other_counts: list[int] = []
+    for other in others:
+        if other.doc is None:
+            continue
+        other_words = word_cache.get(other.reader_id) or compare_words(_doc_text(other.doc))
+        other_counts.append(len(other_words))
+        if word_jaccard(prefer_words, other_words) < WORD_JACCARD_MIN:
+            disagree += 1
+    if disagree > len(others) / 2 and "word_delta" not in reasons:
+        reasons.append("word_delta")
+    if other_counts:
+        median = sorted(other_counts)[len(other_counts) // 2]
+        if _token_delta_flag(
+            len(prefer_words),
+            median,
+            abs_min=FILE_TOKEN_DELTA_ABS,
+            ratio=FILE_TOKEN_DELTA_RATIO,
+        ) and "word_delta" not in reasons:
+            reasons.append("word_delta")
     return reasons
 
 
@@ -281,30 +415,26 @@ def _page_reasons(
     *,
     left_structured: bool = True,
     right_structured: bool = True,
+    left_words: Sequence[str] | None = None,
+    right_words: Sequence[str] | None = None,
 ) -> list[str]:
     reasons: list[str] = []
-    left_len = _normalized_len(_page_text(left_items))
-    right_len = _normalized_len(_page_text(right_items))
-    if bool(left_len) != bool(right_len) and max(left_len, right_len) >= PAGE_EMPTY_MIN_CHARS:
+    if left_words is None:
+        left_words = compare_words(_page_text(left_items))
+    if right_words is None:
+        right_words = compare_words(_page_text(right_items))
+    left_n, right_n = len(left_words), len(right_words)
+    if (left_n == 0) != (right_n == 0) and max(left_n, right_n) >= PAGE_EMPTY_MIN_WORDS:
         reasons.append("empty_page")
-    if _char_delta_flag(
-        left_len,
-        right_len,
-        abs_min=PAGE_CHAR_DELTA_ABS,
-        ratio=PAGE_CHAR_DELTA_RATIO,
+    elif _word_lists_disagree(
+        left_words,
+        right_words,
+        abs_min=PAGE_TOKEN_DELTA_ABS,
+        ratio=PAGE_TOKEN_DELTA_RATIO,
     ):
-        reasons.append("char_delta")
-    if left_structured and right_structured and left_len and right_len:
-        left_kinds = {item.kind for item in left_items}
-        right_kinds = {item.kind for item in right_items}
-        left_heads = sum(1 for item in left_items if item.kind == "heading")
-        right_heads = sum(1 for item in right_items if item.kind == "heading")
-        table_mismatch = ("table" in left_kinds) != ("table" in right_kinds)
-        heading_mismatch = ((left_heads == 0) != (right_heads == 0)) and max(
-            left_heads, right_heads
-        ) >= 2
-        if table_mismatch or heading_mismatch:
-            reasons.append("role_heading")
+        reasons.append("word_delta")
+    # Structure / heading role is display-only once words agree.
+    _ = (left_structured, right_structured)
     return reasons
 
 
@@ -324,19 +454,165 @@ def _samples_for_file(runs: Sequence[ReaderRun]) -> dict[str, str]:
     return samples
 
 
-def _samples_for_page(runs: Sequence[ReaderRun], page: int) -> dict[str, str]:
+def _samples_for_page(
+    runs: Sequence[ReaderRun],
+    page: int,
+    *,
+    page_maps: dict[str, dict[int, list]] | None = None,
+) -> dict[str, str]:
     samples: dict[str, str] = {}
     for run in runs:
         if run.doc is None:
             samples[run.reader_id] = run.error or "(no output)"
             continue
-        samples[run.reader_id] = _clip(_page_text(_page_map(run.doc).get(page, [])))
+        pages = (page_maps or {}).get(run.reader_id) or _page_map(run.doc)
+        samples[run.reader_id] = _clip(_page_text(pages.get(page, [])))
     return samples
 
 
 def _pdf_paths(settings: Settings, paths: Sequence[str | Path] | None) -> list[Path]:
     files = corpus_files(settings.raw_docs_dir, paths)
     return [path for path in files if path.suffix.lower() == ".pdf"]
+
+
+def _agree_prefer_id(runs: Sequence[ReaderRun]) -> str:
+    """Default reader when stripped words agree: first PDF_READER_PREFERENCE success."""
+    ok_ids = [run.reader_id for run in runs if run.doc is not None and not run.error]
+    ok = set(ok_ids)
+    for reader_id in PDF_READER_PREFERENCE:
+        if reader_id in ok:
+            return reader_id
+    return ok_ids[0] if ok_ids else ""
+
+
+def _load_sidecar_run(settings: Settings, reader_id: str, source: str) -> ReaderRun:
+    path = sidecar_path(settings, reader_id, source)
+    run = ReaderRun(reader_id=reader_id, state="active", sidecar=str(path))
+    if not path.is_file():
+        run.state = "error"
+        run.error = f"missing sidecar: {path}"
+        return run
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        run.doc = document_from_dict(raw)
+    except Exception as exc:
+        run.state = "error"
+        run.error = f"sidecar: {exc}"
+    return run
+
+
+def _flag_runs(
+    source: str,
+    runs: Sequence[ReaderRun],
+    *,
+    settings: Settings,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Build file/page flag rows for one source. Returns (rows, file_flags, page_flags)."""
+    successes = [run for run in runs if run.doc is not None]
+    file_reasons: list[str] = []
+    if any(run.error for run in runs):
+        file_reasons.append("reader_error")
+    if any(run.state == "timeout" for run in runs):
+        file_reasons.append("timeout")
+    for reason in _consensus_file_reasons(runs):
+        if reason not in file_reasons:
+            file_reasons.append(reason)
+    notes = []
+    if not settings.allow_external_calls:
+        notes.append("air_gap")
+    for run in runs:
+        license_note = READER_LICENSE_NOTES.get(run.reader_id)
+        if license_note:
+            notes.append(f"{run.reader_id}:{license_note}")
+
+    rows: list[dict[str, Any]] = []
+    flagged_files = 0
+    flagged_pages = 0
+    prefer = _agree_prefer_id(runs)
+    if file_reasons:
+        flagged_files = 1
+        rows.append(
+            {
+                "kind": "file_flag",
+                "source": source,
+                "reasons": file_reasons,
+                "notes": notes,
+                "readers": [run.reader_id for run in runs],
+                "samples": _samples_for_file(runs),
+                "agree_prefer": "",
+            }
+        )
+    else:
+        rows.append(
+            {
+                "kind": "file_agree",
+                "source": source,
+                "prefer": prefer,
+                "readers": [run.reader_id for run in runs],
+                "notes": notes,
+            }
+        )
+
+    page_maps = {
+        run.reader_id: _page_map(run.doc)  # type: ignore[arg-type]
+        for run in successes
+        if run.doc is not None
+    }
+    page_words = {
+        (reader_id, page): compare_words(_page_text(items))
+        for reader_id, pages_for_reader in page_maps.items()
+        for page, items in pages_for_reader.items()
+    }
+    pages: set[int] = set()
+    for mapped in page_maps.values():
+        pages.update(mapped.keys())
+    name = Path(source).name
+    for hot_name, hot_page in HOT_PAGES:
+        if name == hot_name:
+            pages.add(hot_page)
+    structured = {
+        run.reader_id: _has_structure(run.doc)
+        for run in successes
+        if run.doc is not None
+    }
+    # Files whose stripped words agree stay off the page queue, except hot pages.
+    inspect_pages = bool(file_reasons)
+    for page in sorted(pages):
+        reasons: list[str] = []
+        if inspect_pages:
+            # File pick covers word disagreement; queue pages only when a reader
+            # is empty vs peers, which a file-level prefer cannot fix alone.
+            page_runs = []
+            for run in successes:
+                items = page_maps.get(run.reader_id, {}).get(page, [])
+                page_runs.append((run, items))
+            for i, (left_run, left_items) in enumerate(page_runs):
+                for right_run, right_items in page_runs[i + 1 :]:
+                    for reason in _page_reasons(
+                        left_items,
+                        right_items,
+                        left_structured=structured.get(left_run.reader_id, False),
+                        right_structured=structured.get(right_run.reader_id, False),
+                        left_words=page_words.get((left_run.reader_id, page)),
+                        right_words=page_words.get((right_run.reader_id, page)),
+                    ):
+                        if reason == "empty_page" and reason not in reasons:
+                            reasons.append(reason)
+        if _is_hot_page(source, page) and "hot_page" not in reasons:
+            reasons.append("hot_page")
+        if not reasons:
+            continue
+        flagged_pages += 1
+        rows.append(
+            {
+                "kind": "page_flag",
+                "source": source,
+                "page": page,
+                "reasons": reasons,
+                "samples": _samples_for_page(runs, page, page_maps=page_maps),
+            }
+        )
+    return rows, flagged_files, flagged_pages
 
 
 def compare_readers(
@@ -348,8 +624,18 @@ def compare_readers(
     timeout_s: int = DEFAULT_TIMEOUT_S,
     report_path: Path | None = None,
     on_status: Callable[[str], None] | None = None,
+    from_sidecars: bool = False,
+    llm: bool = False,
+    llm_client: Any = None,
+    llm_complete: Callable[..., Any] | None = None,
+    llm_probe: Callable[..., Any] | None = None,
 ) -> CompareResult:
-    """Run enabled PDF readers sequentially and write sidecars + a diff report."""
+    """Run enabled PDF readers sequentially and write sidecars + a diff report.
+
+    When `from_sidecars=True`, skip reader execution and re-flag existing Mill
+    sidecars. Use this after changing compare rules.
+    When `llm=True`, run the opt-in local shortlist after flags are written.
+    """
     readers_raw = (
         readers_raw if readers_raw is not None else ",".join(settings.readers)
     )
@@ -379,16 +665,22 @@ def compare_readers(
         "readers_raw": readers_raw,
         "readers_disable": disable_raw,
         "timeout_s": timeout_s,
+        "from_sidecars": from_sidecars,
+        "compare_rule": "stripped_words",
+        "agree_prefer": PDF_READER_PREFERENCE[0],
         "allow_external_calls": settings.allow_external_calls,
         "air_gap": (not settings.allow_external_calls),
         "license_notes": READER_LICENSE_NOTES,
         "skipped_readers": skipped,
         "hot_pages": [{"file": name, "page": page} for name, page in HOT_PAGES],
+        "llm_shortlist": False,
+        "llm_model": "",
     }
 
     rows: list[dict[str, Any]] = [header]
     flagged_files = 0
     flagged_pages = 0
+    agreed_files = 0
     active_reader = None
 
     for index, path in enumerate(pdfs, 1):
@@ -399,117 +691,96 @@ def compare_readers(
             )
         )
         runs: list[ReaderRun] = []
-        for reader in enabled:
-            if active_reader is not None and active_reader is not reader:
-                _unload(active_reader)
-            active_reader = reader
-            if on_status is not None:
-                on_status(
-                    f"Compare {index} of {len(pdfs)}: {path.name} [{reader.id}]"
-                )
-            started = time.perf_counter()
-            run = ReaderRun(reader_id=reader.id, state="active")
-            try:
-                doc = _read_with_timeout(reader, path, timeout_s)
-                run.doc = doc
-                dest = sidecar_path(settings, reader.id, source)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(
-                    json.dumps(document_to_dict(doc), ensure_ascii=False, indent=2)
-                    + "\n",
-                    encoding="utf-8",
-                )
-                run.sidecar = str(dest)
-            except ReaderTimeout as exc:
-                run.error = f"timeout: {exc}"
-                run.state = "timeout"
-            except Exception as exc:
-                run.error = str(exc)
-                run.state = "error"
-            run.wall_s = time.perf_counter() - started
-            runs.append(run)
-            rows.append(_metrics_row(source, run))
+        if from_sidecars:
+            reader_ids = [reader.id for reader in enabled]
+            if not reader_ids:
+                # Fall back to any PDF reader that already wrote a sidecar.
+                reader_ids = [
+                    reader.id
+                    for reader in list_readers()
+                    if ".pdf" in reader.extensions
+                    and sidecar_path(settings, reader.id, source).is_file()
+                ]
+            for reader_id in reader_ids:
+                if on_status is not None:
+                    on_status(
+                        f"Reflag {index} of {len(pdfs)}: {path.name} [{reader_id}]"
+                    )
+                run = _load_sidecar_run(settings, reader_id, source)
+                runs.append(run)
+                rows.append(_metrics_row(source, run))
+        else:
+            for reader in enabled:
+                if active_reader is not None and active_reader is not reader:
+                    _unload(active_reader)
+                active_reader = reader
+                if on_status is not None:
+                    on_status(
+                        f"Compare {index} of {len(pdfs)}: {path.name} [{reader.id}]"
+                    )
+                started = time.perf_counter()
+                run = ReaderRun(reader_id=reader.id, state="active")
+                try:
+                    doc = _read_with_timeout(reader, path, timeout_s)
+                    run.doc = doc
+                    dest = sidecar_path(settings, reader.id, source)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_write_text(
+                        dest,
+                        json.dumps(document_to_dict(doc), ensure_ascii=False, indent=2)
+                        + "\n",
+                    )
+                    run.sidecar = str(dest)
+                except ReaderTimeout as exc:
+                    run.error = f"timeout: {exc}"
+                    run.state = "timeout"
+                except Exception as exc:
+                    run.error = str(exc)
+                    run.state = "error"
+                run.wall_s = time.perf_counter() - started
+                runs.append(run)
+                rows.append(_metrics_row(source, run))
 
-        successes = [run for run in runs if run.doc is not None]
-        file_reasons: list[str] = []
-        if any(run.error for run in runs):
-            file_reasons.append("reader_error")
-        if any(run.state == "timeout" for run in runs):
-            file_reasons.append("timeout")
-        for i, left in enumerate(successes):
-            for right in successes[i + 1 :]:
-                for reason in _pair_file_reasons(left, right):
-                    if reason not in file_reasons:
-                        file_reasons.append(reason)
-        notes = []
-        if not settings.allow_external_calls:
-            notes.append("air_gap")
-        for run in runs:
-            license_note = READER_LICENSE_NOTES.get(run.reader_id)
-            if license_note:
-                notes.append(f"{run.reader_id}:{license_note}")
-        if file_reasons:
-            flagged_files += 1
-            rows.append(
-                {
-                    "kind": "file_flag",
-                    "source": source,
-                    "reasons": file_reasons,
-                    "notes": notes,
-                    "readers": [run.reader_id for run in runs],
-                    "samples": _samples_for_file(runs),
-                }
-            )
-
-        pages: set[int] = set()
-        for run in successes:
-            pages.update(_page_map(run.doc).keys())  # type: ignore[union-attr]
-        name = Path(source).name
-        for hot_name, hot_page in HOT_PAGES:
-            if name == hot_name:
-                pages.add(hot_page)
-        structured = {
-            run.reader_id: _has_structure(run.doc)
-            for run in successes
-            if run.doc is not None
-        }
-        for page in sorted(pages):
-            reasons: list[str] = []
-            page_runs = []
-            for run in successes:
-                items = _page_map(run.doc).get(page, [])  # type: ignore[union-attr]
-                page_runs.append((run, items))
-            for i, (left_run, left_items) in enumerate(page_runs):
-                for right_run, right_items in page_runs[i + 1 :]:
-                    for reason in _page_reasons(
-                        left_items,
-                        right_items,
-                        left_structured=structured.get(left_run.reader_id, False),
-                        right_structured=structured.get(right_run.reader_id, False),
-                    ):
-                        if reason not in reasons:
-                            reasons.append(reason)
-            if _is_hot_page(source, page) and "hot_page" not in reasons:
-                reasons.append("hot_page")
-            if not reasons:
-                continue
-            flagged_pages += 1
-            rows.append(
-                {
-                    "kind": "page_flag",
-                    "source": source,
-                    "page": page,
-                    "reasons": reasons,
-                    "samples": _samples_for_page(runs, page),
-                }
-            )
+        file_rows, file_n, page_n = _flag_runs(source, runs, settings=settings)
+        rows.extend(file_rows)
+        flagged_files += file_n
+        flagged_pages += page_n
+        if file_n == 0:
+            agreed_files += 1
 
     if active_reader is not None:
         _unload(active_reader)
 
+    header["agreed_files"] = agreed_files
+    header["flagged_files"] = flagged_files
+    header["flagged_pages"] = flagged_pages
+
     with out.open("w", encoding="utf-8") as fh:
         for row in rows:
             fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+
+    if llm:
+        from grain.readers.shortlist import shortlist_readers, stamp_compare_report
+
+        shortlist = shortlist_readers(
+            settings,
+            rows,
+            report_path=out,
+            client=llm_client,
+            complete_fn=llm_complete,
+            probe_fn=llm_probe,
+            on_status=on_status,
+        )
+        stamp_compare_report(out, shortlist)
+        header["llm_shortlist"] = True
+        header["llm_model"] = shortlist.llm_model
+        header["llm_ok"] = shortlist.llm_ok
+        header["llm_error"] = shortlist.error
+        header["llm_suggested"] = shortlist.suggested
+        header["llm_pending"] = shortlist.pending_llm
+        header["llm_failed"] = shortlist.failed
+        if rows:
+            rows[0] = header
 
     return CompareResult(
         report_path=out,

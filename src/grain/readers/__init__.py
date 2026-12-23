@@ -196,13 +196,19 @@ def read_mill_document(
     readers_raw: str | None = None,
     disable_raw: str | None = None,
     fallback: str | None = None,
+    prefer: str | None = None,
+    page_prefers: dict[int, str] | None = None,
     on_reader: Callable[[str], None] | None = None,
 ) -> MillDocument:
     """Read through DocumentReader modules.
 
-    PDFs: run every enabled available module sequentially, then pick the
-    preferred success. ``fallback`` runs once only if the enabled set yields
-    nothing, and never if that reader is disabled.
+    PDFs: run enabled modules in preference order and stop at the first
+    non-empty success. When a human `prefer` override is supplied, run it first
+    and use it directly on success (falling back to the enabled set on error).
+    Optional `page_prefers` (`{page: reader_id}`) splices preferred page items
+    into the winning document. Each reader is unloaded after it runs.
+    ``fallback`` runs once only if the enabled set yields nothing, and never if
+    that reader is disabled.
     Empty output from a completed reader is success (0 items), not a crash.
     """
     path = Path(path)
@@ -215,19 +221,32 @@ def read_mill_document(
     else:
         fallback_id = parse_pdf_reader_fallback(fallback)
 
+    prefer_id = (prefer or "").strip().lower()
+    prefer_reader: DocumentReader | None = None
+    if prefer_id:
+        candidate = _READERS.get(prefer_id)
+        if candidate is not None and candidate.available():
+            prefer_reader = candidate
+
+    page_pref_map = {
+        int(p): str(rid).strip().lower()
+        for p, rid in (page_prefers or {}).items()
+        if str(rid or "").strip()
+    }
+
     can_fallback = (
         path.suffix.lower() == ".pdf"
         and bool(fallback_id)
         and fallback_id not in disabled
         and fallback_id not in {r.id for r in enabled}
     )
-    if not enabled and not can_fallback:
+    if not enabled and prefer_reader is None and not can_fallback:
         raise RuntimeError(f"no available reader for {path}")
 
     errors: list[str] = []
     successes: list[MillDocument] = []
     empties: list[MillDocument] = []
-    preferred = _preferred_reader_id(
+    preferred = prefer_reader.id if prefer_reader is not None else _preferred_reader_id(
         path,
         enabled,
         readers_raw=readers_raw,
@@ -235,7 +254,19 @@ def read_mill_document(
         fallback_id=fallback_id,
     )
 
-    def _run(reader: DocumentReader) -> None:
+    docs_by_reader: dict[str, MillDocument] = {}
+
+    def _unload(reader: DocumentReader) -> None:
+        unload = getattr(reader, "unload", None)
+        if callable(unload):
+            try:
+                unload()
+            except Exception:
+                pass
+
+    def _run(reader: DocumentReader) -> MillDocument | None:
+        if reader.id in docs_by_reader:
+            return docs_by_reader[reader.id]
         if on_reader is not None:
             on_reader(reader.id)
         try:
@@ -243,14 +274,29 @@ def read_mill_document(
         except Exception as exc:
             errors.append(f"{reader.id}: {exc}")
             print(f"reader {reader.id} failed {path.name}: {exc}")
-            return
+            _unload(reader)
+            return None
+        docs_by_reader[reader.id] = doc
+        _unload(reader)
         if not doc.items:
             empties.append(doc)
-            return
+            return doc
         successes.append(doc)
+        return doc
 
-    for reader in enabled:
-        _run(reader)
+    if prefer_reader is not None:
+        pref_doc = _run(prefer_reader)
+        if pref_doc is None or not pref_doc.items:
+            for reader in enabled:
+                if reader.id != prefer_reader.id:
+                    got = _run(reader)
+                    if got is not None and got.items:
+                        break
+    else:
+        for reader in enabled:
+            got = _run(reader)
+            if got is not None and got.items:
+                break
 
     if not successes and can_fallback:
         try:
@@ -270,7 +316,29 @@ def read_mill_document(
         if doc.reader_id == preferred:
             winner = doc
             break
-    ran = tuple(d.reader_id for d in (*successes, *empties))
+
+    # Apply per-page human reader overrides when present.
+    if page_pref_map:
+        for target_rid in sorted(set(page_pref_map.values())):
+            if target_rid in docs_by_reader:
+                continue
+            cand = _READERS.get(target_rid)
+            if cand is not None and cand.available():
+                _run(cand)
+        merged_items = list(winner.items)
+        for page_num, target_rid in sorted(page_pref_map.items()):
+            alt_doc = docs_by_reader.get(target_rid)
+            if alt_doc is None:
+                continue
+            alt_page_items = [it for it in alt_doc.items if it.locator == page_num]
+            if not alt_page_items:
+                continue
+            before = [it for it in merged_items if it.locator < page_num]
+            after = [it for it in merged_items if it.locator > page_num]
+            merged_items = before + alt_page_items + after
+        winner = replace(winner, items=tuple(merged_items))
+
+    ran = tuple(docs_by_reader.keys())
     fallback_from = preferred if winner.reader_id != preferred else ""
     return replace(
         winner,

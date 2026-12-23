@@ -229,7 +229,7 @@ If a query finds the right page but drops a governing condition, fix chunking / 
 
 ## Step 4 — Provenance & structure
 
-`grain/readers/` is a plugin package (same modular idea as `grain/packs/` and `grain/needles/`): builtin extractors plus optional PDF modules behind `DocumentReader`. Chunks are still page-local `pack_blocks` windows until later Step 4 phases; `resolve` returns the matched chunk. Step 4 keeps layout through ingest and bakeoff-picks which PDF modules to ship as defaults.
+`grain/readers/` is a plugin package (same modular idea as `grain/packs/` and `grain/needles/`): builtin extractors plus optional PDF modules behind `DocumentReader`. Structured files chunk on heading / item / table boundaries; thin files still use page-local `pack_blocks` windows. `resolve` returns the matched chunk. Step 4 keeps layout through ingest and bakeoff-picks which PDF modules to ship as defaults.
 
 ### Reader modules (plugin seam)
 
@@ -334,22 +334,24 @@ Build order is 0 → 10. Interface + modules (+ GUI reader toggles) → sequenti
 - Default: all enabled PDF readers. `--readers` / `READERS_DISABLE` narrow the set. Runs **sequentially**: one reader fully done (or failed/timed out) before the next starts; one file at a time by default. No thread/process fan-out across readers — minimize peak GPU/RAM.
 - Write Mill shadow sidecars under `data/processed/.../structure/<reader_id>/` (Mill JSON only).
 - Emit a diff report (`data/runs/…-reader-diff.jsonl` or equivalent):
-  - **File-level flags:** reader error/timeout, empty doc vs peers, large total char delta, structure-count delta (headings/tables/figures), license/air-gap notes.
-  - **Page-level flags:** empty vs non-empty, char-count delta above threshold, role/heading mismatch, known hot pages (e.g. NIOSH-87 page 5) always sampled.
-- Unflagged pages/files = agreement within noise; only flagged rows enter the LLM/human queues.
+  - Compare **stripped words** (Markdown/HTML/table chrome removed), not raw formatting.
+  - **File-level flags:** reader error/timeout, empty doc vs peers, preferred reader (`docling` first) disagreeing with the majority on stripped words, or token drop/inflate vs the median peer (e.g. repeated colspan cells). Heading/table markup differences alone do not flag.
+  - **Page-level flags:** known hot pages (e.g. NIOSH-87 page 5), plus empty-vs-non-empty pages on files that already failed the file compare. File-level prefer covers word disagreement.
+  - Files whose words agree record `file_agree` with the default prefer (`docling` when it succeeded). Human `prefer:` still wins.
+- Unflagged pages/files = agreement within noise; only flagged rows enter the LLM/human queues. `compare-readers --from-sidecars` reflags without re-running readers.
 - Metrics kept for every reader × file even when unflagged: pages with text, chars, wall time, errors.
 - GUI: start sequential compare/ingest with the current enabled set; progress shows file + reader id; open the diff list and side-by-side samples.
 
 **Done when:** sequential compare completes on the seed PDFs without overlapping reader processes; CLI and GUI both surface the diff artifact for every flagged page and file with side-by-side Mill text samples.
 
-### Phase 3 — Local LLM shortlist (opt-in)
+### Phase 3 — Local LLM shortlist (opt-in) (done)
 - For each flagged page/file, call the **local** chat endpoint with structured output only: `{reader_id, confidence, reason_codes[], notes}`. Inputs are Mill text excerpts + metric deltas, never vendor SDK objects.
 - Off by default; enable explicitly for compare. Stamp the LLM model on the compare run. Fail closed if the local server is down — leave items `pending_llm`, do not invent picks.
 - LLM suggestions write to a generated file (`data/processed/.../readers.suggested.yaml`) that humans can override; re-running compare may refresh suggestions but must not clobber human tags.
 
 **Done when:** flagged diffs have LLM suggestions or an explicit `pending_llm` / error; GUI review rows show that suggestion; no live-index mutation from this stage alone.
 
-### Phase 4 — Human verification + tagging
+### Phase 4 — Human verification + tagging (done)
 - HITL queue on **CLI and Workbench**: show flagged pages/files, peer samples, LLM suggestion, accept / override / tag. GUI is the primary operator surface; CLI stays scriptable.
 - Curated override file (`config/readers.review.yaml` or `<corpus>/readers.review.yaml`):
   - `prefer:` — force reader id for a source or page range
@@ -361,21 +363,21 @@ Build order is 0 → 10. Interface + modules (+ GUI reader toggles) → sequenti
 
 **Done when:** a human can clear the seed-corpus diff queue from the GUI (and CLI); enabled reader set, indexed flour, and any per-file prefers are set from verified tags, not from raw LLM output. Redundant modules can be disabled in the GUI without removing the plugin.
 
-### Phase 5 — Structure sidecars
+### Phase 5 — Structure sidecars (done)
 - Persist the Mill structure for the **active** (or human-preferred) reader per source (`…/structure/<hash>.json` or a Lance sidecar table). Other formats write what the built-in reader emitted.
 - `rebuild` recreates sidecars. `delete_source` / `status` drop them with the file.
 - Store Mill JSON only. No vendor objects on disk in the processed tree. Manifest records `reader` (and `fallback_from` / review tag when used).
 
 **Done when:** ingest writes a sidecar per successful source; rebuild recreates them; deleting a source removes them.
 
-### Phase 6 — Heading breadcrumbs on spans
+### Phase 6 — Heading breadcrumbs on spans (done)
 - Attach `headings: list[str]` to stored spans and to the full Span from `resolve()`.
 - Keep `SpanRef` thin (`id` / `source` / `page` / `score`).
 - Nested Lance metadata carries headings. Thin-structure spans (baseline / failed structure) get `[]`.
 
 **Done when:** `resolve(id)` returns headings when the active reader supplied them; query JSON stays SpanRef-shaped.
 
-### Phase 7 — Structure-aware chunking
+### Phase 7 — Structure-aware chunking (done)
 - Split on heading / item / table boundaries first. Fall back to today’s char windows + overlap when a file has no usable structure (baseline-thin PDFs, scans with only page text, plain TXT).
 - Do not split a governing condition off its clause when a heading or item boundary exists.
 - Repeat table headers across split table chunks when the sidecar has them.

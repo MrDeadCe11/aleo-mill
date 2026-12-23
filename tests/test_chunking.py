@@ -1,0 +1,301 @@
+"""Phase 7: structure-aware chunking with window fallback."""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from grain.ingest import (
+    Ingestor,
+    has_usable_structure,
+    pack_structure_items,
+    split_table_chunks,
+)
+from grain.readers import MillDocument, MillItem, register_reader, unregister_reader
+from grain.store import LanceStore
+from tests.test_reader_review import _StubEmbeddings, _temp_settings
+from tests.test_store import _FakeEmbeddings, _settings
+
+SEED_SCAN = (
+    Path(__file__).resolve().parent.parent
+    / "data"
+    / "raw"
+    / "niosh"
+    / "niosh-87-113-confined-spaces.pdf"
+)
+
+
+class _StructuredPdfReader:
+    extensions = frozenset({".pdf"})
+    id = "chunkpdf"
+
+    def available(self) -> bool:
+        return True
+
+    def read(self, path: Path) -> MillDocument:
+        source = str(path.resolve())
+        condition = (
+            "If the mixer is still energized, lock out the disconnect "
+            "before opening the guard."
+        )
+        table = "\n".join(
+            [
+                "| Step | Action |",
+                "| --- | --- |",
+                "| 1 | Notify affected employees |",
+                "| 2 | Shut down the mixer |",
+                "| 3 | Isolate energy sources |",
+                "| 4 | Apply locks and tags |",
+                "| 5 | Verify zero energy |",
+            ]
+        )
+        return MillDocument(
+            source=source,
+            reader_id=self.id,
+            locator_type="page",
+            items=(
+                MillItem(
+                    kind="heading",
+                    text="Lockout procedure",
+                    headings=("Safety", "Lockout procedure"),
+                    locator=1,
+                ),
+                MillItem(
+                    kind="paragraph",
+                    text=condition,
+                    headings=("Safety", "Lockout procedure"),
+                    locator=1,
+                ),
+                MillItem(
+                    kind="heading",
+                    text="Startup",
+                    headings=("Safety", "Startup"),
+                    locator=1,
+                ),
+                MillItem(
+                    kind="paragraph",
+                    text="Clear the area and remove locks only after the work is complete.",
+                    headings=("Safety", "Startup"),
+                    locator=1,
+                ),
+                MillItem(
+                    kind="table",
+                    text=table,
+                    headings=("Safety", "Startup"),
+                    locator=1,
+                ),
+            ),
+        )
+
+
+class _ThinPdfReader:
+    extensions = frozenset({".pdf"})
+    id = "thinpdf"
+
+    def available(self) -> bool:
+        return True
+
+    def read(self, path: Path) -> MillDocument:
+        text = (
+            "Page text without headings. " * 40
+            + "\n\n"
+            + "Second block of unstructured scan text. " * 40
+        )
+        return MillDocument(
+            source=str(path.resolve()),
+            reader_id=self.id,
+            locator_type="page",
+            items=(
+                MillItem(
+                    kind="paragraph",
+                    text=text,
+                    headings=(),
+                    locator=1,
+                ),
+            ),
+        )
+
+
+class StructureChunkingTests(unittest.TestCase):
+    def test_usable_structure_detects_headings_not_flat_pages(self) -> None:
+        structured = (
+            MillItem(kind="heading", text="Scope", headings=("Scope",), locator=1),
+        )
+        thin = (
+            MillItem(kind="paragraph", text="Flat page.", headings=(), locator=1),
+        )
+        self.assertTrue(has_usable_structure(structured))
+        self.assertFalse(has_usable_structure(thin))
+
+    def test_heading_boundary_keeps_condition_with_clause(self) -> None:
+        condition = (
+            "If the mixer is still energized, lock out the disconnect "
+            "before opening the guard."
+        )
+        items = (
+            MillItem(
+                kind="heading",
+                text="Lockout procedure",
+                headings=("Lockout procedure",),
+                locator=1,
+            ),
+            MillItem(
+                kind="paragraph",
+                text=condition,
+                headings=("Lockout procedure",),
+                locator=1,
+            ),
+            MillItem(
+                kind="heading",
+                text="Startup",
+                headings=("Startup",),
+                locator=1,
+            ),
+            MillItem(
+                kind="paragraph",
+                text="Remove locks only after the work is complete.",
+                headings=("Startup",),
+                locator=1,
+            ),
+        )
+        packed = pack_structure_items(items, size=200)
+        texts = [text for text, _crumb in packed]
+        self.assertTrue(any(condition in text for text in texts))
+        mixed = [
+            text
+            for text in texts
+            if "lock out the disconnect" in text and "Remove locks only" in text
+        ]
+        self.assertEqual(mixed, [])
+        lockout = next(text for text in texts if condition in text)
+        self.assertIn("Lockout procedure", lockout)
+
+    def test_split_table_repeats_header(self) -> None:
+        table = "\n".join(
+            [
+                "| Step | Action |",
+                "| --- | --- |",
+                "| 1 | Notify affected employees |",
+                "| 2 | Shut down the mixer |",
+                "| 3 | Isolate energy sources |",
+                "| 4 | Apply locks and tags |",
+            ]
+        )
+        chunks = split_table_chunks(table, size=70)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertTrue(chunk.startswith("| Step | Action |"))
+            self.assertIn("| --- | --- |", chunk)
+
+    def test_structured_ingest_emits_item_bounded_chunks(self) -> None:
+        register_reader(_StructuredPdfReader())
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                settings = replace(
+                    _temp_settings(Path(tmp)),
+                    readers=("chunkpdf",),
+                    readers_disable=(),
+                    pdf_reader_fallback="",
+                    chunk_size=120,
+                    chunk_overlap=20,
+                )
+                pdf = settings.raw_docs_dir / "manual.pdf"
+                pdf.write_bytes(b"%PDF-1.4\n")
+                store = LanceStore(settings.lance_dir, settings.collection_name)
+                wrote = Ingestor(
+                    settings, embeddings=_StubEmbeddings(), store=store
+                ).run(rebuild=True)
+                self.assertGreater(wrote, 0)
+                texts = [str(row["text"]) for row in store.iter_spans()]
+                self.assertTrue(
+                    any(
+                        "If the mixer is still energized, lock out the disconnect"
+                        in text
+                        and "before opening the guard." in text
+                        for text in texts
+                    )
+                )
+                self.assertFalse(
+                    any(
+                        "before opening the guard." in text
+                        and "remove locks only" in text.lower()
+                        for text in texts
+                    )
+                )
+                table_chunks = [text for text in texts if "| Step | Action |" in text]
+                self.assertGreater(len(table_chunks), 1)
+                header_chunks = [
+                    chunk
+                    for chunk in table_chunks
+                    if chunk.startswith("| Step | Action |")
+                ]
+                self.assertGreaterEqual(len(header_chunks), 1)
+                for chunk in table_chunks:
+                    self.assertIn("| --- | --- |", chunk)
+        finally:
+            unregister_reader("chunkpdf")
+
+    def test_thin_pdf_and_txt_still_ingest_with_window_fallback(self) -> None:
+        register_reader(_ThinPdfReader())
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                settings = replace(
+                    _temp_settings(Path(tmp)),
+                    readers=("thinpdf",),
+                    readers_disable=(),
+                    pdf_reader_fallback="",
+                    chunk_size=180,
+                    chunk_overlap=20,
+                )
+                pdf = settings.raw_docs_dir / "scan.pdf"
+                pdf.write_bytes(b"%PDF-1.4\n")
+                note = settings.raw_docs_dir / "note.txt"
+                note.write_text(
+                    "Plain text note. " * 30 + "\n\n" + "Second paragraph. " * 30,
+                    encoding="utf-8",
+                )
+                store = LanceStore(settings.lance_dir, settings.collection_name)
+                wrote = Ingestor(
+                    settings, embeddings=_StubEmbeddings(), store=store
+                ).run(rebuild=True)
+                self.assertGreater(wrote, 1)
+                rows = list(store.iter_spans())
+                sources = {Path(str(row["source"])).name for row in rows}
+                self.assertEqual(sources, {"scan.pdf", "note.txt"})
+                scan_chunks = [
+                    row for row in rows if Path(str(row["source"])).name == "scan.pdf"
+                ]
+                note_chunks = [
+                    row for row in rows if Path(str(row["source"])).name == "note.txt"
+                ]
+                self.assertGreater(len(scan_chunks), 1)
+                self.assertGreater(len(note_chunks), 1)
+                self.assertTrue(all(not row.get("headings") for row in scan_chunks))
+                self.assertTrue(all(not row.get("headings") for row in note_chunks))
+        finally:
+            unregister_reader("thinpdf")
+
+    def test_niosh_scan_still_ingests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(
+                _settings(Path(tmp)),
+                readers=("pypdf",),
+                readers_disable=(),
+                pdf_reader_fallback="",
+            )
+            settings.raw_docs_dir.mkdir(parents=True, exist_ok=True)
+            dest = settings.raw_docs_dir / "scan-niosh.pdf"
+            shutil.copy(SEED_SCAN, dest)
+            store = LanceStore(settings.lance_dir, settings.collection_name)
+            wrote = Ingestor(
+                settings, embeddings=_FakeEmbeddings(), store=store
+            ).run(rebuild=True)
+            self.assertGreater(wrote, 0)
+            self.assertTrue(list(store.iter_spans()))
+
+
+if __name__ == "__main__":
+    unittest.main()

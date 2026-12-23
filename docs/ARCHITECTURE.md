@@ -45,7 +45,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `grain/hygiene.py` | NFKC/ligature/de-hyphen, Unicode tokenize, layout roles, header/footer strip, path guards, diversity |
 | `grain/packs/` | `language/` + `context/` packs; `LANGUAGE_PACKS` (default `en`) / `CONTEXT_PACKS` (default `base`) |
 | `grain/spans.py` | Content-addressed `span_id`, `SpanRef` builders |
-| `grain/ingest.py` | Digester: walk corpus → **reader interface** → chunk → manifest → batched embed → Layer-1 needles |
+| `grain/ingest.py` | Digester: walk corpus → **reader interface** → structure-aware chunk (window fallback) → manifest → batched embed → Layer-1 needles |
 | `grain/embeddings.py` | Local SentenceTransformer embedder (offline-first HF cache) |
 | `grain/store.py` | `SpanStore` protocol + `LanceStore` (vectors, FTS, files manifest, meta stamp, needles) |
 | `grain/needles/` | Layer-1 extractors, Layer-2 discover, HITL overrides, apply, query matcher |
@@ -65,7 +65,7 @@ Same pattern across packs, needles, and readers: **protocol + `register_*` + con
 
 | Seam | Today | Planned direction |
 |---|---|---|
-| Document reader | Builtin + optional PDF modules; sequential compare writes Mill sidecars + `data/runs/*-reader-diff.jsonl` | Opt-in local LLM shortlist → human `readers.review.yaml` |
+| Document reader | Builtin + optional PDF modules; sequential compare writes bakeoff shadows under `structure/<reader_id>/`; ingest writes the active Mill sidecar `structure/<digest>.json`; opt-in `--llm` writes advisory `readers.suggested.yaml` | Human `readers.review.yaml` remains the index authority |
 | OCR / HTR | Tesseract print in `grain/readers/builtin/` | Multi-hypothesis `alts`, boxes, quality, English form handwriting |
 | Normalizer / hygiene | `grain/hygiene.py` + `grain/packs/` | Script normalizers (polytonic Greek, …) via `register_language` / `register_context` |
 | Embeddings | `LocalEmbeddings` | Embedder interface; in index stamp |

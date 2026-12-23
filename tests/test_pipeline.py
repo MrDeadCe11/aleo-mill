@@ -70,6 +70,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(res.spans[0]["source"], "osha3186.pdf")
         self.assertEqual(res.spans[0]["page"], 10)
         self.assertNotIn("text", res.spans[0])
+        self.assertNotIn("headings", res.spans[0])
         self.assertEqual(res.trace, ["search", "filter", "rerank"])
         self.assertEqual(res.run["outcome"], "ready")
 

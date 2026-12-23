@@ -10,14 +10,16 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from grain.needles.extract import extract_needles
 from grain.needles.model import Needle, normalize_needle, phrase_in_text
-from grain.store import SpanStore
 from mill.config import ROOT, Settings
+
+if TYPE_CHECKING:
+    from grain.store import SpanStore
 
 # Script-agnostic mixed alnum tokens; language proper-phrases live in packs.
 _ODD_TOKEN = re.compile(r"\b(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9][A-Za-z0-9._/-]{2,24}\b")
@@ -437,12 +439,13 @@ def apply_needles(
         settings, overrides=overrides, discovered=discovered
     )
 
-    spans = list(store.iter_spans())
     store.clear_needles()
 
     batch: list[Needle] = []
     written = 0
-    for row in spans:
+    span_count = 0
+    for row in store.iter_spans():
+        span_count += 1
         role = str(row.get("role") or "body")
         if role in _SKIP_ROLES:
             continue
@@ -464,9 +467,13 @@ def apply_needles(
     if batch:
         written += store.upsert_needles(batch)
 
+    indexer = getattr(store, "index_needles_key", None)
+    if callable(indexer):
+        indexer()
+
     save_applied_phrases(settings, sorted(policy.phrase_keys))
     return {
-        "spans": len(spans),
+        "spans": span_count,
         "needles_written": written,
         "layer2_keys": len(policy.layer2),
         "include_keys": len(policy.include_keys),

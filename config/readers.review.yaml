@@ -1,0 +1,33 @@
+# Human-curated reader review overrides (never overwritten by compare-readers).
+# Edit via `aleo-mill gui` (Compare tab), `aleo-mill review set`, or by hand.
+files:
+  niosh/niosh-2004-135-machine-safety.pdf:
+    prefer: marker
+    tags:
+    - ok
+    notes: Marker extract provides the most readable and complete text content with
+      proper headings and structure, making it the best choice for extracting meaningful
+      content from the PDF.
+    pages:
+      1:
+        prefer: marker
+        tags:
+        - ok
+        notes: marker extract is readable while docling is empty for this page
+      2:
+        prefer: marker
+        tags:
+        - ok
+        notes: Marker extract provides readable text on page 2 while docling is empty
+  niosh/niosh-2005-149-pocket-guide-chemical-hazards.pdf:
+    prefer: docling
+    tags:
+    - ok
+    notes: docling provides the most comprehensive extraction with 454 pages of text,
+      468 tables, and 627 headings, matching the page content well.
+  niosh/niosh-87-113-confined-spaces.pdf:
+    pages:
+      5:
+        prefer: marker
+        tags:
+        - ok

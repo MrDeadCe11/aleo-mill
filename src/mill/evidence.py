@@ -176,7 +176,19 @@ def query_terms(query: str) -> set[str]:
     }
 
 
-def filter_score(sid: str, store: EvidenceStore, query: str) -> float:
+def _bm25_unit(score: float) -> float:
+    """Map an unbounded BM25 score into (0, 1)."""
+    raw = max(0.0, float(score))
+    return raw / (raw + 1.0)
+
+
+def filter_score(
+    sid: str,
+    store: EvidenceStore,
+    query: str,
+    *,
+    terms: set[str] | None = None,
+) -> float:
     """Corpus-agnostic candidate score: vector similarity + lexical overlap + role."""
     span = store.spans[sid]
     hit = store.chunks[span.chunk_id]
@@ -184,21 +196,20 @@ def filter_score(sid: str, store: EvidenceStore, query: str) -> float:
     text_cf = text.casefold()
     meta = hit.get("metadata") or {}
     source = Path(str(meta.get("source") or "")).name.casefold()
-    if hit.get("needle") or (
-        hit.get("distance") is None and hit.get("cosine") is None
-    ):
-        # Exact needle / identifier match: keep high regardless of vector rank.
+    if hit.get("needle"):
         score = 1.0
     elif hit.get("cosine") is not None:
         score = float(hit["cosine"])
+    elif hit.get("bm25") is not None:
+        score = _bm25_unit(float(hit["bm25"]))
     elif hit.get("distance") is None:
         score = 1.0
     else:
         score = 0.0
-    terms = query_terms(query)
-    if terms:
+    q_terms = query_terms(query) if terms is None else terms
+    if q_terms:
         score += 0.55 * (
-            sum(1 for t in terms if t in text_cf or t in source) / len(terms)
+            sum(1 for t in q_terms if t in text_cf or t in source) / len(q_terms)
         )
     role = str(meta.get("role") or "") or infer_role(text)
     return score * role_penalty(role)
@@ -215,8 +226,9 @@ def filter_candidates(
     """Rank candidates by score and drop anything below min_score (fail closed)."""
     if not ids:
         return []
+    terms = query_terms(query)
     ranked = sorted(
-        ((filter_score(sid, store, query), sid) for sid in ids),
+        ((filter_score(sid, store, query, terms=terms), sid) for sid in ids),
         key=lambda item: item[0],
         reverse=True,
     )
