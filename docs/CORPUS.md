@@ -8,6 +8,7 @@ Mill is domain-agnostic and accepts any local directory via `RAW_DOCS_DIR`. The 
 uv run python scripts/fetch_seed_docs.py
 uv run aleo-mill ingest --rebuild
 uv run aleo-mill status
+uv run aleo-mill config show
 ```
 
 For routine changes, run `uv run aleo-mill ingest` without `--rebuild`. A full

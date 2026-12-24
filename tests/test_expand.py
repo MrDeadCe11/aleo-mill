@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 from typer.testing import CliRunner
 
 from app.cli import app
-from grain.expand import expand_hit, expand_hits
+from grain.expand import expand_budget, expand_hit, expand_hits
 from grain.ingest import Ingestor
 from grain.readers import MillDocument, MillItem, register_reader, unregister_reader
 from grain.spans import to_span, to_span_ref
@@ -102,6 +102,14 @@ class _SectionPdfReader:
                 ),
             ),
         )
+
+
+class ExpandBudgetTests(unittest.TestCase):
+    def test_expand_budget_derived_and_override(self) -> None:
+        self.assertEqual(expand_budget(800), 3200)
+        self.assertEqual(expand_budget(100), 2400)
+        self.assertEqual(expand_budget(800, max_chars=0), 3200)
+        self.assertEqual(expand_budget(800, max_chars=500), 500)
 
 
 class ExpandHitTests(unittest.TestCase):
@@ -271,6 +279,16 @@ class ExpandResolveTests(unittest.TestCase):
                 span = to_span(expanded)
                 self.assertEqual(span["expanded_text"], expanded["expanded_text"])
                 self.assertNotIn("expanded_text", to_span_ref(expanded))
+                tight = replace(settings, expand_max_chars=len(clause["text"]))
+                mill_tight = Mill(tight)
+                mill_tight._store = store
+                capped = mill_tight.resolve([clause["id"]], expand=True)[0]
+                self.assertEqual(capped["expanded_ids"], [clause["id"]])
+                self.assertEqual(capped["expanded_text"], clause["text"])
+                via_arg = mill.resolve(
+                    [clause["id"]], expand=True, expand_budget=len(clause["text"])
+                )[0]
+                self.assertEqual(via_arg["expanded_ids"], [clause["id"]])
         finally:
             unregister_reader("expandpdf")
 

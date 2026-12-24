@@ -53,7 +53,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `grain/needles/` | Layer-1 extractors, Layer-2 discover, HITL overrides, apply, query matcher |
 | `grain/rerank.py` | Local CrossEncoder reranker |
 | `grain/retrieve.py` | Hybrid retrieval: vector + FTS + needle lookup |
-| `mill/config.py` | Offline `.env` loader, `save_env_values`, optional `probe_chat` |
+| `mill/config.py` | Offline `.env` loader, `CONFIG_SPECS` registry, `save_env_values`, optional `probe_chat` |
 | `mill/stamp.py` | `index_stamp_for` (re-embed gate) vs `stamp_for` (Run exhaust) |
 | `mill/runtime.py` | Long-lived `Mill` caching embeddings, reranker, store, needle YAML |
 | `mill/evidence.py` | Per-query `EvidenceStore`, filtering |

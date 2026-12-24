@@ -85,7 +85,7 @@ class PipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             mill = Mill(_settings(Path(tmp), llm_stages=("rewrite",)))
 
-            def fake_retrieve(q, k=None):
+            def fake_retrieve(q, k=None, min_cosine=None):
                 if "lockout" in q.lower():
                     return [
                         {
@@ -215,6 +215,79 @@ class PipelineTests(unittest.TestCase):
             ]
         )
         self.assertEqual(filter_candidates(ids, store, "torque spec", min_score=0.2), [])
+
+    def test_overlap_weight_and_role_penalties_change_filter_ranking(self):
+        from mill.evidence import EvidenceStore, filter_candidates, filter_score
+
+        store = EvidenceStore()
+        ids = store.add_hits(
+            [
+                {
+                    "id": "body",
+                    "text": "Torque spec for the mixer housing.",
+                    "metadata": {"source": "manual.pdf", "page": 1, "role": "body"},
+                    "cosine": 0.4,
+                },
+                {
+                    "id": "toc",
+                    "text": "Torque spec contents listing.",
+                    "metadata": {"source": "manual.pdf", "page": 2, "role": "toc"},
+                    "cosine": 0.7,
+                },
+            ]
+        )
+        default_order = filter_candidates(ids, store, "torque spec", min_score=0.0)
+        self.assertEqual(default_order[0], ids[0])
+        low_overlap = filter_score(
+            ids[0], store, "torque spec", overlap_weight=0.0
+        )
+        high_overlap = filter_score(
+            ids[0], store, "torque spec", overlap_weight=2.0
+        )
+        self.assertGreater(high_overlap, low_overlap)
+        no_noise = filter_candidates(
+            ids, store, "torque spec", min_score=0.0, noise_penalty=1.0
+        )
+        self.assertEqual(no_noise[0], ids[1])
+
+    def test_query_overrides_do_not_mutate_mill_settings(self):
+        hits = [{
+            "id": "candidate", "text": "Torque spec for the mixer.", "cosine": 0.4,
+            "metadata": {"source": "/raw/manual.pdf", "page": 1, "role": "body"},
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(_settings(Path(tmp), reranker_model=None, filter_min_score=0.2))
+            mill.retrieve = MagicMock(return_value=hits)
+            original = mill.settings
+            result = mill.query(
+                "Torque spec",
+                write_run=False,
+                filter_min_score=0.9,
+                overlap_weight=0.1,
+                role_penalty_table=0.8,
+                role_penalty_noise=0.1,
+            )
+            self.assertIs(mill.settings, original)
+            self.assertEqual(result.run["outcome"], "empty")
+            self.assertEqual(result.run["query_settings"]["filter_min_score"], 0.9)
+            self.assertEqual(result.run["query_settings"]["filter_overlap_weight"], 0.1)
+            self.assertEqual(result.run["query_settings"]["role_penalty_table"], 0.8)
+            self.assertEqual(result.run["query_settings"]["role_penalty_noise"], 0.1)
+            self.assertEqual(original.filter_min_score, 0.2)
+
+    def test_query_override_logs_fractional_min_cosine(self):
+        hits = [{
+            "id": "candidate", "text": "Torque spec for the mixer.", "cosine": 0.4,
+            "metadata": {"source": "/raw/manual.pdf", "page": 1, "role": "body"},
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(_settings(Path(tmp), min_cosine=0, reranker_model=None))
+            mill.retrieve = MagicMock(return_value=hits)
+            result = mill.query("Torque spec", write_run=False, min_cosine=0.65)
+            mill.retrieve.assert_called_once()
+            self.assertEqual(mill.retrieve.call_args.kwargs["min_cosine"], 0.65)
+            self.assertEqual(result.run["query_settings"]["min_cosine"], 0.65)
+            self.assertEqual(mill.settings.min_cosine, 0)
 
 
 if __name__ == "__main__":

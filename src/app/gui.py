@@ -31,7 +31,17 @@ from grain.readers import (
     list_readers,
     reader_state,
 )
-from mill.config import load_settings, probe_chat, save_env_values
+from mill.config import (
+    CONFIG_SPECS,
+    GUI_SECTIONS,
+    config_keys_changed,
+    format_spec_value,
+    load_settings,
+    probe_chat,
+    runtime_reload_needed,
+    save_env_values,
+    validate_saved_config_updates,
+)
 from mill.pipeline import QueryResult
 from mill.progress import Progress
 from mill.runtime import Mill
@@ -180,6 +190,7 @@ def main() -> None:
     mill_ref: dict[str, Mill | None] = {"mill": None}
     busy = False
     ingest_after_boot = False
+    boot_notice = {"text": ""}
 
     # --- Tab 1: Corpus & Flour ---
     flour_tab = ttk.Frame(notebook, padding=8)
@@ -304,6 +315,8 @@ def main() -> None:
     cfg_btns.pack(side="bottom", fill="x", pady=(6, 0))
     save_btn = ttk.Button(cfg_btns, text="Save & Reload Mill")
     save_btn.pack(side="left")
+    reset_btn = ttk.Button(cfg_btns, text="Reset tuning defaults")
+    reset_btn.pack(side="left", padx=(8, 0))
     test_llm_btn = ttk.Button(cfg_btns, text="Test LLM endpoint")
     test_llm_btn.pack(side="left", padx=(8, 0))
 
@@ -342,44 +355,51 @@ def main() -> None:
     config_canvas.bind("<Leave>", _unbind_config_wheel)
 
     fields: dict[str, tk.StringVar] = {}
+    bool_fields: dict[str, tk.BooleanVar] = {}
     lang_hint = ", ".join(available_languages()) or "en"
     ctx_hint = ", ".join(available_contexts()) or "base"
-    field_specs = [
-        ("RAW_DOCS_DIR", "Raw docs dir"),
-        ("STORE_BACKEND", "Store backend"),
-        ("LANCE_DIR", "LanceDB dir"),
-        ("COLLECTION_NAME", "Collection"),
-        ("LANGUAGE_PACKS", f"Language packs ({lang_hint})"),
-        ("CONTEXT_PACKS", f"Context packs ({ctx_hint})"),
-        ("EMBEDDING_MODEL", "Embedding model"),
-        ("RERANKER_MODEL", "Reranker model ('none' disables)"),
-        ("TOP_K", "TOP_K (recall pool)"),
-        ("MIN_COSINE", "MIN_COSINE"),
-        ("FILTER_MIN_SCORE", "Candidate filter min score"),
-        ("READER_TIMEOUT_S", "Reader timeout (seconds, 0 = off)"),
-        ("RERANKER_TOP_N", "Reranker top N"),
-        ("RERANKER_MIN_SCORE", "Reranker min score"),
-        ("CHUNK_SIZE", "Chunk size"),
-        ("CHUNK_OVERLAP", "Chunk overlap"),
-        ("PDF_READER_FALLBACK", "PDF fallback ('none' disables)"),
-        ("OPENAI_BASE_URL", "Optional LLM URL"),
-        ("LLM_MODEL", "Optional LLM model"),
-    ]
-    form = ttk.Frame(config_body)
-    form.pack(fill="x")
-    for row_idx, (env_key, label) in enumerate(field_specs):
-        ttk.Label(form, text=label, width=36, anchor="w").grid(
-            row=row_idx, column=0, sticky="w", pady=2
-        )
-        var = tk.StringVar()
-        fields[env_key] = var
-        ttk.Entry(form, textvariable=var, width=56).grid(
-            row=row_idx, column=1, sticky="ew", padx=(8, 0), pady=2
-        )
-    form.columnconfigure(1, weight=1)
+    section_frames: dict[str, ttk.LabelFrame] = {}
+    for section_id, title in GUI_SECTIONS:
+        if section_id == "readers":
+            continue
+        frame = ttk.LabelFrame(config_body, text=title, padding=8)
+        frame.pack(fill="x", pady=(0, 8))
+        section_frames[section_id] = frame
+        row_idx = 0
+        for spec in CONFIG_SPECS:
+            if spec.gui_section != section_id:
+                continue
+            if spec.gui_widget in {"hidden", "readers", "stages"}:
+                continue
+            label = spec.label
+            if spec.env_key == "LANGUAGE_PACKS":
+                label = f"{label} ({lang_hint})"
+            elif spec.env_key == "CONTEXT_PACKS":
+                label = f"{label} ({ctx_hint})"
+            if spec.requires_rebuild:
+                label = f"{label} [rebuild]"
+            if spec.gui_widget == "checkbox":
+                var_b = tk.BooleanVar(value=spec.default.lower() in {"1", "true", "yes", "on"})
+                bool_fields[spec.env_key] = var_b
+                ttk.Checkbutton(frame, text=label, variable=var_b).grid(
+                    row=row_idx, column=0, columnspan=2, sticky="w", pady=2
+                )
+            else:
+                ttk.Label(frame, text=label, width=42, anchor="w").grid(
+                    row=row_idx, column=0, sticky="w", pady=2
+                )
+                var = tk.StringVar()
+                fields[spec.env_key] = var
+                ttk.Entry(frame, textvariable=var, width=56).grid(
+                    row=row_idx, column=1, sticky="ew", padx=(8, 0), pady=2
+                )
+            row_idx += 1
+        frame.columnconfigure(1, weight=1)
 
-    stage_frame = ttk.LabelFrame(config_body, text="Opt-in LLM stages (off by default)", padding=8)
-    stage_frame.pack(fill="x", pady=(10, 8))
+    stage_frame = ttk.LabelFrame(
+        section_frames["llm"], text="Opt-in LLM stages (off by default)", padding=8
+    )
+    stage_frame.grid(row=99, column=0, columnspan=2, sticky="ew", pady=(8, 0))
     rewrite_var = tk.BooleanVar(value=False)
     assess_var = tk.BooleanVar(value=False)
     ttk.Checkbutton(
@@ -399,6 +419,7 @@ def main() -> None:
     readers_frame.pack(fill="x", pady=(0, 8))
     reader_vars: dict[str, tk.BooleanVar] = {}
     reader_checks: dict[str, ttk.Checkbutton] = {}
+    reader_snapshot: dict[str, bool] = {}
 
     def refresh_reader_toggles(settings=None) -> None:
         for child in readers_frame.winfo_children():
@@ -438,6 +459,8 @@ def main() -> None:
 
         _add_group("PDF", pdf_readers)
         _add_group("Builtin (non-PDF)", builtin_readers)
+        reader_snapshot.clear()
+        reader_snapshot.update({rid: bool(var.get()) for rid, var in reader_vars.items()})
 
     refresh_reader_toggles()
 
@@ -483,30 +506,29 @@ def main() -> None:
         browse_import_btn.configure(state=state)
         use_root_btn.configure(state=state)
         save_btn.configure(state=state)
+        reset_btn.configure(state=state)
 
     def populate_config_form(settings) -> None:
-        fields["RAW_DOCS_DIR"].set(str(settings.raw_docs_dir))
-        fields["STORE_BACKEND"].set(settings.store_backend)
-        fields["LANCE_DIR"].set(str(settings.lance_dir))
-        fields["COLLECTION_NAME"].set(settings.collection_name)
-        fields["LANGUAGE_PACKS"].set(",".join(settings.language_packs))
-        fields["CONTEXT_PACKS"].set(",".join(settings.context_packs) or "none")
-        fields["EMBEDDING_MODEL"].set(settings.embedding_model)
-        fields["RERANKER_MODEL"].set(settings.reranker_model or "none")
-        fields["TOP_K"].set(str(settings.top_k))
-        fields["MIN_COSINE"].set(str(settings.min_cosine))
-        fields["FILTER_MIN_SCORE"].set(str(settings.filter_min_score))
-        fields["READER_TIMEOUT_S"].set(str(settings.reader_timeout_s))
-        fields["RERANKER_TOP_N"].set(str(settings.reranker_top_n))
-        fields["RERANKER_MIN_SCORE"].set(str(settings.reranker_min_score))
-        fields["CHUNK_SIZE"].set(str(settings.chunk_size))
-        fields["CHUNK_OVERLAP"].set(str(settings.chunk_overlap))
-        fields["PDF_READER_FALLBACK"].set(settings.pdf_reader_fallback or "none")
-        fields["OPENAI_BASE_URL"].set(settings.openai_base_url)
-        fields["LLM_MODEL"].set(settings.llm_model)
+        for spec in CONFIG_SPECS:
+            if spec.env_key in fields:
+                fields[spec.env_key].set(format_spec_value(settings, spec))
+            elif spec.env_key in bool_fields:
+                bool_fields[spec.env_key].set(bool(getattr(settings, spec.attr)))
         refresh_reader_toggles(settings)
         rewrite_var.set("rewrite" in settings.llm_stages)
         assess_var.set("assess" in settings.llm_stages)
+
+    def reset_tuning_defaults() -> None:
+        for spec in CONFIG_SPECS:
+            if not spec.reset_tuning:
+                continue
+            if spec.env_key in fields:
+                fields[spec.env_key].set(spec.default)
+            elif spec.env_key in bool_fields:
+                bool_fields[spec.env_key].set(
+                    spec.default.lower() in {"1", "true", "yes", "on"}
+                )
+        status_var.set("Query/scoring fields reset to defaults — Save to apply.")
 
     def refresh_coverage_text(mill: Mill) -> str:
         from grain.compare import latest_diff_report, load_diff_rows
@@ -569,8 +591,11 @@ def main() -> None:
                 nonlocal busy
                 busy = False
                 hide_progress_bar()
-                status_var.set(f"Setup failed: {err_msg}")
+                notice = boot_notice["text"]
+                boot_notice["text"] = ""
+                status_var.set(f"Setup failed: {err_msg}{notice}")
                 save_btn.configure(state="normal")
+                reset_btn.configure(state="normal")
             ui(_fail)
             return
 
@@ -583,6 +608,8 @@ def main() -> None:
             nonlocal ingest_after_boot
             should_ingest = ingest_after_boot
             ingest_after_boot = False
+            notice = boot_notice["text"]
+            boot_notice["text"] = ""
             if report.ok:
                 stages = (
                     ", ".join(mill.settings.llm_stages)
@@ -590,7 +617,7 @@ def main() -> None:
                     else "LLM-free"
                 )
                 packs = ",".join(mill.settings.language_packs + mill.settings.context_packs)
-                status_var.set(f"Ready · {stages} · packs={packs}")
+                status_var.set(f"Ready · {stages} · packs={packs}{notice}")
                 set_controls(True)
                 query_entry.focus_set()
                 from grain.compare import latest_diff_report
@@ -601,9 +628,10 @@ def main() -> None:
                 if should_ingest:
                     run_ingest(False)
             else:
-                status_var.set("Warmup warnings: " + "; ".join(report.errors))
+                status_var.set("Warmup warnings: " + "; ".join(report.errors) + notice)
                 set_controls(report.embeddings_ok and report.index_ok)
                 save_btn.configure(state="normal")
+                reset_btn.configure(state="normal")
 
         ui(_done)
 
@@ -983,6 +1011,7 @@ def main() -> None:
         save_and_reload()
 
     def save_and_reload() -> None:
+        nonlocal busy
         if busy:
             return
         stages = []
@@ -991,20 +1020,63 @@ def main() -> None:
         if assess_var.get():
             stages.append("assess")
         updates = {key: var.get().strip() for key, var in fields.items()}
+        for key, var in bool_fields.items():
+            updates[key] = "true" if var.get() else "false"
         updates["MILL_LLM_STAGES"] = ",".join(stages) if stages else "none"
-        disabled_ids = [
-            reader_id
+        readers_changed = any(
+            bool(var.get()) != reader_snapshot.get(reader_id, bool(var.get()))
             for reader_id, var in reader_vars.items()
-            if not var.get()
-            and reader_id in reader_checks
-            and not reader_checks[reader_id].instate(["disabled"])
-        ]
-        updates["READERS"] = ""
-        updates["READERS_DISABLE"] = ",".join(disabled_ids)
-        save_env_values(updates)
-        for key, val in updates.items():
+        )
+        if readers_changed:
+            disabled_ids = [
+                reader_id
+                for reader_id, var in reader_vars.items()
+                if not var.get()
+                and reader_id in reader_checks
+                and not reader_checks[reader_id].instate(["disabled"])
+            ]
+            updates["READERS"] = ""
+            updates["READERS_DISABLE"] = ",".join(disabled_ids)
+        try:
+            configured = load_settings()
+        except (TypeError, ValueError):
+            configured = None
+        try:
+            normalized, rebuild_keys = validate_saved_config_updates(updates)
+        except ValueError as exc:
+            status_var.set(f"Config error: {exc}")
+            messagebox.showerror("Invalid config", str(exc), parent=root)
+            return
+        changed = (
+            list(normalized)
+            if configured is None
+            else config_keys_changed(configured, normalized)
+        )
+        try:
+            save_env_values(normalized)
+        except ValueError as exc:
+            status_var.set(f"Config error: {exc}")
+            messagebox.showerror("Invalid config", str(exc), parent=root)
+            return
+        for key, val in normalized.items():
             os.environ[key] = val
-        status_var.set("Saved .env — reloading Mill…")
+        mill = mill_ref["mill"]
+        notice = ""
+        if rebuild_keys:
+            notice = " Rebuild corpus required for: " + ", ".join(rebuild_keys) + "."
+        if mill is not None and not runtime_reload_needed(changed):
+            try:
+                fresh = load_settings()
+            except (TypeError, ValueError) as exc:
+                status_var.set(f"Saved .env, but reload failed: {exc}")
+                messagebox.showerror("Invalid config", str(exc), parent=root)
+                return
+            mill.apply_settings(fresh)
+            populate_config_form(fresh)
+            status_var.set("Saved .env — query settings updated." + notice)
+            return
+        boot_notice["text"] = notice
+        status_var.set("Saved .env — reloading Mill…" + notice)
         threading.Thread(target=boot, daemon=True).start()
 
     def test_llm() -> None:
@@ -1039,6 +1111,7 @@ def main() -> None:
     browse_import_btn.configure(command=browse_import)
     use_root_btn.configure(command=use_as_corpus_root)
     save_btn.configure(command=save_and_reload)
+    reset_btn.configure(command=reset_tuning_defaults)
     test_llm_btn.configure(command=test_llm)
 
     if _HAS_DND:

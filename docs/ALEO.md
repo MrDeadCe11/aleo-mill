@@ -50,7 +50,7 @@ Extract **Millstone** (shared runtime/client) only when two tools need weekly lo
 | `resolve(ids, …)` | Fetch full `Span` text, provenance, and (when available) `bbox` / expanded section context |
 
 **Execution stages**
-1. **Now:** Python packages (`grain`, `mill`, `app`) + CLI (`aleo-mill doctor|status|ingest|retrieve|query|resolve|gui`) for headless callers, cron, or subprocesses. `aleo-mill-audit` inspects saved run exhaust and scorecards without opening the index or running an LLM.
+1. **Now:** Python packages (`grain`, `mill`, `app`) + CLI (`aleo-mill doctor|status|ingest|retrieve|query|resolve|config|gui`) for headless callers, cron, or subprocesses. `aleo-mill-audit` inspects saved run exhaust and scorecards without opening the index or running an LLM.
 2. **Later:** local-only daemon on `127.0.0.1` or a Unix socket (never `0.0.0.0`) when multiple tools need warm models concurrently.
 
 Full flour schemas, plugin seams, storage upgrade, and OCR-aware plans live in [PLAN.md](PLAN.md).

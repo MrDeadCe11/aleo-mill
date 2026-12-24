@@ -7,7 +7,7 @@ serving queries.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from openai import OpenAI
 
@@ -24,7 +24,7 @@ from grain.needles import (
 from grain.rerank import LocalReranker
 from grain.store import SpanStore, open_store
 from mill.budget import ContextProfile, context_profile_for
-from mill.config import ChatProbe, Settings, probe_chat
+from mill.config import ChatProbe, Settings, apply_query_overrides, probe_chat
 
 
 from mill.progress import ProgressFn, StatusFn, notify
@@ -77,6 +77,26 @@ class Mill:
     @property
     def settings(self) -> Settings:
         return self._settings
+
+    def apply_settings(self, settings: Settings) -> None:
+        """Swap query-time settings without dropping warmed models or the store."""
+        from grain.packs import activate
+
+        incoming = settings
+        if (
+            self._chat_probed
+            and incoming.llm_model.strip().lower() == "auto"
+            and self._settings.llm_model.strip().lower() != "auto"
+        ):
+            incoming = replace(
+                incoming,
+                llm_model=self._settings.llm_model,
+                llm_thinking_budget=self._settings.llm_thinking_budget,
+                openai_base_url=self._settings.openai_base_url,
+            )
+        self._settings = incoming
+        activate(incoming.language_packs, incoming.context_packs)
+        self._profile_resolved = False
 
     @property
     def chat_ready(self) -> bool:
@@ -310,15 +330,26 @@ class Mill:
         self.refresh_needle_cache()
         return stats
 
-    def retrieve(self, question: str, *, k: int | None = None) -> list[dict]:
+    def retrieve(
+        self,
+        question: str,
+        *,
+        k: int | None = None,
+        min_cosine: float | None = None,
+    ) -> list[dict]:
         """Raw hybrid retrieval hits (vector + FTS + needles), before filter/rerank."""
         from grain.retrieve import retrieve
 
         checkout = getattr(self.store, "checkout_latest", None)
         if callable(checkout):
             checkout()
+        query_settings = (
+            self.settings
+            if min_cosine is None
+            else apply_query_overrides(self.settings, min_cosine=min_cosine)
+        )
         return retrieve(
-            self.settings,
+            query_settings,
             question,
             k=k,
             embeddings=self.embeddings,
@@ -338,6 +369,13 @@ class Mill:
         write_run: bool = True,
         on_status: StatusFn | None = None,
         on_progress: ProgressFn | None = None,
+        min_cosine: float | None = None,
+        filter_min_score: float | None = None,
+        reranker_min_score: float | None = None,
+        max_per_source: int | None = None,
+        overlap_weight: float | None = None,
+        role_penalty_table: float | None = None,
+        role_penalty_noise: float | None = None,
     ):
         """Primary Mill contract: retrieve → filter → rerank → [opt-in LLM] → QueryResult."""
         from mill.pipeline import run_query
@@ -345,6 +383,16 @@ class Mill:
         checkout = getattr(self.store, "checkout_latest", None)
         if callable(checkout):
             checkout()
+        query_settings = apply_query_overrides(
+            self.settings,
+            min_cosine=min_cosine,
+            filter_min_score=filter_min_score,
+            reranker_min_score=reranker_min_score,
+            retrieve_max_per_source=max_per_source,
+            filter_overlap_weight=overlap_weight,
+            role_penalty_table=role_penalty_table,
+            role_penalty_noise=role_penalty_noise,
+        )
         return run_query(
             self,
             text,
@@ -355,6 +403,7 @@ class Mill:
             write_run=write_run,
             on_status=on_status,
             on_progress=on_progress,
+            settings=query_settings,
         )
 
     def resolve(
@@ -363,6 +412,7 @@ class Mill:
         *,
         expand: bool = False,
         include_bbox: bool = True,
+        expand_budget: int | None = None,
     ) -> list[dict]:
         """Load full Spans by durable id. No embedding, no LLM. Missing ids omitted.
 
@@ -384,12 +434,19 @@ class Mill:
             hits = attach_bboxes(hits, self.settings)
         if not expand:
             return hits
-        from grain.expand import expand_budget, expand_hits
+        from grain.expand import expand_budget as default_expand_budget, expand_hits
 
+        if expand_budget is not None and int(expand_budget) < 0:
+            raise ValueError("expand_budget must be >= 0")
+        max_chars = (
+            int(expand_budget)
+            if expand_budget is not None
+            else self.settings.expand_max_chars
+        )
         return expand_hits(
             hits,
             store,
-            budget=expand_budget(self.settings.chunk_size),
+            budget=default_expand_budget(self.settings.chunk_size, max_chars),
         )
 
     def resolve_one(
@@ -398,8 +455,14 @@ class Mill:
         *,
         expand: bool = False,
         include_bbox: bool = True,
+        expand_budget: int | None = None,
     ) -> dict | None:
-        hits = self.resolve([span], expand=expand, include_bbox=include_bbox)
+        hits = self.resolve(
+            [span],
+            expand=expand,
+            include_bbox=include_bbox,
+            expand_budget=expand_budget,
+        )
         return hits[0] if hits else None
 
     def ingest(

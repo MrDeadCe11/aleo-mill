@@ -36,6 +36,7 @@ uv run aleo-mill ingest --rebuild
 uv run aleo-mill retrieve "your topic" --json
 uv run aleo-mill query "your question" --json
 uv run aleo-mill resolve <span_id> --json
+uv run aleo-mill config show
 ```
 
 ## Workbench GUI

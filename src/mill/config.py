@@ -9,22 +9,59 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any, Callable
+import math
 import os
+import re
 import httpx
 import yaml
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from openai import APIConnectionError, APIStatusError, OpenAI
+
+from grain.hygiene import DEFAULT_ROLE_PENALTY_NOISE, DEFAULT_ROLE_PENALTY_TABLE
 
 ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_OPENAI_BASE_URL = "http://127.0.0.1:8888/v1"
 DEFAULT_RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+DEFAULT_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 DEFAULT_STORE_BACKEND = "lance"
 VALID_STORE_BACKENDS = frozenset({"lance"})
 DEFAULT_INGEST_BATCH_SIZE = 128
 DEFAULT_FILTER_MIN_SCORE = 0.2
+DEFAULT_FILTER_OVERLAP_WEIGHT = 0.55
+DEFAULT_EXPAND_MAX_CHARS = 0
+DEFAULT_TOP_K = 10
+DEFAULT_MIN_COSINE = 0.25
+DEFAULT_CHUNK_SIZE = 800
+DEFAULT_CHUNK_OVERLAP = 120
+DEFAULT_RERANKER_TOP_N = 4
+DEFAULT_RERANKER_MIN_SCORE = -4.0
+DEFAULT_RETRIEVE_MAX_PER_SOURCE = 3
+DEFAULT_LLM_TEMPERATURE = 0.1
+DEFAULT_LLM_MAX_TOKENS = 512
+DEFAULT_PDF_READER_FALLBACK = "pypdf"
 # Short list for optional discovery — never a 10k–65k port scan.
 COMMON_CHAT_PORTS = (8888, 8000, 8080, 11434, 1234, 5000)
+
+GUI_SECTIONS = (
+    ("query_scoring", "Query & Scoring (instant — no rebuild)"),
+    ("ingest", "Ingest & Index (rebuild required on stamped keys)"),
+    ("paths", "Paths & Storage"),
+    ("llm", "Optional LLM"),
+    ("readers", "Readers"),
+)
+
+QUERY_OVERRIDE_BOUNDS = {
+    "min_cosine": (-1.0, 1.0),
+    "filter_min_score": (0.0, None),
+    "reranker_min_score": (None, None),
+    "retrieve_max_per_source": (0, None),
+    "filter_overlap_weight": (0.0, None),
+    "role_penalty_table": (0.0, 1.0),
+    "role_penalty_noise": (0.0, 1.0),
+    "expand_max_chars": (0, None),
+}
 
 
 @dataclass(frozen=True)
@@ -46,21 +83,25 @@ class Settings:
     allow_external_calls: bool
     embedding_refresh: bool
     reranker_model: str | None = DEFAULT_RERANKER_MODEL
-    reranker_top_n: int = 4
-    reranker_min_score: float = -4.0
+    reranker_top_n: int = DEFAULT_RERANKER_TOP_N
+    reranker_min_score: float = DEFAULT_RERANKER_MIN_SCORE
     llm_stages: tuple[str, ...] = ()  # opt-in: "rewrite", "assess"
     store_backend: str = DEFAULT_STORE_BACKEND  # registered in grain.store.open_store
     lance_dir: Path = ROOT / "data" / "processed" / "lance"
     ingest_batch_size: int = DEFAULT_INGEST_BATCH_SIZE
-    retrieve_max_per_source: int = 3  # 0 disables per-source diversity cap
+    retrieve_max_per_source: int = DEFAULT_RETRIEVE_MAX_PER_SOURCE  # 0 disables cap
     ingest_max_file_bytes: int = 0  # 0 = no cap; else fail oversized files explicitly
     language_packs: tuple[str, ...] = ("en",)  # grain.packs language ids
     context_packs: tuple[str, ...] = ("base",)  # domain packs added via CONTEXT_PACKS
     readers: tuple[str, ...] = ()  # empty = all registered; else allow-list
     readers_disable: tuple[str, ...] = ()
-    pdf_reader_fallback: str = "pypdf"
+    pdf_reader_fallback: str = DEFAULT_PDF_READER_FALLBACK
     filter_min_score: float = DEFAULT_FILTER_MIN_SCORE
     reader_timeout_s: int = 0  # ingest and compare; 0 disables the deadline
+    filter_overlap_weight: float = DEFAULT_FILTER_OVERLAP_WEIGHT
+    role_penalty_table: float = DEFAULT_ROLE_PENALTY_TABLE
+    role_penalty_noise: float = DEFAULT_ROLE_PENALTY_NOISE
+    expand_max_chars: int = DEFAULT_EXPAND_MAX_CHARS
 
     @property
     def store_dir(self) -> Path:
@@ -68,6 +109,7 @@ class Settings:
 
 
 VALID_LLM_STAGES = frozenset({"rewrite", "assess"})
+DERIVED_SETTINGS_ATTRS = frozenset({"llm_thinking_budget"})
 
 
 def parse_llm_stages(raw: str | None) -> tuple[str, ...]:
@@ -84,31 +126,789 @@ def parse_llm_stages(raw: str | None) -> tuple[str, ...]:
     return tuple(out)
 
 
+def parse_reader_ids(raw: str | None) -> tuple[str, ...]:
+    """Parse READERS / READERS_DISABLE. Strips `.pdf:` prefixes."""
+    if not raw or not str(raw).strip():
+        return ()
+    text = str(raw).strip()
+    if text.lower().startswith(".pdf:"):
+        text = text.split(":", 1)[1]
+    out: list[str] = []
+    for part in text.replace(";", ",").split(","):
+        token = part.strip().lower()
+        if token.startswith(".pdf:"):
+            token = token.split(":", 1)[1]
+        if token and token not in out:
+            out.append(token)
+    return tuple(out)
+
+
+def parse_pdf_reader_fallback(raw: str | None) -> str:
+    """Unset → pypdf. Empty / none / off / false → no fallback."""
+    if raw is None:
+        return DEFAULT_PDF_READER_FALLBACK
+    cleaned = str(raw).strip().lower()
+    if cleaned in {"", "none", "off", "false", "0"}:
+        return ""
+    return cleaned
+
+
+def default_dotenv_path() -> Path:
+    return ROOT / ".env"
+
+
+_DOTENV_ASSIGN_RE = re.compile(
+    r"^(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*="
+)
+
+
+def _dotenv_assignment_key(line: str) -> str | None:
+    """Return the key from a dotenv assignment, including `export KEY=value`."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    match = _DOTENV_ASSIGN_RE.match(stripped)
+    return match.group(1) if match else None
+
+
+def _reject_newlines(key: str, value: str) -> None:
+    if "\n" in value or "\r" in value:
+        raise ValueError(f"{key} must not contain newlines")
+
+
+def _format_dotenv_value(value: str) -> str:
+    if (
+        value == ""
+        or value != value.strip()
+        or any(ch in value for ch in '#"\'\\')
+    ):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return value
+
+
+def _format_dotenv_assignment(key: str, value: str) -> str:
+    _reject_newlines(key, value)
+    return f"{key}={_format_dotenv_value(value)}"
+
+
 def save_env_values(
     updates: dict[str, str],
     *,
     dotenv_path: Path | None = None,
 ) -> Path:
     """Update or append KEY=VALUE lines in `.env` while preserving comments/other keys."""
-    path = dotenv_path or (ROOT / ".env")
+    path = dotenv_path or default_dotenv_path()
     existing = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
     remaining = dict(updates)
+    last_index: dict[str, int] = {}
+    for idx, line in enumerate(existing):
+        key = _dotenv_assignment_key(line)
+        if key is not None:
+            last_index[key] = idx
     out: list[str] = []
-    for line in existing:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
+    for idx, line in enumerate(existing):
+        key = _dotenv_assignment_key(line)
+        if key is None:
             out.append(line)
             continue
-        key, _ = stripped.split("=", 1)
-        key = key.strip()
         if key in remaining:
-            out.append(f"{key}={remaining.pop(key)}")
+            # dotenv last-wins: drop earlier duplicates so the new value is effective.
+            if last_index.get(key) != idx:
+                continue
+            out.append(_format_dotenv_assignment(key, remaining.pop(key)))
         else:
             out.append(line)
     for key, val in remaining.items():
-        out.append(f"{key}={val}")
+        out.append(_format_dotenv_assignment(key, val))
     path.write_text("\n".join(out) + "\n", encoding="utf-8")
     return path
+
+
+def _flag_from_raw(raw: str | None, default: str) -> bool:
+    text = default if raw is None else raw
+    return text.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _path_from_raw(raw: str | None, default: str) -> Path:
+    text = default if raw is None else str(raw)
+    if not text.strip():
+        raise ValueError("path must be non-empty")
+    value = Path(text)
+    return value if value.is_absolute() else ROOT / value
+
+
+def _dotenv_file_map(path: Path) -> dict[str, str]:
+    if not path.is_file():
+        return {}
+    values = dotenv_values(path)
+    return {str(key): str(value) for key, value in values.items() if key and value is not None}
+
+
+def dotenv_file_map(*, dotenv_path: Path | None = None) -> dict[str, str]:
+    """Return the last-wins key map from a dotenv file."""
+    return _dotenv_file_map(dotenv_path or default_dotenv_path())
+
+
+def _normalize_bool(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    if cleaned in {"1", "true", "yes", "on"}:
+        return "true"
+    if cleaned in {"0", "false", "no", "off", ""}:
+        return "false"
+    raise ValueError(f"expected a boolean, got {raw!r}")
+
+
+def _parse_reranker_model(raw: str | None) -> str | None:
+    if raw is None:
+        return DEFAULT_RERANKER_MODEL
+    cleaned = str(raw).strip()
+    if cleaned.lower() in {"", "none", "off", "false"}:
+        return None
+    return cleaned
+
+
+def _parse_context_window(raw: str | None) -> int | None:
+    if raw is None or not str(raw).strip():
+        return None
+    return int(str(raw).strip())
+
+
+def _parse_packs_and_activate(
+    language_raw: str | None,
+    context_raw: str | None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    from grain.packs import activate, parse_context_packs, parse_language_packs
+
+    languages = parse_language_packs(language_raw)
+    contexts = parse_context_packs(context_raw)
+    activate(languages, contexts)
+    return languages, contexts
+
+
+def _csv(values: tuple[str, ...] | list[str]) -> str:
+    return ",".join(values)
+
+
+def _validate_int(raw: str, *, minimum: int | None = None, maximum: int | None = None) -> str:
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"expected an integer, got {raw!r}") from exc
+    if minimum is not None and value < minimum:
+        raise ValueError(f"must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"must be <= {maximum}, got {value}")
+    return str(value)
+
+
+def _validate_float(
+    raw: str,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> str:
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"expected a number, got {raw!r}") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"must be a finite number, got {raw!r}")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"must be <= {maximum}, got {value}")
+    return str(value)
+
+
+@dataclass(frozen=True)
+class ConfigSpec:
+    env_key: str
+    attr: str
+    group: str
+    label: str
+    kind: str
+    default: str
+    requires_rebuild: bool = False
+    secret: bool = False
+    gui_section: str = ""
+    gui_widget: str = "entry"  # entry | checkbox | readers | stages | hidden
+    reload_runtime: bool = False
+    reset_tuning: bool = False
+    validate_fn: Callable[[str], str] | None = None
+
+    def validate(self, value: str) -> str:
+        raw = "" if value is None else str(value)
+        _reject_newlines(self.env_key, raw)
+        if self.validate_fn is not None:
+            return self.validate_fn(raw)
+        if self.kind == "bool":
+            return _normalize_bool(raw)
+        if self.kind == "int":
+            return _validate_int(raw)
+        if self.kind == "float":
+            return _validate_float(raw)
+        if self.kind == "path":
+            return _validate_path(raw)
+        return raw.strip()
+
+
+def _spec(
+    env_key: str,
+    attr: str,
+    group: str,
+    label: str,
+    kind: str,
+    default: str,
+    **kwargs: Any,
+) -> ConfigSpec:
+    return ConfigSpec(
+        env_key=env_key,
+        attr=attr,
+        group=group,
+        label=label,
+        kind=kind,
+        default=default,
+        **kwargs,
+    )
+
+
+def _validate_store_backend(raw: str) -> str:
+    value = raw.strip().lower()
+    if value not in VALID_STORE_BACKENDS:
+        raise ValueError(
+            f"Unsupported STORE_BACKEND={raw!r} "
+            f"(expected one of {sorted(VALID_STORE_BACKENDS)})"
+        )
+    return value
+
+
+def _validate_language_packs(raw: str) -> str:
+    from grain.packs import available_languages, parse_language_packs
+
+    ids = parse_language_packs(raw)
+    known = set(available_languages())
+    unknown = [pack_id for pack_id in ids if pack_id not in known]
+    if unknown:
+        raise ValueError(
+            f"Unknown LANGUAGE_PACKS {unknown}; available: {', '.join(sorted(known))}"
+        )
+    return _csv(ids) if ids else "en"
+
+
+def _validate_context_packs(raw: str) -> str:
+    from grain.packs import available_contexts, parse_context_packs
+
+    cleaned = raw.strip().lower()
+    if cleaned in {"none", "off", "false"}:
+        return "none"
+    ids = parse_context_packs(raw)
+    known = set(available_contexts())
+    unknown = [pack_id for pack_id in ids if pack_id not in known]
+    if unknown:
+        raise ValueError(
+            f"Unknown CONTEXT_PACKS {unknown}; available: {', '.join(sorted(known))}"
+        )
+    return _csv(ids) if ids else "none"
+
+
+def _validate_nonempty(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("must be non-empty")
+    return cleaned
+
+
+def _validate_path(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("path must be non-empty")
+    return cleaned
+
+
+def _validate_llm_stages(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    if cleaned in {"", "none", "off", "false"}:
+        return "none"
+    stages: list[str] = []
+    unknown: list[str] = []
+    for part in cleaned.split(","):
+        stage = part.strip()
+        if not stage:
+            continue
+        if stage not in VALID_LLM_STAGES:
+            if stage not in unknown:
+                unknown.append(stage)
+            continue
+        if stage not in stages:
+            stages.append(stage)
+    if unknown:
+        raise ValueError(
+            f"unknown LLM stages {unknown}; expected rewrite, assess, or none"
+        )
+    return _csv(stages) if stages else "none"
+
+
+def _validate_reranker_model(raw: str) -> str:
+    parsed = _parse_reranker_model(raw)
+    return "none" if parsed is None else parsed
+
+
+def _validate_pdf_fallback(raw: str) -> str:
+    parsed = parse_pdf_reader_fallback(raw)
+    return "none" if parsed == "" else parsed
+
+
+def _validate_readers(raw: str) -> str:
+    return _csv(parse_reader_ids(raw))
+
+
+def _validate_context_window(raw: str) -> str:
+    if not raw.strip():
+        return ""
+    return _validate_int(raw, minimum=1)
+
+
+CONFIG_SPECS: tuple[ConfigSpec, ...] = (
+    _spec("OPENAI_BASE_URL", "openai_base_url", "llm", "Optional LLM URL", "str",
+          DEFAULT_OPENAI_BASE_URL, gui_section="llm", reload_runtime=True),
+    _spec("OPENAI_API_KEY", "openai_api_key", "llm", "Optional LLM API key", "str",
+          "local", secret=True, gui_section="llm", gui_widget="hidden", reload_runtime=True),
+    _spec("LLM_MODEL", "llm_model", "llm", "Optional LLM model", "str", "auto",
+          gui_section="llm", reload_runtime=True),
+    _spec("EMBEDDING_MODEL", "embedding_model", "ingest", "Embedding model", "str",
+          DEFAULT_EMBEDDING_MODEL, requires_rebuild=True, gui_section="ingest",
+          reload_runtime=True, validate_fn=_validate_nonempty),
+    _spec("RAW_DOCS_DIR", "raw_docs_dir", "paths", "Raw docs dir", "path", "data/raw",
+          gui_section="paths", reload_runtime=True, validate_fn=_validate_path),
+    _spec("STORE_BACKEND", "store_backend", "paths", "Store backend", "str",
+          DEFAULT_STORE_BACKEND, requires_rebuild=True, gui_section="paths",
+          reload_runtime=True, validate_fn=_validate_store_backend),
+    _spec("LANCE_DIR", "lance_dir", "paths", "LanceDB dir", "path", "data/processed/lance",
+          gui_section="paths", reload_runtime=True, validate_fn=_validate_path),
+    _spec("COLLECTION_NAME", "collection_name", "paths", "Collection", "str", "corpus",
+          requires_rebuild=True, gui_section="paths", reload_runtime=True,
+          validate_fn=_validate_nonempty),
+    _spec("TOP_K", "top_k", "retrieval", "TOP_K (recall pool)", "int", str(DEFAULT_TOP_K),
+          gui_section="query_scoring", reset_tuning=True,
+          validate_fn=lambda v: _validate_int(v, minimum=1)),
+    _spec("MIN_COSINE", "min_cosine", "retrieval", "MIN_COSINE", "float",
+          str(DEFAULT_MIN_COSINE), gui_section="query_scoring", reset_tuning=True,
+          validate_fn=lambda v: _validate_float(v, minimum=-1.0, maximum=1.0)),
+    _spec("RETRIEVE_MAX_PER_SOURCE", "retrieve_max_per_source", "retrieval",
+          "Max hits per source (0 = off)", "int", str(DEFAULT_RETRIEVE_MAX_PER_SOURCE),
+          gui_section="query_scoring", reset_tuning=True,
+          validate_fn=lambda v: _validate_int(v, minimum=0)),
+    _spec("FILTER_MIN_SCORE", "filter_min_score", "scoring", "Candidate filter min score",
+          "float", str(DEFAULT_FILTER_MIN_SCORE), gui_section="query_scoring",
+          reset_tuning=True, validate_fn=lambda v: _validate_float(v, minimum=0.0)),
+    _spec("FILTER_OVERLAP_WEIGHT", "filter_overlap_weight", "scoring",
+          "Filter lexical overlap weight", "float", str(DEFAULT_FILTER_OVERLAP_WEIGHT),
+          gui_section="query_scoring", reset_tuning=True,
+          validate_fn=lambda v: _validate_float(v, minimum=0.0)),
+    _spec("ROLE_PENALTY_TABLE", "role_penalty_table", "scoring",
+          "Table/footnote role penalty", "float", str(DEFAULT_ROLE_PENALTY_TABLE),
+          gui_section="query_scoring", reset_tuning=True,
+          validate_fn=lambda v: _validate_float(v, minimum=0.0, maximum=1.0)),
+    _spec("ROLE_PENALTY_NOISE", "role_penalty_noise", "scoring",
+          "TOC/index/cover/boilerplate penalty", "float", str(DEFAULT_ROLE_PENALTY_NOISE),
+          gui_section="query_scoring", reset_tuning=True,
+          validate_fn=lambda v: _validate_float(v, minimum=0.0, maximum=1.0)),
+    _spec("RERANKER_MODEL", "reranker_model", "retrieval", "Reranker model ('none' disables)",
+          "str", DEFAULT_RERANKER_MODEL, gui_section="query_scoring", reset_tuning=True,
+          reload_runtime=True, validate_fn=_validate_reranker_model),
+    _spec("RERANKER_TOP_N", "reranker_top_n", "retrieval", "Reranker top N", "int",
+          str(DEFAULT_RERANKER_TOP_N), gui_section="query_scoring", reset_tuning=True,
+          validate_fn=lambda v: _validate_int(v, minimum=1)),
+    _spec("RERANKER_MIN_SCORE", "reranker_min_score", "retrieval", "Reranker min score",
+          "float", str(DEFAULT_RERANKER_MIN_SCORE), gui_section="query_scoring",
+          reset_tuning=True, validate_fn=lambda v: _validate_float(v)),
+    _spec("EXPAND_MAX_CHARS", "expand_max_chars", "retrieval",
+          "Expand max chars (0 = derived)", "int", str(DEFAULT_EXPAND_MAX_CHARS),
+          gui_section="query_scoring", reset_tuning=True,
+          validate_fn=lambda v: _validate_int(v, minimum=0)),
+    _spec("CHUNK_SIZE", "chunk_size", "ingest", "Chunk size", "int", str(DEFAULT_CHUNK_SIZE),
+          requires_rebuild=True, gui_section="ingest",
+          validate_fn=lambda v: _validate_int(v, minimum=1)),
+    _spec("CHUNK_OVERLAP", "chunk_overlap", "ingest", "Chunk overlap", "int",
+          str(DEFAULT_CHUNK_OVERLAP), requires_rebuild=True, gui_section="ingest",
+          validate_fn=lambda v: _validate_int(v, minimum=0)),
+    _spec("LANGUAGE_PACKS", "language_packs", "ingest", "Language packs", "csv", "en",
+          requires_rebuild=True, gui_section="ingest", reload_runtime=True,
+          validate_fn=_validate_language_packs),
+    _spec("CONTEXT_PACKS", "context_packs", "ingest", "Context packs", "csv", "base",
+          requires_rebuild=True, gui_section="ingest", reload_runtime=True,
+          validate_fn=_validate_context_packs),
+    _spec("INGEST_BATCH_SIZE", "ingest_batch_size", "ingest", "Ingest batch size", "int",
+          str(DEFAULT_INGEST_BATCH_SIZE), gui_section="ingest",
+          validate_fn=lambda v: _validate_int(v, minimum=1, maximum=1024)),
+    _spec("INGEST_MAX_FILE_BYTES", "ingest_max_file_bytes", "ingest",
+          "Max file bytes (0 = no cap)", "int", "0", gui_section="ingest",
+          validate_fn=lambda v: _validate_int(v, minimum=0)),
+    _spec("READER_TIMEOUT_S", "reader_timeout_s", "ingest",
+          "Reader timeout (seconds, 0 = off)", "int", "0", gui_section="ingest",
+          validate_fn=lambda v: _validate_int(v, minimum=0)),
+    _spec("PDF_READER_FALLBACK", "pdf_reader_fallback", "readers",
+          "PDF fallback ('none' disables)", "str", DEFAULT_PDF_READER_FALLBACK,
+          requires_rebuild=True, gui_section="ingest", reload_runtime=True,
+          validate_fn=_validate_pdf_fallback),
+    _spec("READERS", "readers", "readers", "Reader allow-list", "csv", "",
+          requires_rebuild=True, gui_section="readers", gui_widget="readers",
+          reload_runtime=True, validate_fn=_validate_readers),
+    _spec("READERS_DISABLE", "readers_disable", "readers", "Disabled readers", "csv", "",
+          requires_rebuild=True, gui_section="readers", gui_widget="readers",
+          reload_runtime=True, validate_fn=_validate_readers),
+    _spec("ALLOW_EXTERNAL_CALLS", "allow_external_calls", "paths",
+          "Allow external model downloads", "bool", "true", gui_section="paths",
+          gui_widget="checkbox", reload_runtime=True),
+    _spec("EMBEDDING_REFRESH", "embedding_refresh", "paths",
+          "Refresh embedding model cache", "bool", "false", gui_section="paths",
+          gui_widget="checkbox", reload_runtime=True),
+    _spec("LLM_TEMPERATURE", "llm_temperature", "llm", "LLM temperature", "float",
+          str(DEFAULT_LLM_TEMPERATURE), gui_section="llm",
+          validate_fn=lambda v: _validate_float(v, minimum=0.0)),
+    _spec("LLM_MAX_TOKENS", "llm_max_tokens", "llm", "LLM max tokens", "int",
+          str(DEFAULT_LLM_MAX_TOKENS), gui_section="llm",
+          validate_fn=lambda v: _validate_int(v, minimum=1)),
+    _spec("CONTEXT_WINDOW", "context_window", "llm", "Context window (blank = auto)",
+          "int", "", gui_section="llm", validate_fn=_validate_context_window),
+    _spec("MILL_LLM_STAGES", "llm_stages", "llm", "Opt-in LLM stages", "csv", "none",
+          gui_section="llm", gui_widget="stages", validate_fn=_validate_llm_stages),
+)
+
+SPEC_BY_KEY: dict[str, ConfigSpec] = {spec.env_key: spec for spec in CONFIG_SPECS}
+SPEC_BY_ATTR: dict[str, ConfigSpec] = {spec.attr: spec for spec in CONFIG_SPECS}
+
+_LOAD_CLAMP_MIN = {
+    "retrieve_max_per_source": 0,
+    "ingest_max_file_bytes": 0,
+    "reader_timeout_s": 0,
+    "expand_max_chars": 0,
+}
+
+
+def spec_for(key: str) -> ConfigSpec:
+    spec = SPEC_BY_KEY.get(key) or SPEC_BY_KEY.get(key.upper())
+    if spec is None:
+        raise ValueError(f"Unknown config key {key!r}")
+    return spec
+
+
+def format_spec_value(settings: Settings, spec: ConfigSpec) -> str:
+    value = getattr(settings, spec.attr)
+    if spec.kind == "bool":
+        return "true" if value else "false"
+    if spec.kind == "path":
+        return str(value)
+    if spec.attr == "reranker_model":
+        return "none" if not value else str(value)
+    if spec.attr == "pdf_reader_fallback":
+        return "none" if not value else str(value)
+    if spec.attr == "llm_stages":
+        return _csv(value) if value else "none"
+    if spec.attr == "context_packs":
+        return _csv(value) if value else "none"
+    if spec.kind == "csv":
+        return _csv(value)
+    if value is None:
+        return ""
+    return str(value)
+
+
+def redact_spec_value(spec: ConfigSpec, value: str) -> str:
+    if spec.secret and value != "local":
+        return "***"
+    return value
+
+
+def spec_is_overridden(settings: Settings, spec: ConfigSpec) -> bool:
+    current = format_spec_value(settings, spec)
+    if spec.kind == "path":
+        return current != str(_path_from_raw(spec.default, spec.default))
+    return current != spec.default
+
+
+def _chunk_pair_from_map(env_map: dict[str, str]) -> tuple[int, int] | None:
+    try:
+        size = int(str(env_map.get("CHUNK_SIZE", str(DEFAULT_CHUNK_SIZE))).strip())
+        overlap = int(str(env_map.get("CHUNK_OVERLAP", str(DEFAULT_CHUNK_OVERLAP))).strip())
+    except (TypeError, ValueError):
+        return None
+    return size, overlap
+
+
+def _validate_candidate_chunks(
+    env_map: dict[str, str],
+    updated_keys: set[str] | frozenset[str],
+) -> None:
+    pair = _chunk_pair_from_map(env_map)
+    touching = {"CHUNK_SIZE", "CHUNK_OVERLAP"} & set(updated_keys)
+    if pair is None:
+        if touching:
+            raise ValueError("CHUNK_SIZE and CHUNK_OVERLAP must be integers")
+        return
+    _validate_chunk_pair(*pair)
+
+
+def _env_raw(spec: ConfigSpec) -> str | None:
+    return os.getenv(spec.env_key)
+
+
+def _parse_loaded(spec: ConfigSpec, raw: str | None) -> Any:
+    if spec.attr == "openai_base_url":
+        return (raw or spec.default).strip() or spec.default
+    if spec.attr == "llm_model":
+        return ((raw or spec.default).strip() or spec.default)
+    if spec.attr == "store_backend":
+        value = (raw if raw is not None else spec.default).strip().lower()
+        if value not in VALID_STORE_BACKENDS:
+            raise ValueError(
+                f"Unsupported STORE_BACKEND={value!r} "
+                f"(expected one of {sorted(VALID_STORE_BACKENDS)})"
+            )
+        return value
+    if spec.attr == "reranker_model":
+        return _parse_reranker_model(raw if raw is not None else spec.default)
+    if spec.attr == "pdf_reader_fallback":
+        return parse_pdf_reader_fallback(raw)
+    if spec.attr == "context_window":
+        return _parse_context_window(raw)
+    if spec.attr == "llm_stages":
+        return parse_llm_stages(raw if raw is not None else spec.default)
+    if spec.kind == "path":
+        return _path_from_raw(raw, spec.default)
+    if spec.kind == "bool":
+        return _flag_from_raw(raw, spec.default)
+    if spec.kind == "csv" and spec.attr in {"readers", "readers_disable"}:
+        return parse_reader_ids(raw if raw is not None else spec.default)
+    text = spec.default if raw is None else raw
+    if spec.attr in {"embedding_model", "collection_name"} and not str(text).strip():
+        raise ValueError(f"{spec.env_key} must be non-empty")
+    if spec.kind == "int":
+        value = int(text)
+        if spec.attr == "ingest_batch_size":
+            return max(1, min(1024, value))
+        minimum = _LOAD_CLAMP_MIN.get(spec.attr)
+        if minimum is not None:
+            return max(minimum, value)
+        return value
+    if spec.kind == "float":
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError(
+                f"{spec.env_key} must be a finite number, got {text!r}"
+            )
+        return value
+    return text
+
+
+def _settings_from_raw(
+    raw_for: Callable[[ConfigSpec], str | None],
+    *,
+    activate_packs: bool,
+) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    language_raw = None
+    context_raw = None
+    for spec in CONFIG_SPECS:
+        raw = raw_for(spec)
+        if spec.attr == "language_packs":
+            language_raw = raw if raw is not None else spec.default
+            continue
+        if spec.attr == "context_packs":
+            context_raw = raw if raw is not None else spec.default
+            continue
+        values[spec.attr] = _parse_loaded(spec, raw)
+    if activate_packs:
+        language_packs, context_packs = _parse_packs_and_activate(language_raw, context_raw)
+    else:
+        from grain.packs import parse_context_packs, parse_language_packs
+
+        language_packs = parse_language_packs(language_raw)
+        context_packs = parse_context_packs(context_raw)
+    values["language_packs"] = language_packs
+    values["context_packs"] = context_packs
+    return values
+
+
+def _settings_from_env() -> dict[str, Any]:
+    return _settings_from_raw(_env_raw, activate_packs=True)
+
+
+def load_settings(*, dotenv_path: Path | None = None) -> Settings:
+    """Load Settings from `.env` + defaults. Offline — no chat/network calls."""
+    load_dotenv(dotenv_path or default_dotenv_path())
+    values = _settings_from_env()
+    values["llm_thinking_budget"] = thinking_budget_for(values["llm_model"])
+    return Settings(**values)
+
+
+def load_file_settings_from_map(env_map: dict[str, str]) -> Settings:
+    """Build Settings from a dotenv key map, ignoring process env."""
+
+    def raw_for(spec: ConfigSpec) -> str | None:
+        return env_map.get(spec.env_key)
+
+    values = _settings_from_raw(raw_for, activate_packs=False)
+    values["llm_thinking_budget"] = thinking_budget_for(values["llm_model"])
+    return Settings(**values)
+
+
+def load_file_settings(*, dotenv_path: Path | None = None) -> Settings:
+    """Load Settings from the dotenv file only. Process env overlays are ignored."""
+    path = dotenv_path or default_dotenv_path()
+    return load_file_settings_from_map(_dotenv_file_map(path))
+
+
+def _merged_parsed(current: Settings, updates: dict[str, str]) -> dict[str, str]:
+    merged = {spec.env_key: format_spec_value(current, spec) for spec in CONFIG_SPECS}
+    merged.update(updates)
+    return merged
+
+
+def _normalize_updates(updates: dict[str, str]) -> dict[str, str]:
+    normalized: dict[str, str] = {}
+    for key, value in updates.items():
+        spec = spec_for(key)
+        try:
+            normalized[spec.env_key] = spec.validate(value)
+        except ValueError as exc:
+            raise ValueError(f"{spec.env_key}: {exc}") from exc
+    return normalized
+
+
+def _validate_chunk_pair(chunk_size: int, chunk_overlap: int) -> None:
+    if chunk_overlap >= chunk_size:
+        raise ValueError(
+            f"CHUNK_OVERLAP ({chunk_overlap}) must be < CHUNK_SIZE ({chunk_size})"
+        )
+
+
+def validate_config_updates(
+    current: Settings,
+    updates: dict[str, str],
+) -> tuple[dict[str, str], list[str]]:
+    """Validate env updates. Returns normalized values and keys that need rebuild."""
+    if not updates:
+        return {}, []
+    normalized = _normalize_updates(updates)
+
+    merged = _merged_parsed(current, normalized)
+    _validate_chunk_pair(int(merged["CHUNK_SIZE"]), int(merged["CHUNK_OVERLAP"]))
+
+    rebuild: list[str] = []
+    for key, value in normalized.items():
+        spec = SPEC_BY_KEY[key]
+        current_value = format_spec_value(current, spec)
+        if spec.requires_rebuild and value != current_value:
+            rebuild.append(key)
+    return normalized, rebuild
+
+
+def validate_saved_config_updates(
+    updates: dict[str, str],
+    *,
+    dotenv_path: Path | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    """Validate updates against the dotenv file as it will be written."""
+    path = dotenv_path or default_dotenv_path()
+    if not updates:
+        return {}, []
+    normalized = _normalize_updates(updates)
+    candidate_map = _dotenv_file_map(path)
+    candidate_map.update(normalized)
+    _validate_candidate_chunks(candidate_map, set(normalized))
+
+    rebuild: list[str] = []
+    try:
+        current = load_file_settings(dotenv_path=path)
+    except (TypeError, ValueError):
+        current = None
+    for key, value in normalized.items():
+        spec = SPEC_BY_KEY[key]
+        if not spec.requires_rebuild:
+            continue
+        if current is None or format_spec_value(current, spec) != value:
+            rebuild.append(key)
+    return normalized, rebuild
+
+
+def config_keys_changed(
+    configured: Settings,
+    normalized: dict[str, str],
+) -> list[str]:
+    """Keys whose saved values differ from the configured (unresolved) settings."""
+    changed: list[str] = []
+    for key, val in normalized.items():
+        spec = spec_for(key)
+        if spec.kind == "path":
+            incoming = str(_path_from_raw(val, spec.default))
+            if str(getattr(configured, spec.attr)) != incoming:
+                changed.append(key)
+            continue
+        if format_spec_value(configured, spec) != val:
+            changed.append(key)
+    return changed
+
+
+def reset_env_values(
+    keys: list[str] | tuple[str, ...] | None = None,
+    *,
+    all_tuning: bool = False,
+    dotenv_path: Path | None = None,
+) -> dict[str, str]:
+    """Write CONFIG_SPECS defaults for the given keys (or all non-path tuning keys)."""
+    if all_tuning and keys:
+        raise ValueError("config reset accepts KEY [KEY ...] or --all, not both")
+    if all_tuning:
+        chosen = [
+            spec.env_key
+            for spec in CONFIG_SPECS
+            if spec.kind != "path" and not spec.secret
+        ]
+    else:
+        if not keys:
+            raise ValueError("config reset requires KEY [KEY ...] or --all")
+        chosen = [spec_for(key).env_key for key in keys]
+    updates = {key: SPEC_BY_KEY[key].default for key in chosen}
+    path = dotenv_path or default_dotenv_path()
+    normalized = _normalize_updates(updates)
+    candidate = _dotenv_file_map(path)
+    candidate.update(normalized)
+    _validate_candidate_chunks(candidate, set(normalized))
+    save_env_values(normalized, dotenv_path=path)
+    return normalized
+
+
+def apply_query_overrides(settings: Settings, **overrides: Any) -> Settings:
+    """Return a Settings copy with non-None query-time overrides, validated."""
+    updates: dict[str, Any] = {}
+    for attr, value in overrides.items():
+        if value is None:
+            continue
+        if attr not in QUERY_OVERRIDE_BOUNDS:
+            raise ValueError(f"Unknown query override {attr!r}")
+        minimum, maximum = QUERY_OVERRIDE_BOUNDS[attr]
+        spec = SPEC_BY_ATTR[attr]
+        number: float | int
+        if spec.kind == "int":
+            number = int(value)
+        else:
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError(f"{attr} must be a finite number, got {value!r}")
+        if minimum is not None and number < minimum:
+            raise ValueError(f"{attr} must be >= {minimum}, got {number}")
+        if maximum is not None and number > maximum:
+            raise ValueError(f"{attr} must be <= {maximum}, got {number}")
+        updates[attr] = number
+    if not updates:
+        return settings
+    return replace(settings, **updates)
+
+
+def runtime_reload_needed(changed_keys: list[str] | tuple[str, ...]) -> bool:
+    return any(SPEC_BY_KEY[key].reload_runtime for key in changed_keys if key in SPEC_BY_KEY)
 
 
 @dataclass(frozen=True)
@@ -299,126 +1099,3 @@ def thinking_budget_for(model: str, budgets: dict[str, int] | None = None) -> in
     if budget is None or budget < 0:
         return None
     return budget
-
-
-def _env_flag(key: str, default: str) -> bool:
-    return os.getenv(key, default).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _path_from_env(key: str, default: str) -> Path:
-    value = Path(os.getenv(key, default))
-    return value if value.is_absolute() else ROOT / value
-
-
-def load_settings(*, dotenv_path: Path | None = None) -> Settings:
-    """Load Settings from `.env` + defaults. Offline — no chat/network calls."""
-    load_dotenv(dotenv_path or (ROOT / ".env"))
-
-    openai_base_url = (os.getenv("OPENAI_BASE_URL") or DEFAULT_OPENAI_BASE_URL).strip()
-    openai_api_key = os.getenv("OPENAI_API_KEY", "local")
-    raw_model = os.getenv("LLM_MODEL")
-    llm_model = (raw_model or "auto").strip() or "auto"
-
-    raw_backend = os.getenv("STORE_BACKEND", DEFAULT_STORE_BACKEND).strip().lower()
-    if raw_backend not in VALID_STORE_BACKENDS:
-        raise ValueError(
-            f"Unsupported STORE_BACKEND={raw_backend!r} "
-            f"(expected one of {sorted(VALID_STORE_BACKENDS)})"
-        )
-
-    language_packs, context_packs = _parse_packs_and_activate(
-        os.getenv("LANGUAGE_PACKS", "en"),
-        os.getenv("CONTEXT_PACKS", "base"),
-    )
-
-    return Settings(
-        openai_base_url=openai_base_url,
-        openai_api_key=openai_api_key,
-        llm_model=llm_model,
-        embedding_model=os.getenv(
-            "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
-        ),
-        raw_docs_dir=_path_from_env("RAW_DOCS_DIR", "data/raw"),
-        lance_dir=_path_from_env("LANCE_DIR", "data/processed/lance"),
-        store_backend=raw_backend,
-        collection_name=os.getenv("COLLECTION_NAME", "corpus"),
-        top_k=int(os.getenv("TOP_K", "10")),
-        min_cosine=float(os.getenv("MIN_COSINE", "0.25")),
-        filter_min_score=float(os.getenv("FILTER_MIN_SCORE", str(DEFAULT_FILTER_MIN_SCORE))),
-        chunk_size=int(os.getenv("CHUNK_SIZE", "800")),
-        chunk_overlap=int(os.getenv("CHUNK_OVERLAP", "120")),
-        ingest_batch_size=max(
-            1,
-            min(1024, int(os.getenv("INGEST_BATCH_SIZE", str(DEFAULT_INGEST_BATCH_SIZE)))),
-        ),
-        retrieve_max_per_source=max(
-            0, int(os.getenv("RETRIEVE_MAX_PER_SOURCE", "3"))
-        ),
-        ingest_max_file_bytes=max(
-            0, int(os.getenv("INGEST_MAX_FILE_BYTES", "0"))
-        ),
-        llm_temperature=float(os.getenv("LLM_TEMPERATURE", "0.1")),
-        llm_max_tokens=int(os.getenv("LLM_MAX_TOKENS", "512")),
-        llm_thinking_budget=thinking_budget_for(llm_model),
-        context_window=(
-            int(raw_window)
-            if (raw_window := os.getenv("CONTEXT_WINDOW")) and raw_window.strip()
-            else None
-        ),
-        allow_external_calls=_env_flag("ALLOW_EXTERNAL_CALLS", "true"),
-        embedding_refresh=_env_flag("EMBEDDING_REFRESH", "false"),
-        reranker_model=(
-            None
-            if (raw_rr := os.getenv("RERANKER_MODEL", DEFAULT_RERANKER_MODEL).strip()).lower()
-            in {"", "none", "off", "false"}
-            else raw_rr
-        ),
-        reranker_top_n=int(os.getenv("RERANKER_TOP_N", "4")),
-        reranker_min_score=float(os.getenv("RERANKER_MIN_SCORE", "-4.0")),
-        llm_stages=parse_llm_stages(os.getenv("MILL_LLM_STAGES", "")),
-        language_packs=language_packs,
-        context_packs=context_packs,
-        readers=parse_reader_ids(os.getenv("READERS", "")),
-        readers_disable=parse_reader_ids(os.getenv("READERS_DISABLE", "")),
-        reader_timeout_s=max(0, int(os.getenv("READER_TIMEOUT_S", "0"))),
-        pdf_reader_fallback=parse_pdf_reader_fallback(os.getenv("PDF_READER_FALLBACK")),
-    )
-
-
-def parse_reader_ids(raw: str | None) -> tuple[str, ...]:
-    """Parse READERS / READERS_DISABLE. Strips `.pdf:` prefixes."""
-    if not raw or not str(raw).strip():
-        return ()
-    text = str(raw).strip()
-    if text.lower().startswith(".pdf:"):
-        text = text.split(":", 1)[1]
-    out: list[str] = []
-    for part in text.replace(";", ",").split(","):
-        token = part.strip().lower()
-        if token.startswith(".pdf:"):
-            token = token.split(":", 1)[1]
-        if token and token not in out:
-            out.append(token)
-    return tuple(out)
-
-
-def parse_pdf_reader_fallback(raw: str | None) -> str:
-    """Unset → pypdf. Empty / none / off / false → no fallback."""
-    if raw is None:
-        return "pypdf"
-    cleaned = str(raw).strip().lower()
-    if cleaned in {"", "none", "off", "false", "0"}:
-        return ""
-    return cleaned
-
-
-def _parse_packs_and_activate(
-    language_raw: str | None,
-    context_raw: str | None,
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    from grain.packs import activate, parse_context_packs, parse_language_packs
-
-    languages = parse_language_packs(language_raw)
-    contexts = parse_context_packs(context_raw)
-    activate(languages, contexts)
-    return languages, contexts

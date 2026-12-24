@@ -27,6 +27,7 @@ from mill.prompts import ASSESS_SYSTEM, REWRITE_SYSTEM
 from mill.runs import append_run, citations_from_contexts, new_run_id, stamp_for
 
 if TYPE_CHECKING:
+    from mill.config import Settings
     from mill.runtime import Mill
 
 REWRITE_JSON_SCHEMA = {
@@ -102,6 +103,20 @@ class QueryError(RuntimeError):
         self.run = run
 
 
+def _query_settings(settings, *, k: int | None, max_results: int) -> dict[str, Any]:
+    return {
+        "top_k": k if k is not None else settings.top_k,
+        "min_cosine": settings.min_cosine,
+        "filter_min_score": settings.filter_min_score,
+        "max_per_source": settings.retrieve_max_per_source,
+        "top_n": max_results,
+        "reranker_min_score": settings.reranker_min_score,
+        "filter_overlap_weight": settings.filter_overlap_weight,
+        "role_penalty_table": settings.role_penalty_table,
+        "role_penalty_noise": settings.role_penalty_noise,
+    }
+
+
 def run_query(
     mill: Mill,
     query: str,
@@ -113,10 +128,11 @@ def run_query(
     write_run: bool = True,
     on_status: StatusFn | None = None,
     on_progress: ProgressFn | None = None,
+    settings: Settings | None = None,
 ) -> QueryResult:
     """Retrieve, filter, rerank, and optionally run opt-in LLM stages."""
 
-    settings = mill.settings
+    settings = mill.settings if settings is None else settings
     stages = settings.llm_stages if llm_stages is None else llm_stages
     use_rewrite = "rewrite" in stages
     use_assess = "assess" in stages
@@ -151,7 +167,7 @@ def run_query(
             status(f"Searching: {q}")
             trace.append("search")
             queries_run.append(q)
-            hits = mill.retrieve(q, k=k)
+            hits = mill.retrieve(q, k=k, min_cosine=settings.min_cosine)
             new_ids = store.add_hits(hits)
             hit_ids = durable_ids_for(store, new_ids)
             candidates = []
@@ -183,7 +199,14 @@ def run_query(
             attempt["filter_limit"] = pre_cap
             attempt["candidate_limit"] = base_limit
             filtered = filter_candidates(
-                new_ids, store, q, limit=pre_cap, min_score=settings.filter_min_score
+                new_ids,
+                store,
+                q,
+                limit=pre_cap,
+                min_score=settings.filter_min_score,
+                overlap_weight=settings.filter_overlap_weight,
+                table_penalty=settings.role_penalty_table,
+                noise_penalty=settings.role_penalty_noise,
             )
             status(f"Filtered to {len(filtered)} passages.")
             if not filtered:
@@ -345,14 +368,7 @@ def run_query(
                 "llm_stages": list(stages),
                 "llm_model": mill.settings.llm_model if stages else None,
             },
-            "query_settings": {
-                "top_k": k if k is not None else settings.top_k,
-                "min_cosine": settings.min_cosine,
-                "filter_min_score": settings.filter_min_score,
-                "max_per_source": settings.retrieve_max_per_source,
-                "top_n": max_results,
-                "reranker_min_score": settings.reranker_min_score,
-            },
+            "query_settings": _query_settings(settings, k=k, max_results=max_results),
             "label": None,
         }
         if write_run:
@@ -388,14 +404,7 @@ def run_query(
                 "llm_stages": list(stages),
                 "llm_model": mill.settings.llm_model if stages else None,
             },
-            "query_settings": {
-                "top_k": k if k is not None else settings.top_k,
-                "min_cosine": settings.min_cosine,
-                "filter_min_score": settings.filter_min_score,
-                "max_per_source": settings.retrieve_max_per_source,
-                "top_n": max_results,
-                "reranker_min_score": settings.reranker_min_score,
-            },
+            "query_settings": _query_settings(settings, k=k, max_results=max_results),
             "label": None,
         }
         saved = None

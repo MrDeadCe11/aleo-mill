@@ -9,7 +9,7 @@ This repo is **Aleo Mill** — a generalized, local-only document digester. Poin
 | In Mill | Not Mill |
 |---|---|
 | Multi-format ingest, hygiene, chunking, indexing | Prose chat / conversational assistant |
-| `status`, `ingest`, `retrieve`, `query`, `resolve` | Offline eval scoring & promotion (**Proof**) |
+| `status`, `ingest`, `retrieve`, `query`, `resolve`, `config` | Offline eval scoring & promotion (**Proof**) |
 | Hybrid retrieval (vector + FTS + needles) + local rerank + opt-in LLM stages | Form templates, field mapping, review UI (**Binder**) |
 | Append-only stamped `Run` exhaust (`data/runs/`) | Upstream PII/retention redaction (**Sieve**) |
 | Scalable local `SpanStore` (`LanceStore` + future backends) | Shared runtime package (**Millstone**, later) |
@@ -49,7 +49,7 @@ Mill produces three shapes. Downstream Aleo apps consume them and never re-inges
     "rerank_scores": {"a1b2c3d4e5f60718": 2.5},
     "selected": ["a1b2c3d4e5f60718"]
   }],
-  "query_settings": {"top_k": 10, "top_n": 4, "reranker_min_score": -4.0},
+  "query_settings": {"top_k": 10, "top_n": 4, "reranker_min_score": -4.0, "filter_overlap_weight": 0.55, "role_penalty_table": 0.55, "role_penalty_noise": 0.25},
   "kept": ["a1b2c3d4e5f60718"],
   "citations": [{"source": "manual.pdf", "page": 4}],
   "outcome": "ready|empty|error",

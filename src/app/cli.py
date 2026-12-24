@@ -5,8 +5,9 @@
   aleo-mill ingest [--rebuild]
   aleo-mill needles discover|apply
   aleo-mill query "…" [--k N] [--top-n N] [--full] [--llm-stages S] [--json]
-  aleo-mill retrieve "…" [--k N] [--full] [--json]
-  aleo-mill resolve ID [ID…] [--json] [--expand]
+  aleo-mill retrieve "…" [--k N] [--min-cosine F] [--full] [--json]
+  aleo-mill resolve ID [ID…] [--json] [--expand] [--expand-budget N]
+  aleo-mill config show|set|reset
   aleo-mill readers
   aleo-mill compare-readers [--readers IDS] [--timeout SEC] [--from-sidecars] [--rebuild] [--llm]
   aleo-mill review status|list|shortlist|set|clear
@@ -16,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -27,7 +29,21 @@ from app.open_doc import document_uri, osc8_link
 from grain.ingest import corpus_coverage_for, format_coverage
 from grain.retrieve import format_context, passage_label
 from grain.spans import hits_to_span_refs, to_span, to_span_ref
-from mill.config import load_settings, parse_llm_stages, probe_chat
+from mill.config import (
+    CONFIG_SPECS,
+    default_dotenv_path,
+    dotenv_file_map,
+    format_spec_value,
+    load_settings,
+    spec_is_overridden,
+    parse_llm_stages,
+    probe_chat,
+    redact_spec_value,
+    reset_env_values,
+    save_env_values,
+    spec_for,
+    validate_saved_config_updates,
+)
 from mill.progress import CliProgress
 
 app = typer.Typer(
@@ -321,6 +337,27 @@ def query_cmd(
         "--llm-stages",
         help="Override MILL_LLM_STAGES (e.g. 'rewrite,assess' or 'none').",
     ),
+    min_cosine: float | None = typer.Option(
+        None, "--min-cosine", help="Override MIN_COSINE for this run."
+    ),
+    filter_min_score: float | None = typer.Option(
+        None, "--filter-min-score", help="Override FILTER_MIN_SCORE for this run."
+    ),
+    reranker_min_score: float | None = typer.Option(
+        None, "--reranker-min-score", help="Override RERANKER_MIN_SCORE for this run."
+    ),
+    max_per_source: int | None = typer.Option(
+        None, "--max-per-source", help="Override RETRIEVE_MAX_PER_SOURCE for this run."
+    ),
+    overlap_weight: float | None = typer.Option(
+        None, "--overlap-weight", help="Override FILTER_OVERLAP_WEIGHT for this run."
+    ),
+    role_penalty_table: float | None = typer.Option(
+        None, "--role-penalty-table", help="Override ROLE_PENALTY_TABLE for this run."
+    ),
+    role_penalty_noise: float | None = typer.Option(
+        None, "--role-penalty-noise", help="Override ROLE_PENALTY_NOISE for this run."
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emit QueryResult as JSON."),
 ) -> None:
     """Hybrid retrieve + cross-encoder rerank (+ opt-in LLM stages) → viable SpanRefs."""
@@ -347,6 +384,13 @@ def query_cmd(
                 top_n=top_n,
                 include_text=full,
                 llm_stages=stages,
+                min_cosine=min_cosine,
+                filter_min_score=filter_min_score,
+                reranker_min_score=reranker_min_score,
+                max_per_source=max_per_source,
+                overlap_weight=overlap_weight,
+                role_penalty_table=role_penalty_table,
+                role_penalty_noise=role_penalty_noise,
                 on_status=bar.status,
                 on_progress=bar.progress,
             )
@@ -400,6 +444,9 @@ def query_cmd(
 def retrieve_cmd(
     question: str = typer.Argument(...),
     k: int | None = typer.Option(None, "--k", help="Override TOP_K."),
+    min_cosine: float | None = typer.Option(
+        None, "--min-cosine", help="Override MIN_COSINE for this run."
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emit SpanRef list as JSON."),
     full: bool = typer.Option(
         False,
@@ -423,7 +470,14 @@ def retrieve_cmd(
             typer.echo("; ".join(report.errors) or "index warmup failed", err=True)
             raise typer.Exit(code=1)
 
-        hits = mill.retrieve(question, k=k)
+        try:
+            if min_cosine is None:
+                hits = mill.retrieve(question, k=k)
+            else:
+                hits = mill.retrieve(question, k=k, min_cosine=min_cosine)
+        except Exception as exc:
+            typer.echo(f"Retrieve error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
     finally:
         bar.close()
     if as_json:
@@ -456,6 +510,12 @@ def resolve_cmd(
         "--expand",
         help="Attach enclosing-section text under the same headings.",
     ),
+    expand_budget: int | None = typer.Option(
+        None,
+        "--expand-budget",
+        min=0,
+        help="Override EXPAND_MAX_CHARS for this resolve (implies --expand).",
+    ),
 ) -> None:
     """Fetch passage text by durable span id (no embedding, no LLM)."""
     bar = _progress()
@@ -473,7 +533,11 @@ def resolve_cmd(
             typer.echo("; ".join(report.errors) or "index warmup failed", err=True)
             raise typer.Exit(code=1)
 
-        hits = mill.resolve(ids, expand=expand)
+        use_expand = expand or expand_budget is not None
+        if expand_budget is None:
+            hits = mill.resolve(ids, expand=use_expand)
+        else:
+            hits = mill.resolve(ids, expand=use_expand, expand_budget=expand_budget)
     finally:
         bar.close()
     missing = [sid for sid in ids if sid not in {h["id"] for h in hits}]
@@ -776,6 +840,143 @@ def review_clear_cmd(
         typer.echo(f"Cleared override for {source}" + (f" p.{page}" if page is not None else ""))
     else:
         typer.echo("No matching override found.")
+
+
+config_app = typer.Typer(
+    help="Show, set, or reset Mill .env tuning keys.",
+    no_args_is_help=True,
+)
+app.add_typer(config_app, name="config")
+
+
+def _config_rows(settings, *, group: str | None = None) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for spec in CONFIG_SPECS:
+        if group and spec.group != group and spec.gui_section != group:
+            continue
+        value = redact_spec_value(spec, format_spec_value(settings, spec))
+        default = redact_spec_value(spec, spec.default)
+        rows.append(
+            {
+                "key": spec.env_key,
+                "group": spec.group,
+                "value": value,
+                "default": default,
+                "overridden": spec_is_overridden(settings, spec),
+                "requires_rebuild": spec.requires_rebuild,
+                "secret": spec.secret,
+            }
+        )
+    return rows
+
+
+@config_app.command("show")
+def config_show_cmd(
+    group: str | None = typer.Option(
+        None, "--group", help="Filter by group: retrieval, scoring, ingest, readers, llm, paths."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit config rows as JSON."),
+) -> None:
+    """Print current effective config values grouped by section."""
+    settings = load_settings(dotenv_path=default_dotenv_path())
+    rows = _config_rows(settings, group=group)
+    if as_json:
+        typer.echo(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+    current_group = None
+    for row in rows:
+        if row["group"] != current_group:
+            current_group = row["group"]
+            typer.echo(f"[{current_group}]")
+        flags = []
+        if row["overridden"]:
+            flags.append("override")
+        else:
+            flags.append("default")
+        if row["requires_rebuild"]:
+            flags.append("rebuild")
+        typer.echo(
+            f"  {row['key']}={row['value']}  ({', '.join(flags)}; default={row['default']})"
+        )
+
+
+@config_app.command("set")
+def config_set_cmd(
+    assignments: list[str] = typer.Argument(..., help="KEY=VALUE pairs."),
+) -> None:
+    """Validate and write KEY=VALUE pairs to .env."""
+    updates: dict[str, str] = {}
+    for item in assignments:
+        if "=" not in item:
+            typer.echo(f"Expected KEY=VALUE, got {item!r}", err=True)
+            raise typer.Exit(code=1)
+        key, value = item.split("=", 1)
+        updates[key.strip()] = value
+    try:
+        normalized, rebuild = validate_saved_config_updates(
+            updates, dotenv_path=default_dotenv_path()
+        )
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    try:
+        path = save_env_values(normalized, dotenv_path=default_dotenv_path())
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    for key, val in normalized.items():
+        os.environ[key] = val
+        typer.echo(f"{key}={redact_spec_value(spec_for(key), val)}")
+    typer.echo(f"wrote {path}")
+    if rebuild:
+        typer.echo(
+            "Rebuild required for: "
+            + ", ".join(rebuild)
+            + ". Run: aleo-mill ingest --rebuild"
+        )
+
+
+@config_app.command("reset")
+def config_reset_cmd(
+    keys: list[str] | None = typer.Argument(None, help="Keys to restore to defaults."),
+    all_keys: bool = typer.Option(
+        False, "--all", help="Reset all non-path, non-secret tuning keys."
+    ),
+) -> None:
+    """Restore keys to CONFIG_SPECS defaults in .env."""
+    path = default_dotenv_path()
+    before = dotenv_file_map(dotenv_path=path)
+    try:
+        updates = reset_env_values(
+            keys or [],
+            all_tuning=all_keys,
+            dotenv_path=path,
+        )
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    for key, val in updates.items():
+        os.environ[key] = val
+        typer.echo(f"{key}={redact_spec_value(spec_for(key), val)}")
+    typer.echo(f"reset {len(updates)} key(s)")
+    rebuild: list[str] = []
+    for key, val in updates.items():
+        spec = spec_for(key)
+        if not spec.requires_rebuild:
+            continue
+        previous = before.get(key, spec.default)
+        try:
+            previous_norm = spec.validate(previous)
+        except ValueError:
+            previous_norm = previous
+        if previous_norm != val:
+            rebuild.append(key)
+    if rebuild:
+        typer.echo(
+            "Rebuild required for: "
+            + ", ".join(rebuild)
+            + ". Run: aleo-mill ingest --rebuild"
+        )
 
 
 @app.command("gui")

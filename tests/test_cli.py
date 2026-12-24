@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from dataclasses import replace
@@ -266,6 +267,292 @@ class CliTests(unittest.TestCase):
         self.assertEqual(payload["spans"][0]["text"], "LOTO isolates energy.")
         self.assertEqual(payload["spans"][0]["headings"], [])
         mill.resolve.assert_called_once_with(["deadbeefcafebabe"], expand=False)
+
+    def test_config_show_json_and_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env").write_text("TOP_K=7\n", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                shown = self.runner.invoke(app, ["config", "show", "--json"])
+                grouped = self.runner.invoke(
+                    app, ["config", "show", "--group", "scoring", "--json"]
+                )
+        self.assertEqual(shown.exit_code, 0, shown.output)
+        rows = json.loads(shown.stdout)
+        by_key = {row["key"]: row for row in rows}
+        self.assertEqual(by_key["TOP_K"]["value"], "7")
+        self.assertTrue(by_key["TOP_K"]["overridden"])
+        self.assertFalse(by_key["RAW_DOCS_DIR"]["overridden"])
+        self.assertFalse(by_key["LANCE_DIR"]["overridden"])
+        self.assertEqual(by_key["OPENAI_API_KEY"]["value"], "local")
+        self.assertEqual(grouped.exit_code, 0, grouped.output)
+        groups = {row["group"] for row in json.loads(grouped.stdout)}
+        self.assertEqual(groups, {"scoring"})
+
+    def test_config_set_valid_invalid_and_rebuild_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("TOP_K=10\nCHUNK_SIZE=800\nCHUNK_OVERLAP=120\n", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                bad = self.runner.invoke(app, ["config", "set", "TOP_K=0"])
+                overlap = self.runner.invoke(
+                    app, ["config", "set", "CHUNK_OVERLAP=800"]
+                )
+                good = self.runner.invoke(
+                    app, ["config", "set", "FILTER_MIN_SCORE=0.4", "CHUNK_SIZE=900"]
+                )
+            self.assertEqual(bad.exit_code, 1, bad.output)
+            self.assertEqual(overlap.exit_code, 1, overlap.output)
+            self.assertEqual(good.exit_code, 0, good.output)
+            self.assertIn("FILTER_MIN_SCORE=0.4", good.stdout)
+            self.assertIn("ingest --rebuild", good.stdout)
+            text = env_path.read_text(encoding="utf-8")
+            self.assertIn("FILTER_MIN_SCORE=0.4", text)
+            self.assertIn("CHUNK_SIZE=900", text)
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                nan = self.runner.invoke(app, ["config", "set", "FILTER_MIN_SCORE=nan"])
+            self.assertEqual(nan.exit_code, 1, nan.output)
+
+    def test_config_set_updates_duplicate_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("TOP_K=5\nTOP_K=7\n", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                result = self.runner.invoke(app, ["config", "set", "TOP_K=9"])
+                from mill.config import load_settings
+
+                loaded = load_settings(dotenv_path=env_path)
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertEqual(loaded.top_k, 9)
+            self.assertEqual(env_path.read_text(encoding="utf-8").count("TOP_K="), 1)
+
+    def test_config_set_updates_export_assignment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("TOP_K=5\nexport TOP_K=7\n", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                result = self.runner.invoke(app, ["config", "set", "TOP_K=9"])
+                from mill.config import load_settings
+
+                loaded = load_settings(dotenv_path=env_path)
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertEqual(loaded.top_k, 9)
+            self.assertNotIn("export TOP_K", env_path.read_text(encoding="utf-8"))
+
+    def test_config_reset_repairs_malformed_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("TOP_K=not-a-number\n", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                result = self.runner.invoke(app, ["config", "reset", "TOP_K"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("TOP_K=10", env_path.read_text(encoding="utf-8"))
+
+    def test_config_set_rejects_overlap_hidden_by_shell_chunk_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("CHUNK_SIZE=500\nCHUNK_OVERLAP=120\n", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {"CHUNK_SIZE": "2000"}, clear=True),
+            ):
+                result = self.runner.invoke(app, ["config", "set", "CHUNK_OVERLAP=700"])
+            self.assertEqual(result.exit_code, 1, result.output)
+            text = env_path.read_text(encoding="utf-8")
+            self.assertIn("CHUNK_OVERLAP=120", text)
+            self.assertNotIn("CHUNK_OVERLAP=700", text)
+
+    def test_config_reset_restores_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("TOP_K=3\nRAW_DOCS_DIR=/keep/me\n", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                one = self.runner.invoke(app, ["config", "reset", "TOP_K"])
+                all_keys = self.runner.invoke(app, ["config", "reset", "--all"])
+            self.assertEqual(one.exit_code, 0, one.output)
+            self.assertEqual(all_keys.exit_code, 0, all_keys.output)
+            text = env_path.read_text(encoding="utf-8")
+            self.assertIn("TOP_K=10", text)
+            self.assertIn("RAW_DOCS_DIR=/keep/me", text)
+            self.assertNotIn("Rebuild required", all_keys.output)
+
+    def test_config_set_rejects_stage_typos_empty_keys_and_newlines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("MILL_LLM_STAGES=rewrite\n", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                typo = self.runner.invoke(app, ["config", "set", "MILL_LLM_STAGES=rewrit"])
+                empty = self.runner.invoke(app, ["config", "set", "EMBEDDING_MODEL="])
+                newline = self.runner.invoke(
+                    app, ["config", "set", "COLLECTION_NAME=foo\nTOP_K=999"]
+                )
+            self.assertEqual(typo.exit_code, 1, typo.output)
+            self.assertEqual(empty.exit_code, 1, empty.output)
+            self.assertEqual(newline.exit_code, 1, newline.output)
+            self.assertIn("MILL_LLM_STAGES=rewrite", env_path.read_text(encoding="utf-8"))
+
+    def test_config_repair_one_malformed_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("TOP_K=bad\nFILTER_MIN_SCORE=nan\n", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                reset = self.runner.invoke(app, ["config", "reset", "TOP_K"])
+            self.assertEqual(reset.exit_code, 0, reset.output)
+            text = env_path.read_text(encoding="utf-8")
+            self.assertIn("TOP_K=10", text)
+            self.assertIn("FILTER_MIN_SCORE=nan", text)
+            env_path.write_text("TOP_K=bad\nFILTER_MIN_SCORE=nan\n", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                saved = self.runner.invoke(app, ["config", "set", "TOP_K=10"])
+            self.assertEqual(saved.exit_code, 0, saved.output)
+            self.assertIn("TOP_K=10", env_path.read_text(encoding="utf-8"))
+
+    def test_config_reset_all_rejects_keys_and_skips_unchanged_rebuild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("TOP_K=3\nCHUNK_SIZE=900\n", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                mixed = self.runner.invoke(app, ["config", "reset", "TOP_K", "--all"])
+                rebuilt = self.runner.invoke(app, ["config", "reset", "--all"])
+            self.assertEqual(mixed.exit_code, 1, mixed.output)
+            self.assertEqual(rebuilt.exit_code, 0, rebuilt.output)
+            self.assertIn("Rebuild required for: CHUNK_SIZE", rebuilt.output)
+            self.assertNotIn("EMBEDDING_MODEL", rebuilt.output.split("Rebuild required for:")[-1])
+
+    def test_retrieve_rejects_out_of_range_min_cosine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            mill = Mill(settings)
+            mill.retrieve = MagicMock(return_value=[])  # type: ignore[method-assign]
+            report = WarmupReport(
+                embeddings_ok=True, reranker_ok=True, index_ok=True, index_count=0
+            )
+            with patch("app.cli.open_mill", return_value=(mill, report)):
+                mill.retrieve.side_effect = ValueError("min_cosine must be <= 1.0, got 2.0")
+                result = self.runner.invoke(
+                    app, ["retrieve", "q", "--min-cosine", "2.0"]
+                )
+        self.assertEqual(result.exit_code, 1, result.output)
+        combined = f"{result.output}\n{result.stderr}"
+        self.assertIn("Retrieve error:", combined)
+        self.assertNotIn("Traceback", combined)
+
+    def test_config_reset_rejects_invalid_chunk_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("CHUNK_SIZE=2000\nCHUNK_OVERLAP=1000\n", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                result = self.runner.invoke(app, ["config", "reset", "CHUNK_SIZE"])
+            self.assertEqual(result.exit_code, 1, result.output)
+            self.assertIn("CHUNK_SIZE=2000", env_path.read_text(encoding="utf-8"))
+
+    def test_query_and_resolve_override_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            mill = Mill(settings)
+            mill.query = MagicMock(  # type: ignore[method-assign]
+                return_value=QueryResult(
+                    query="q",
+                    effective_query="q",
+                    span_ids=[],
+                    spans=[],
+                    trace=[],
+                    run={"id": "r"},
+                )
+            )
+            mill.resolve = MagicMock(  # type: ignore[method-assign]
+                return_value=[
+                    {
+                        "id": "deadbeefcafebabe",
+                        "text": "LOTO isolates energy.",
+                        "metadata": {"source": "/raw/osha.pdf", "page": 2},
+                    }
+                ]
+            )
+            mill.retrieve = MagicMock(return_value=[])  # type: ignore[method-assign]
+            report = WarmupReport(
+                embeddings_ok=True, reranker_ok=True, index_ok=True, index_count=0
+            )
+            with patch("app.cli.open_mill", return_value=(mill, report)):
+                query = self.runner.invoke(
+                    app,
+                    [
+                        "query",
+                        "q",
+                        "--json",
+                        "--min-cosine",
+                        "0.5",
+                        "--filter-min-score",
+                        "0.3",
+                        "--overlap-weight",
+                        "0.2",
+                    ],
+                )
+                retrieve = self.runner.invoke(
+                    app, ["retrieve", "q", "--json", "--min-cosine", "0.4"]
+                )
+                resolve = self.runner.invoke(
+                    app,
+                    ["resolve", "deadbeefcafebabe", "--json", "--expand-budget", "500"],
+                )
+        self.assertEqual(query.exit_code, 0, query.output)
+        mill.query.assert_called_once()
+        kwargs = mill.query.call_args.kwargs
+        self.assertEqual(kwargs["min_cosine"], 0.5)
+        self.assertEqual(kwargs["filter_min_score"], 0.3)
+        self.assertEqual(kwargs["overlap_weight"], 0.2)
+        self.assertEqual(retrieve.exit_code, 0, retrieve.output)
+        mill.retrieve.assert_called_once_with("q", k=None, min_cosine=0.4)
+        self.assertEqual(resolve.exit_code, 0, resolve.output)
+        mill.resolve.assert_called_once_with(
+            ["deadbeefcafebabe"], expand=True, expand_budget=500
+        )
 
 
 if __name__ == "__main__":

@@ -200,6 +200,76 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(report.index_ok)
             self.assertEqual(report.index_count, 5)
 
+    def test_query_keeps_resolved_chat_model_across_overrides(self):
+        from mill.llm import CompletionResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _settings(Path(tmp))
+            mill = Mill(replace(base, llm_model="auto", reranker_model=None, llm_stages=("rewrite",)))
+            mill._store = MagicMock()
+            mill.retrieve = MagicMock(return_value=[])  # type: ignore[method-assign]
+            resolved = replace(mill.settings, llm_model="served-model", llm_thinking_budget=64)
+            probe = ChatProbe(
+                ok=True,
+                base_url=resolved.openai_base_url,
+                reachable=True,
+                auth_ok=True,
+                served_model="served-model",
+                settings=resolved,
+            )
+            models: list[str] = []
+
+            def _complete(settings, *args, **kwargs):
+                models.append(settings.llm_model)
+                return CompletionResult("{}", "", "stop", None, None)
+
+            with (
+                patch("mill.runtime.probe_chat", return_value=probe) as probe_fn,
+                patch("mill.runtime.OpenAI", return_value=object()),
+                patch("mill.pipeline.complete_result", side_effect=_complete),
+            ):
+                mill.query("first", write_run=False, filter_min_score=0.3)
+                mill.query("second", write_run=False, filter_min_score=0.3)
+            self.assertEqual(models, ["served-model", "served-model"])
+            self.assertEqual(mill.settings.llm_model, "served-model")
+            self.assertEqual(probe_fn.call_count, 1)
+            self.assertEqual(mill.settings.filter_min_score, base.filter_min_score)
+
+    def test_retrieve_keeps_fractional_min_cosine_when_base_is_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(replace(_settings(Path(tmp)), min_cosine=0, reranker_model=None))
+            mill._embeddings = MagicMock()
+            mill._store = MagicMock()
+            with patch("grain.retrieve.retrieve", return_value=[]) as retrieve_fn:
+                mill.retrieve("q", min_cosine=0.65)
+            query_settings = retrieve_fn.call_args.args[0]
+            self.assertEqual(query_settings.min_cosine, 0.65)
+            self.assertEqual(mill.settings.min_cosine, 0)
+
+    def test_apply_settings_keeps_resolved_auto_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(_settings(Path(tmp)))
+            resolved = replace(
+                mill.settings, llm_model="served-model", llm_thinking_budget=64
+            )
+            probe = ChatProbe(
+                ok=True,
+                base_url=resolved.openai_base_url,
+                reachable=True,
+                auth_ok=True,
+                served_model="served-model",
+                settings=resolved,
+            )
+            with (
+                patch("mill.runtime.probe_chat", return_value=probe),
+                patch("mill.runtime.OpenAI", return_value=object()),
+            ):
+                mill.ensure_chat()
+            mill.apply_settings(replace(mill.settings, llm_model="auto", top_k=7))
+            self.assertEqual(mill.settings.llm_model, "served-model")
+            self.assertEqual(mill.settings.top_k, 7)
+            self.assertTrue(mill.chat_ready)
+
 
 if __name__ == "__main__":
     unittest.main()
