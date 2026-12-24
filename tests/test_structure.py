@@ -68,8 +68,13 @@ class StructureSidecarTests(unittest.TestCase):
             self.assertGreaterEqual(ingestor.run(), 0)
             self.assertTrue(active_sidecar_path(settings, doc).is_file())
 
+            shadow_dir = Path(settings.lance_dir) / "structure" / "docling"
+            shadow_dir.mkdir(parents=True, exist_ok=True)
+            leftover = shadow_dir / f"stale-{source_digest('/docs/gone.pdf')}.json"
+            leftover.write_text("{}", encoding="utf-8")
             store.rebuild()
             self.assertFalse(active_sidecar_path(settings, doc).is_file())
+            self.assertFalse(leftover.is_file())
             self.assertGreaterEqual(ingestor.run(rebuild=False), 1)
             self.assertTrue(active_sidecar_path(settings, doc).is_file())
 

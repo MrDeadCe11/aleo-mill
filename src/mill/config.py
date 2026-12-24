@@ -22,6 +22,7 @@ DEFAULT_RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 DEFAULT_STORE_BACKEND = "lance"
 VALID_STORE_BACKENDS = frozenset({"lance"})
 DEFAULT_INGEST_BATCH_SIZE = 128
+DEFAULT_FILTER_MIN_SCORE = 0.2
 # Short list for optional discovery — never a 10k–65k port scan.
 COMMON_CHAT_PORTS = (8888, 8000, 8080, 11434, 1234, 5000)
 
@@ -58,6 +59,8 @@ class Settings:
     readers: tuple[str, ...] = ()  # empty = all registered; else allow-list
     readers_disable: tuple[str, ...] = ()
     pdf_reader_fallback: str = "pypdf"
+    filter_min_score: float = DEFAULT_FILTER_MIN_SCORE
+    reader_timeout_s: int = 0  # ingest and compare; 0 disables the deadline
 
     @property
     def store_dir(self) -> Path:
@@ -341,6 +344,7 @@ def load_settings(*, dotenv_path: Path | None = None) -> Settings:
         collection_name=os.getenv("COLLECTION_NAME", "corpus"),
         top_k=int(os.getenv("TOP_K", "10")),
         min_cosine=float(os.getenv("MIN_COSINE", "0.25")),
+        filter_min_score=float(os.getenv("FILTER_MIN_SCORE", str(DEFAULT_FILTER_MIN_SCORE))),
         chunk_size=int(os.getenv("CHUNK_SIZE", "800")),
         chunk_overlap=int(os.getenv("CHUNK_OVERLAP", "120")),
         ingest_batch_size=max(
@@ -376,6 +380,7 @@ def load_settings(*, dotenv_path: Path | None = None) -> Settings:
         context_packs=context_packs,
         readers=parse_reader_ids(os.getenv("READERS", "")),
         readers_disable=parse_reader_ids(os.getenv("READERS_DISABLE", "")),
+        reader_timeout_s=max(0, int(os.getenv("READER_TIMEOUT_S", "0"))),
         pdf_reader_fallback=parse_pdf_reader_fallback(os.getenv("PDF_READER_FALLBACK")),
     )
 

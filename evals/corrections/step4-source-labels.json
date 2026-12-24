@@ -1,0 +1,14 @@
+[
+  {
+    "id": "fall-1",
+    "before": {"expected_source_substr": "osha3912"},
+    "after": {"expected_source_substr": "osha3666-fall-prevention-training-guide.pdf"},
+    "reason": "OSHA 3912 is a process safety publication about explosives and pyrotechnics. OSHA 3666, PDF page 13, lists fall protection options for construction."
+  },
+  {
+    "id": "excav-1",
+    "before": {"expected_source_substr": "osha3080"},
+    "after": {"expected_source_substr": "osha2226-trenching-excavation.pdf"},
+    "reason": "OSHA 3080 is Hand and Power Tools. OSHA 2226, PDF page 12, gives examples of excavation protective systems."
+  }
+]

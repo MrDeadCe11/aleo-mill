@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 from app.cli import app
 from mill.config import ChatProbe, Settings
-from mill.pipeline import QueryResult
+from mill.pipeline import QueryError, QueryResult
 from mill.runtime import Mill, WarmupReport
 
 
@@ -67,7 +67,7 @@ class CliTests(unittest.TestCase):
             raw.mkdir()
             dest = raw / seed.name
             dest.write_bytes(seed.read_bytes())
-            settings = _settings(root)
+            settings = replace(_settings(root), reader_timeout_s=1)
             out = root / "cli-diff.jsonl"
             with patch("app.cli.load_settings", return_value=settings):
                 result = self.runner.invoke(
@@ -76,6 +76,8 @@ class CliTests(unittest.TestCase):
                         "compare-readers",
                         "--readers",
                         ".pdf:pypdf",
+                        "--timeout",
+                        "0",
                         "--out",
                         str(out),
                     ],
@@ -83,6 +85,8 @@ class CliTests(unittest.TestCase):
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertIn("report:", result.stdout)
             self.assertTrue(out.is_file())
+            header = json.loads(out.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(header["timeout_s"], 0)
 
     def test_readers_lists_unavailable_optional_modules(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -179,6 +183,7 @@ class CliTests(unittest.TestCase):
                         }
                     ],
                     trace=["search", "filter", "rerank"],
+                    run={"id": "test-run"},
                 )
             )
             report = WarmupReport(embeddings_ok=True, reranker_ok=True, index_ok=True)
@@ -187,8 +192,29 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         payload = json.loads(result.stdout)
         self.assertEqual(payload["span_ids"], ["deadbeefcafebabe"])
+        self.assertEqual(payload["run_id"], "test-run")
         self.assertEqual(payload["spans"][0]["page"], 7)
         self.assertNotIn("text", payload["spans"][0])
+
+    def test_query_json_error_includes_run_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            mill = Mill(settings)
+            mill.query = MagicMock(  # type: ignore[method-assign]
+                side_effect=QueryError(
+                    "embedder down",
+                    run={"id": "error-run", "trace": ["search"], "effective_query": "loto"},
+                )
+            )
+            report = WarmupReport(embeddings_ok=True, reranker_ok=True, index_ok=True)
+            with patch("app.cli.open_mill", return_value=(mill, report)):
+                result = self.runner.invoke(app, ["query", "what is loto?", "--json"])
+        self.assertEqual(result.exit_code, 1, result.output)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["outcome"], "error")
+        self.assertEqual(payload["run_id"], "error-run")
+        self.assertEqual(payload["error"], "embedder down")
+        self.assertEqual(payload["span_ids"], [])
 
     def test_retrieve_json_uses_mill(self):
         with tempfile.TemporaryDirectory() as tmp:

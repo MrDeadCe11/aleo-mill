@@ -10,8 +10,15 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from grain.hygiene import infer_role, role_penalty, tokenize
+from grain.hygiene import (
+    DEFAULT_ROLE_PENALTY_NOISE,
+    DEFAULT_ROLE_PENALTY_TABLE,
+    infer_role,
+    role_penalty,
+    tokenize,
+)
 from grain.packs import active as active_language
+from mill.config import DEFAULT_FILTER_MIN_SCORE, DEFAULT_FILTER_OVERLAP_WEIGHT
 
 
 @dataclass(frozen=True)
@@ -188,6 +195,9 @@ def filter_score(
     query: str,
     *,
     terms: set[str] | None = None,
+    overlap_weight: float = DEFAULT_FILTER_OVERLAP_WEIGHT,
+    table_penalty: float = DEFAULT_ROLE_PENALTY_TABLE,
+    noise_penalty: float = DEFAULT_ROLE_PENALTY_NOISE,
 ) -> float:
     """Corpus-agnostic candidate score: vector similarity + lexical overlap + role."""
     span = store.spans[sid]
@@ -208,11 +218,13 @@ def filter_score(
         score = 0.0
     q_terms = query_terms(query) if terms is None else terms
     if q_terms:
-        score += 0.55 * (
+        score += float(overlap_weight) * (
             sum(1 for t in q_terms if t in text_cf or t in source) / len(q_terms)
         )
     role = str(meta.get("role") or "") or infer_role(text)
-    return score * role_penalty(role)
+    return score * role_penalty(
+        role, table_penalty=table_penalty, noise_penalty=noise_penalty
+    )
 
 
 def filter_candidates(
@@ -221,14 +233,31 @@ def filter_candidates(
     query: str,
     *,
     limit: int = 6,
-    min_score: float = 0.2,
+    min_score: float = DEFAULT_FILTER_MIN_SCORE,
+    overlap_weight: float = DEFAULT_FILTER_OVERLAP_WEIGHT,
+    table_penalty: float = DEFAULT_ROLE_PENALTY_TABLE,
+    noise_penalty: float = DEFAULT_ROLE_PENALTY_NOISE,
 ) -> list[str]:
     """Rank candidates by score and drop anything below min_score (fail closed)."""
     if not ids:
         return []
     terms = query_terms(query)
     ranked = sorted(
-        ((filter_score(sid, store, query, terms=terms), sid) for sid in ids),
+        (
+            (
+                filter_score(
+                    sid,
+                    store,
+                    query,
+                    terms=terms,
+                    overlap_weight=overlap_weight,
+                    table_penalty=table_penalty,
+                    noise_penalty=noise_penalty,
+                ),
+                sid,
+            )
+            for sid in ids
+        ),
         key=lambda item: item[0],
         reverse=True,
     )

@@ -7,11 +7,11 @@ Does not write the live index.
 from __future__ import annotations
 
 import json
+import logging
 import re
-import signal
-import threading
 import time
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,11 +27,14 @@ from grain.readers import (
     reader_state,
 )
 from grain.readers.codec import document_from_dict, document_to_dict
+from grain.readers.timed import ReaderTimeout, read_with_timeout
 from grain.spans import normalize_source
 from grain.structure import atomic_write_text, source_digest, structure_root as _structure_root
 from mill.config import Settings
 from mill.progress import ProgressFn, notify
 from mill.runs import RUNS_DIR
+
+_LOG = logging.getLogger(__name__)
 
 # Kept for tests / callers that still import the old length thresholds.
 PAGE_CHAR_DELTA_ABS = 80
@@ -45,7 +48,6 @@ STRUCT_TABLE_DELTA_ABS = 5
 STRUCT_TABLE_DELTA_RATIO = 0.50
 STRUCT_TABLE_MISSING_MIN = 3
 SAMPLE_CHARS = 1200
-DEFAULT_TIMEOUT_S = 0
 
 # Word-level compare after stripping Markdown / table chrome.
 WORD_JACCARD_MIN = 0.90
@@ -75,10 +77,6 @@ READER_LICENSE_NOTES: dict[str, str] = {
     "pymupdf4llm": "AGPL-3.0 or Artifex commercial",
     "pypdf": "BSD-style (pypdf)",
 }
-
-
-class ReaderTimeout(TimeoutError):
-    """Reader exceeded READER_TIMEOUT_S."""
 
 
 @dataclass
@@ -208,6 +206,20 @@ def latest_diff_report(directory: Path | None = None) -> Path | None:
     return max(found, key=lambda path: path.stat().st_mtime)
 
 
+def prune_old_diff_reports(directory: Path, keep: Path) -> int:
+    """Keep one compare report in `directory`. Return files removed."""
+    if not directory.is_dir():
+        return 0
+    keep_resolved = keep.resolve()
+    removed = 0
+    for path in directory.glob("*-reader-diff.jsonl"):
+        if not path.is_file() or path.resolve() == keep_resolved:
+            continue
+        path.unlink()
+        removed += 1
+    return removed
+
+
 def load_diff_rows(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     # JSONL records end at \n. str.splitlines() also breaks on U+0085 NEL,
@@ -243,34 +255,20 @@ def format_side_by_side(row: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _timeout_handler(signum: int, frame: object) -> None:
-    raise ReaderTimeout("reader timed out")
-
-
-def _read_with_timeout(reader, path: Path, timeout_s: int) -> MillDocument:
-    if (
-        timeout_s <= 0
-        or not hasattr(signal, "SIGALRM")
-        or threading.current_thread() is not threading.main_thread()
-    ):
-        doc = reader.read(path)
-        return doc
-    previous = signal.signal(signal.SIGALRM, _timeout_handler)
-    signal.alarm(int(timeout_s))
-    try:
-        return reader.read(path)
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, previous)
-
-
 def _unload(reader) -> None:
     from grain.readers.optional import release_memory
 
-    unload = getattr(reader, "unload", None)
-    if callable(unload):
-        unload()
-    release_memory()
+    try:
+        unload = getattr(reader, "unload", None)
+        if callable(unload):
+            unload()
+    except Exception:
+        _LOG.exception("Could not unload reader %s", reader.id)
+    finally:
+        try:
+            release_memory()
+        except Exception:
+            _LOG.exception("Could not release reader memory")
 
 
 def _page_map(doc: MillDocument) -> dict[int, list]:
@@ -812,7 +810,7 @@ def compare_readers(
     readers_raw: str | None = None,
     disable_raw: str | None = None,
     paths: Sequence[str | Path] | None = None,
-    timeout_s: int = DEFAULT_TIMEOUT_S,
+    timeout_s: int | None = None,
     report_path: Path | None = None,
     on_status: Callable[[str], None] | None = None,
     on_progress: ProgressFn | None = None,
@@ -831,7 +829,9 @@ def compare_readers(
     sidecars. Use this after changing compare rules.
     When `force=True`, re-run every enabled reader even if shadows are current.
     When `llm=True`, run the opt-in local shortlist after flags are written.
+    A positive timeout caps each fresh read in a separate process.
     """
+    timeout_s = settings.reader_timeout_s if timeout_s is None else timeout_s
     readers_raw = (
         readers_raw if readers_raw is not None else ",".join(settings.readers)
     )
@@ -869,6 +869,8 @@ def compare_readers(
             )
             if served is not None:
                 served.structure_dir = structure_root(settings)
+                if report_path is None:
+                    prune_old_diff_reports(served.report_path.parent, served.report_path)
                 notify(
                     on_status,
                     on_progress,
@@ -939,96 +941,95 @@ def compare_readers(
         total_steps += max(enabled_n, 1)
     total_steps = max(total_steps, 1)
 
-    for index, path in enumerate(pdfs, 1):
-        source = normalize_source(path)
-        enabled = list(
-            enabled_readers_for_path(
-                path, readers_raw=readers_raw, disable_raw=disable_raw
-            )
-        )
-        runs: list[ReaderRun] = []
-        if from_sidecars:
-            reader_ids = [reader.id for reader in enabled]
-            if not reader_ids:
-                # Fall back to any PDF reader that already wrote a sidecar.
-                reader_ids = [
-                    reader.id
-                    for reader in list_readers()
-                    if ".pdf" in reader.extensions
-                    and sidecar_path(settings, reader.id, source).is_file()
-                ]
-            for reader_id in reader_ids:
-                step += 1
-                notify(
-                    on_status,
-                    on_progress,
-                    current=step,
-                    total=total_steps,
-                    message=f"Reflag {index} of {len(pdfs)}: {path.name} [{reader_id}]",
-                    stage="Compare",
+    with ExitStack() as cleanup:
+        for index, path in enumerate(pdfs, 1):
+            source = normalize_source(path)
+            enabled = list(
+                enabled_readers_for_path(
+                    path, readers_raw=readers_raw, disable_raw=disable_raw
                 )
-                run = _load_sidecar_run(settings, reader_id, source)
-                runs.append(run)
-                rows.append(_metrics_row(source, run))
-        else:
-            sha256, mtime, size = fingerprints[source]
-            for reader in enabled:
-                step += 1
-                if not force and sidecar_is_current(
-                    settings, reader.id, source, path, sha256=sha256
-                ):
+            )
+            runs: list[ReaderRun] = []
+            if from_sidecars:
+                reader_ids = [reader.id for reader in enabled]
+                if not reader_ids:
+                    # Fall back to any PDF reader that already wrote a sidecar.
+                    reader_ids = [
+                        reader.id
+                        for reader in list_readers()
+                        if ".pdf" in reader.extensions
+                        and sidecar_path(settings, reader.id, source).is_file()
+                    ]
+                for reader_id in reader_ids:
+                    step += 1
                     notify(
                         on_status,
                         on_progress,
                         current=step,
                         total=total_steps,
-                        message=f"Reuse {index} of {len(pdfs)}: {path.name} [{reader.id}]",
+                        message=f"Reflag {index} of {len(pdfs)}: {path.name} [{reader_id}]",
                         stage="Compare",
                     )
-                    run = _load_sidecar_run(settings, reader.id, source)
+                    run = _load_sidecar_run(settings, reader_id, source)
                     runs.append(run)
                     rows.append(_metrics_row(source, run))
-                    continue
-                if active_reader is not None and active_reader is not reader:
-                    _unload(active_reader)
-                active_reader = reader
-                notify(
-                    on_status,
-                    on_progress,
-                    current=step,
-                    total=total_steps,
-                    message=f"Compare {index} of {len(pdfs)}: {path.name} [{reader.id}]",
-                    stage="Compare",
-                )
-                started = time.perf_counter()
-                run = ReaderRun(reader_id=reader.id, state="active")
-                try:
-                    doc = _read_with_timeout(reader, path, timeout_s)
-                    run.doc = doc
-                    dest = sidecar_path(settings, reader.id, source)
-                    _write_shadow_sidecar(
-                        dest, doc, sha256=sha256, mtime=mtime, size=size
+            else:
+                sha256, mtime, size = fingerprints[source]
+                for reader in enabled:
+                    step += 1
+                    if not force and sidecar_is_current(
+                        settings, reader.id, source, path, sha256=sha256
+                    ):
+                        notify(
+                            on_status,
+                            on_progress,
+                            current=step,
+                            total=total_steps,
+                            message=f"Reuse {index} of {len(pdfs)}: {path.name} [{reader.id}]",
+                            stage="Compare",
+                        )
+                        run = _load_sidecar_run(settings, reader.id, source)
+                        runs.append(run)
+                        rows.append(_metrics_row(source, run))
+                        continue
+                    if timeout_s <= 0 and active_reader is not reader:
+                        cleanup.close()
+                        cleanup.callback(_unload, reader)
+                        active_reader = reader
+                    notify(
+                        on_status,
+                        on_progress,
+                        current=step,
+                        total=total_steps,
+                        message=f"Compare {index} of {len(pdfs)}: {path.name} [{reader.id}]",
+                        stage="Compare",
                     )
-                    run.sidecar = str(dest)
-                except ReaderTimeout as exc:
-                    run.error = f"timeout: {exc}"
-                    run.state = "timeout"
-                except Exception as exc:
-                    run.error = str(exc)
-                    run.state = "error"
-                run.wall_s = time.perf_counter() - started
-                runs.append(run)
-                rows.append(_metrics_row(source, run))
+                    started = time.perf_counter()
+                    run = ReaderRun(reader_id=reader.id, state="active")
+                    try:
+                        doc = read_with_timeout(reader, path, timeout_s)
+                        run.doc = doc
+                        dest = sidecar_path(settings, reader.id, source)
+                        _write_shadow_sidecar(
+                            dest, doc, sha256=sha256, mtime=mtime, size=size
+                        )
+                        run.sidecar = str(dest)
+                    except ReaderTimeout as exc:
+                        run.error = f"timeout: {exc}"
+                        run.state = "timeout"
+                    except Exception as exc:
+                        run.error = str(exc)
+                        run.state = "error"
+                    run.wall_s = time.perf_counter() - started
+                    runs.append(run)
+                    rows.append(_metrics_row(source, run))
 
-        file_rows, file_n, page_n = _flag_runs(source, runs, settings=settings)
-        rows.extend(file_rows)
-        flagged_files += file_n
-        flagged_pages += page_n
-        if file_n == 0:
-            agreed_files += 1
-
-    if active_reader is not None:
-        _unload(active_reader)
+            file_rows, file_n, page_n = _flag_runs(source, runs, settings=settings)
+            rows.extend(file_rows)
+            flagged_files += file_n
+            flagged_pages += page_n
+            if file_n == 0:
+                agreed_files += 1
 
     header["agreed_files"] = agreed_files
     header["flagged_files"] = flagged_files
@@ -1061,6 +1062,9 @@ def compare_readers(
         header["llm_failed"] = shortlist.failed
         if rows:
             rows[0] = header
+
+    if report_path is None:
+        prune_old_diff_reports(out.parent, out)
 
     return CompareResult(
         report_path=out,

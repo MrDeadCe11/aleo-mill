@@ -204,7 +204,10 @@ class ExpandResolveTests(unittest.TestCase):
             self.assertNotIn("expanded_ids", hit)
             span = to_span(hit)
             self.assertNotIn("expanded_text", span)
-            self.assertEqual(to_span_ref(hit).keys() <= {"id", "source", "page", "score"}, True)
+            self.assertEqual(
+                to_span_ref(hit).keys() <= {"id", "source", "path", "page", "score"},
+                True,
+            )
 
     def test_thin_txt_expand_does_not_invent_section(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

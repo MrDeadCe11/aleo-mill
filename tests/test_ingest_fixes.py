@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import math
+import multiprocessing
+import os
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
-from grain.ingest import Ingestor, StampMismatchError
+from grain.ingest import Ingestor, StampMismatchError, corpus_coverage
 from grain.needles import (
     NeedleOverrides,
     apply_needles,
@@ -17,7 +20,14 @@ from grain.needles import (
     write_discovered,
 )
 from grain.retrieve import retrieve
-from grain.store import MANIFEST_STATUS_DUPLICATE, MANIFEST_STATUS_OK, open_store
+from grain.readers import MillDocument, MillItem, register_reader, unregister_reader
+from grain.store import (
+    MANIFEST_STATUS_DUPLICATE,
+    MANIFEST_STATUS_FAILED,
+    MANIFEST_STATUS_OK,
+    open_store,
+)
+from grain.structure import active_sidecar_path, structure_root
 from mill.config import Settings
 from mill.evidence import EvidenceStore, filter_candidates
 from grain.hygiene import diversify_ids_by_source
@@ -67,6 +77,24 @@ def _settings(root: Path, **kw) -> Settings:
     )
     base.update(kw)
     return Settings(**base)
+
+
+class _SlowPdf:
+    extensions = frozenset({".pdf"})
+    id = "ingest-slow"
+
+    def available(self) -> bool:
+        return True
+
+    def read(self, path: Path) -> MillDocument:
+        path.with_suffix(".pid").write_text(str(os.getpid()), encoding="utf-8")
+        Event().wait(25)
+        return MillDocument(
+            source=str(path),
+            reader_id=self.id,
+            locator_type="page",
+            items=(MillItem(kind="paragraph", text="slow", locator=1),),
+        )
 
 
 class IngestFixTests(unittest.TestCase):
@@ -271,6 +299,144 @@ class IngestFixTests(unittest.TestCase):
                 any(Path(h["metadata"]["source"]).name == "b.txt" for h in hits)
             )
 
+    def test_removed_or_changed_canonical_promotes_earlier_duplicate(self):
+        for removed in (True, False):
+            with self.subTest(removed=removed), tempfile.TemporaryDirectory() as tmp:
+                settings = _settings(Path(tmp), chunk_size=400)
+                root = settings.raw_docs_dir
+                root.mkdir()
+                old = root / "z.txt"
+                earlier = root / "a.txt"
+                original = "Original clause: torque flange to 45 Nm."
+                old.write_text(original, encoding="utf-8")
+                earlier.write_text(original, encoding="utf-8")
+                store = open_store(settings)
+                emb = _FakeEmbeddings()
+                Ingestor(settings, paths=[old], embeddings=emb, store=store).run()
+                full = Ingestor(settings, embeddings=emb, store=store)
+                full.run()
+                duplicate = store.get_manifest(str(earlier))
+                self.assertEqual(duplicate.status, MANIFEST_STATUS_DUPLICATE)
+                self.assertEqual(duplicate.duplicate_of, str(old))
+
+                if removed:
+                    old.unlink()
+                else:
+                    old.write_text("Revised clause: torque flange to 60 Nm.", encoding="utf-8")
+                full.run()
+
+                self.assertEqual(store.get_manifest(str(earlier)).status, MANIFEST_STATUS_OK)
+                self.assertEqual(
+                    [hit["metadata"]["source"] for hit in store.exact_search("45 Nm")],
+                    [str(earlier)],
+                )
+                if removed:
+                    self.assertIsNone(store.get_manifest(str(old)))
+                    self.assertFalse(active_sidecar_path(settings, old).exists())
+                else:
+                    self.assertEqual(store.get_manifest(str(old)).status, MANIFEST_STATUS_OK)
+                    self.assertTrue(store.exact_search("60 Nm"))
+
+    def test_targeted_ingest_checks_external_canonical_without_reconciling_other_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp), chunk_size=400)
+            root = settings.raw_docs_dir
+            root.mkdir()
+            old, copy, unrelated = (root / name for name in ("old.txt", "copy.txt", "other.txt"))
+            for path in (old, copy):
+                path.write_text("Original clause: torque flange to 45 Nm.", encoding="utf-8")
+            unrelated.write_text("A different indexed manual.", encoding="utf-8")
+            store = open_store(settings)
+            emb = _FakeEmbeddings()
+            Ingestor(settings, paths=[old, unrelated], embeddings=emb, store=store).run()
+            targeted = Ingestor(settings, paths=[copy], embeddings=emb, store=store)
+            targeted.run()
+            self.assertEqual(store.get_manifest(str(copy)).status, MANIFEST_STATUS_DUPLICATE)
+
+            old.unlink()
+            unrelated.unlink()
+            targeted.run()
+            self.assertEqual(store.get_manifest(str(copy)).status, MANIFEST_STATUS_OK)
+            self.assertTrue(store.ids_for_source(str(copy)))
+            self.assertIsNotNone(store.get_manifest(str(unrelated)))
+
+    def test_missing_or_unreadable_corpus_does_not_prune_the_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp), chunk_size=400)
+            root = settings.raw_docs_dir
+            root.mkdir()
+            manual = root / "manual.txt"
+            manual.write_text("An indexed manual with an important clause.", encoding="utf-8")
+            store = open_store(settings)
+            ingest = Ingestor(settings, embeddings=_FakeEmbeddings(), store=store)
+            ingest.run()
+
+            def blocked_walk(*args, on_error, **kwargs):
+                on_error(PermissionError("cannot scan the corpus"))
+
+            with patch.object(Path, "walk", blocked_walk):
+                with self.assertRaises(PermissionError):
+                    ingest.run()
+            root.rename(root.with_name("unmounted"))
+            with self.assertRaises(FileNotFoundError):
+                ingest.run()
+            self.assertTrue(store.ids_for_source(str(manual)))
+            self.assertTrue(active_sidecar_path(settings, manual).exists())
+
+    def test_empty_full_corpus_removes_spans_needles_manifest_and_sidecars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp), chunk_size=400)
+            root = settings.raw_docs_dir
+            root.mkdir()
+            manual = root / "manual.txt"
+            manual.write_text("Energy control is governed by OSHA 1910.147.", encoding="utf-8")
+            store = open_store(settings)
+            ingest = Ingestor(settings, embeddings=_FakeEmbeddings(), store=store)
+            ingest.run()
+            self.assertTrue(store.needle_search(["1910.147"]))
+            shadow = structure_root(settings) / "reader" / "untracked-shadow.json"
+            shadow.parent.mkdir()
+            shadow.write_text("{}", encoding="utf-8")
+
+            manual.unlink()
+            self.assertEqual(ingest.run(), 0)
+            self.assertEqual(store.count(), 0)
+            self.assertEqual(store.list_manifest(), [])
+            self.assertEqual(store.needle_search(["1910.147"]), [])
+            self.assertEqual(corpus_coverage(root, store=store).extra, [])
+            self.assertEqual(list(structure_root(settings).rglob("*.json")), [])
+            for table in (store._open_table(), store._open_needles(), store._open_files()):
+                self.assertEqual(table.count_rows(), 0)
+                self.assertEqual(len(table.list_versions()), 1)
+                self.assertEqual(list(table.list_indices()), [])
+
+    def test_zero_row_span_table_prunes_data_and_rebuilds_fts_on_next_ingest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp), chunk_size=400)
+            root = settings.raw_docs_dir
+            root.mkdir()
+            manual = root / "manual.txt"
+            text = "This manual covers torque and pressure."
+            manual.write_text(text, encoding="utf-8")
+            store = open_store(settings)
+            ingest = Ingestor(settings, embeddings=_FakeEmbeddings(), store=store)
+            ingest.run()
+            table_dir = settings.lance_dir / f"{store.table_name}.lance"
+            self.assertTrue(list((table_dir / "data").glob("*.lance")))
+            self.assertTrue(store.lexical_search("torque", k=1))
+
+            manual.write_text("", encoding="utf-8")
+            ingest.run()
+            self.assertEqual(store.count(), 0)
+            self.assertEqual(len(store._open_table().list_versions()), 1)
+            self.assertEqual(list((table_dir / "data").glob("*.lance")), [])
+            self.assertEqual(list((table_dir / "_indices").rglob("*.lance")), [])
+
+            manual.write_text(text, encoding="utf-8")
+            ingest.run()
+            self.assertTrue(store.lexical_search("torque", k=1))
+            self.assertEqual(len(store._open_table().list_versions()), 1)
+
     def test_per_source_cap_does_not_drop_needle_before_filter(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -311,6 +477,33 @@ class IngestFixTests(unittest.TestCase):
             )[: settings.top_k]
             texts = [ev.chunks[ev.spans[sid].chunk_id]["text"] for sid in capped]
             self.assertTrue(any("1910.147" in t for t in texts))
+
+    def test_ingest_honors_reader_timeout(self):
+        reader = _SlowPdf()
+        register_reader(reader)
+        self.addCleanup(unregister_reader, reader.id)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = _settings(
+                root,
+                readers=(reader.id,),
+                pdf_reader_fallback="",
+                reader_timeout_s=8,
+            )
+            settings.raw_docs_dir.mkdir(parents=True)
+            settings.lance_dir.mkdir(parents=True)
+            pdf = settings.raw_docs_dir / "slow.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n")
+            store = open_store(settings)
+            Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run()
+            entry = store.get_manifest(str(pdf.resolve()))
+            self.assertIsNotNone(entry)
+            assert entry is not None
+            self.assertEqual(entry.status, MANIFEST_STATUS_FAILED)
+            self.assertIn("exceeded 8 s", entry.error or "")
+            pid = int(pdf.with_suffix(".pid").read_text(encoding="utf-8"))
+            self.assertNotEqual(pid, os.getpid())
+            self.assertNotIn(pid, [child.pid for child in multiprocessing.active_children()])
 
 
 if __name__ == "__main__":

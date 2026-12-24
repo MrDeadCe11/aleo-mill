@@ -50,7 +50,7 @@ Extract **Millstone** (shared runtime/client) only when two tools need weekly lo
 | `resolve(ids, …)` | Fetch full `Span` text, provenance, and (when available) `bbox` / expanded section context |
 
 **Execution stages**
-1. **Now:** Python packages (`grain`, `mill`, `app`) + CLI (`aleo-mill doctor|status|ingest|retrieve|query|resolve|gui`) for headless callers, cron, or subprocesses.
+1. **Now:** Python packages (`grain`, `mill`, `app`) + CLI (`aleo-mill doctor|status|ingest|retrieve|query|resolve|gui`) for headless callers, cron, or subprocesses. `aleo-mill-audit` inspects saved run exhaust and scorecards without opening the index or running an LLM.
 2. **Later:** local-only daemon on `127.0.0.1` or a Unix socket (never `0.0.0.0`) when multiple tools need warm models concurrently.
 
 Full flour schemas, plugin seams, storage upgrade, and OCR-aware plans live in [PLAN.md](PLAN.md).
@@ -60,6 +60,7 @@ Full flour schemas, plugin seams, storage upgrade, and OCR-aware plans live in [
 - **Raw grain (`RAW_DOCS_DIR`):** read-only to Mill and Sieve. Never mutate in place.
 - **Sieve output:** separate cleaned directory + cull/redaction manifest. Mill points at the cleaned dir when Sieve is used.
 - **Mill state:** `data/processed/<store>/` (e.g. `lance/`, `pageindex/` — separate stores per backend; stamp + rebuild on mismatch) + `data/runs/` (gitignored; no API keys or full settings dumps).
+- **Chat state:** local turn history, feedback, and audit reports live outside Mill's reference corpus. Join chat turns and findings to Mill exhaust by run ID; don't rewrite the raw exhaust.
 - **Binder workspace:** templates, uploads, field maps, generated outputs — outside Mill's reference index so drafts cannot self-validate.
 
 ## Product names (milling / baking)
@@ -67,6 +68,7 @@ Full flour schemas, plugin seams, storage upgrade, and OCR-aware plans live in [
 | Product | Job |
 |---|---|
 | **Mill** | Generalized local corpus digester + LLM-free query/resolve surface |
+| **Local chat** (name TBD) | Local cited answers, turn feedback, and background audits of retrieval vs. answer behavior |
 | **Sieve** | PII / retention / egress cull → cleaned staging |
 | **Binder** | Forms → structured fill + row review via Mill spans |
 | **Proof** | Grade run exhaust by stamp; promote failures into evals offline |
@@ -86,17 +88,23 @@ Complete baseline evals, scale storage (`SpanStore` → `LanceStore` with Tantiv
 
 **Done when:** point Mill at any large, messy local corpus; headless `query`/`resolve` returns durable, verifiable spans (including scanned & filled-form docs) or fails closed cleanly; every query writes a stamped `Run`; any stage can be swapped per corpus without forking Mill.
 
-### Phase 2 — Sieve (`aleo/sieve`)
+### Phase 2 — Local chat (next Aleo product)
+
+Run the chat model on-box. Consume Mill `query` and `resolve` results for evidence; record each turn's Mill run IDs, the span IDs actually cited, and explicit user feedback. Schedule `aleo-mill-audit` in the background or run it on demand, and surface findings in a review queue. Separate “Mill didn't return the evidence” from “chat had the evidence but didn't cite it.” An optional local answer review can add suggestions; reviewed labels and regressions go to Proof.
+
+**Done when:** cited local answers link back to Mill spans, the chat can call the deterministic auditor as a subprocess and consume its JSON, and audits don't block the answer or change the index, retrieval settings, or eval labels. Auditor commands: [CORPUS.md](CORPUS.md#local-run-audit).
+
+### Phase 3 — Sieve (`aleo/sieve`)
 
 Local policy (PII, retention, blocklist); dry-run then apply to staging + manifest. Guard: no in-place raw mutation; OCR or flag unscanned pages; no cloud DLP.
 
-### Phase 3 — Binder (`aleo/binder`)
+### Phase 4 — Binder (`aleo/binder`)
 
 Form templates & completed-form drafts → field map, filled copy, or row review via Mill spans (consuming Mill's English form handwriting + boxes). Guard: uploads excluded from reference index; no silent row shifts; no compliance sign-off.
 
-### Phase 4 — Proof (`aleo/proof`)
+### Phase 5 — Proof (`aleo/proof`)
 
-Score `data/runs/` by backend/model stamp; explicit offline promotion into eval suites.
+Score `data/runs/` by backend/model stamp, consume reviewed audit findings, and explicitly promote verified cases into offline regression suites.
 
 ### Later
 

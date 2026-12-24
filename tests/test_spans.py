@@ -66,6 +66,7 @@ class SpanRefTests(unittest.TestCase):
         )
         self.assertEqual(ref["id"], "abc123")
         self.assertEqual(ref["source"], "osha.pdf")
+        self.assertEqual(ref["path"], "/data/raw/osha.pdf")
         self.assertEqual(ref["page"], 4)
         self.assertNotIn("text", ref)
         self.assertNotIn("headings", ref)
@@ -163,7 +164,7 @@ class IngestDedupTests(unittest.TestCase):
             emb = MagicMock()
             emb.embed_documents.return_value = [[0.1, 0.2]]
             store = MagicMock()
-            store.existing_ids.return_value = {"already"}
+            store.refresh_span_metadata.return_value = {"already"}
             store.upsert.return_value = 1
             ingestor = Ingestor(settings, embeddings=emb, store=store)
 

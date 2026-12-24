@@ -238,6 +238,7 @@ def read_mill_document(
     page_prefers: dict[int, str] | None = None,
     on_reader: Callable[[str], None] | None = None,
     keep_loaded: bool = False,
+    timeout_s: float = 0,
 ) -> MillDocument:
     """Read through DocumentReader modules.
 
@@ -311,14 +312,19 @@ def read_mill_document(
         if on_reader is not None:
             on_reader(reader.id)
         try:
-            doc = reader.read(path)
+            if timeout_s > 0:
+                from grain.readers.timed import read_with_timeout
+
+                doc = read_with_timeout(reader, path, timeout_s)
+            else:
+                doc = reader.read(path)
         except Exception as exc:
             errors.append(f"{reader.id}: {exc}")
             print(f"reader {reader.id} failed {path.name}: {exc}")
             _unload_reader(reader)
             return None
         docs_by_reader[reader.id] = doc
-        if keep_loaded:
+        if keep_loaded and timeout_s <= 0:
             _LOADED_READER_ID = reader.id
         else:
             _unload_reader(reader)
@@ -421,6 +427,12 @@ def _register_builtins() -> None:
 
 
 _register_builtins()
+_BUILTIN_READERS = dict(_READERS)
+
+
+def builtin_reader_id(reader: DocumentReader) -> str | None:
+    """Identify registry readers that a fresh Python process can recreate by ID."""
+    return reader.id if _BUILTIN_READERS.get(reader.id) is reader else None
 
 __all__ = [
     "BBOX_ORIGIN",

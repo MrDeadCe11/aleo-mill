@@ -31,13 +31,13 @@ from grain.readers import (
     unload_readers,
 )
 from grain.readers.base import MillDocument, MillItem
+from grain.readers.codec import document_from_dict
 from grain.spans import normalize_source, span_id
 from grain.structure import (
-    active_sidecar_path,
     delete_sidecars_for_source,
     drop_orphan_active_sidecars,
     drop_stale_write_temps,
-    sidecar_page_prefers,
+    read_active_sidecar_payload,
     structure_root,
     write_active_sidecar,
 )
@@ -81,15 +81,33 @@ def _accept_corpus_path(path: Path, raw_docs_dir: Path) -> Path | None:
 def corpus_files(
     raw_docs_dir: Path,
     paths: Sequence[str | Path] | None = None,
+    *,
+    strict: bool = False,
 ) -> list[Path]:
     """Every supported doc under `raw_docs_dir`, or just `paths`.
 
     Skips hidden paths, Office lockfiles, and symlinks that resolve outside the corpus root.
+    A strict scan propagates directory errors before ingest reconciles missing files.
     """
-    root = raw_docs_dir.resolve()
+    root = raw_docs_dir.resolve(strict=strict)
     if not paths:
         found: list[Path] = []
-        for path in raw_docs_dir.glob("**/*"):
+        if strict:
+            if not root.is_dir():
+                raise NotADirectoryError(root)
+
+            def on_error(exc: OSError) -> None:
+                raise exc
+
+            def scan():
+                for directory, subdirs, names in root.walk(on_error=on_error):
+                    subdirs[:] = [name for name in subdirs if not name.startswith(".")]
+                    yield from (directory / name for name in names)
+
+            candidates = scan()
+        else:
+            candidates = raw_docs_dir.glob("**/*")
+        for path in candidates:
             accepted = _accept_corpus_path(path, root)
             if accepted is not None:
                 found.append(accepted)
@@ -617,11 +635,10 @@ class Ingestor:
         return rows
 
     def upsert(self, chunks: list[dict]) -> int:
-        """Embed and write chunks in fixed batches. Skip ids already present (dedup)."""
+        """Refresh metadata for existing spans, embedding only new text."""
         if not chunks:
             return 0
-        ids = [chunk["id"] for chunk in chunks]
-        existing = self.store.existing_ids(ids)
+        existing = self.store.refresh_span_metadata(chunks)
         fresh = [chunk for chunk in chunks if chunk["id"] not in existing]
         if not fresh:
             return 0
@@ -634,6 +651,53 @@ class Ingestor:
             )
             written += self.store.upsert(batch, vectors)
         return written
+
+    def _package_document(self, doc: MillDocument) -> list[dict] | None:
+        pages = strip_running_headers_footers(mill_document_to_pages(doc))
+        packaged: list[dict] = []
+        structured = has_usable_structure(doc.items)
+        for page in pages:
+            if not str(page.get("content") or "").strip():
+                continue
+            chunks = self.chunk_page(page, items=doc.items, structured=structured)
+            if chunks is None:
+                return None
+            packaged.extend(chunks)
+        return packaged
+
+    def _sidecar_metadata_current(
+        self,
+        source: str,
+        sidecar: dict,
+        file_review,
+    ) -> bool:
+        """Stamp an unmarked sidecar when stored spans already match its flour."""
+        try:
+            doc = document_from_dict(sidecar)
+        except (KeyError, TypeError, ValueError):
+            return False
+        packaged = self._package_document(doc)
+        if packaged is None:
+            return False
+        stored = self.store.spans_for_source(source)
+        if len(stored) != len(packaged):
+            return False
+        by_id = {str(hit.get("id") or ""): hit for hit in stored}
+        for chunk in packaged:
+            hit = by_id.get(str(chunk["id"]))
+            if hit is None or str(hit.get("text") or "") != str(chunk["chunk"]):
+                return False
+            meta = hit.get("metadata") or {}
+            if str(meta.get("role") or "body") != str(chunk.get("role") or "body"):
+                return False
+            if list(hit.get("headings") or []) != list(chunk.get("headings") or []):
+                return False
+            if int(meta.get("page") or 0) != int(chunk["page_number"]):
+                return False
+            if int(meta.get("ordinal") or 0) != int(chunk["ordinal"]):
+                return False
+        self._write_source_sidecar(doc, file_review)
+        return True
 
     def sync_file(self, chunks: list[dict]) -> int:
         """Drop orphaned ids for this source, then upsert only new hashed ids."""
@@ -662,20 +726,6 @@ class Ingestor:
         self.store.delete_needles_for_source(source)
         self.store.upsert_needles(
             needles_for_chunk_dicts(chunks, self._needle_policy_cached())
-        )
-
-    def _duplicate_still_valid(self, entry: FileManifest, sha256: str) -> bool:
-        """True when a duplicate row still points at an ok canonical with the same hash."""
-        if entry.status != MANIFEST_STATUS_DUPLICATE:
-            return False
-        if not entry.duplicate_of:
-            return False
-        canonical = self.store.get_manifest(entry.duplicate_of)
-        return (
-            canonical is not None
-            and canonical.status == MANIFEST_STATUS_OK
-            and canonical.sha256 == sha256
-            and canonical.sha256 == entry.sha256
         )
 
     def _run_rebuild_bakeoff(
@@ -799,6 +849,7 @@ class Ingestor:
             review_tags=tags,
             review_notes=notes,
             page_prefers=page_prefers,
+            span_metadata_synced=True,
         )
 
     def _mark_failed(
@@ -835,7 +886,7 @@ class Ingestor:
     ) -> int:
         from grain.readers.review import load_review, review_path
 
-        files = corpus_files(self.settings.raw_docs_dir, self.paths)
+        files = corpus_files(self.settings.raw_docs_dir, self.paths, strict=True)
         drop_stale_write_temps(structure_root(self.settings))
         self._needle_policy = None
         review = load_review(review_path(self.settings))
@@ -846,17 +897,41 @@ class Ingestor:
             )
         else:
             self._require_matching_stamp()
+        manifest = {entry.source: entry for entry in self.store.list_manifest()}
+        if not self.paths:
+            # Use the complete, successful scan. A missing canonical cannot
+            # suppress its surviving duplicates during this ingest.
+            live = {str(path) for path in files}
+            known = set(manifest) or {str(path) for path in self.store.list_sources()}
+            for source in sorted(known - live):
+                self.store.delete_source(source)
+                manifest.pop(source, None)
+
+        def ingest_priority(path: Path) -> int:
+            entry = manifest.get(str(path))
+            if entry is None or entry.status != MANIFEST_STATUS_OK:
+                return 2
+            # Prefer apparently unchanged incumbents. Ordering is advisory;
+            # hashing and successful indexing decide which copy is canonical.
+            try:
+                stat = path.stat()
+            except OSError:
+                return 1
+            return 0 if (stat.st_mtime, stat.st_size) == (entry.mtime, entry.size) else 1
+
+        files.sort(key=ingest_priority)
         need_heading_backfill = False
         checker = getattr(self.store, "spans_have_headings", None)
-        if callable(checker) and self.store.count() > 0:
-            need_heading_backfill = not bool(checker())
+        if self.store.count() > 0:
+            need_heading_backfill = callable(checker) and not bool(checker())
             ensurer = getattr(self.store, "ensure_span_columns", None)
-            if need_heading_backfill and callable(ensurer):
+            if callable(ensurer):
                 ensurer()
         written = 0
         try:
             written = self._run_files(
                 files,
+                manifest=manifest,
                 review=review,
                 need_heading_backfill=need_heading_backfill,
                 on_status=on_status,
@@ -864,11 +939,8 @@ class Ingestor:
             )
         finally:
             unload_readers()
-        if not self.paths and files:
-            coverage = corpus_coverage(self.settings.raw_docs_dir, store=self.store)
-            for extra in coverage.extra:
-                self.store.delete_source(normalize_source(extra))
-            drop_orphan_active_sidecars(self.settings, coverage.corpus)
+        if not self.paths:
+            drop_orphan_active_sidecars(self.settings, files)
             drop_stale_write_temps(structure_root(self.settings), max_age_s=0)
         self.store.write_stamp(self._stamp)
         self.store.finalize_ingest()
@@ -878,12 +950,46 @@ class Ingestor:
         self,
         files: list[Path],
         *,
+        manifest: dict[str, FileManifest],
         review,
         need_heading_backfill: bool,
         on_status: Callable[[str], None] | None = None,
         on_progress: ProgressFn | None = None,
     ) -> int:
         from grain.readers.review import file_review_for
+
+        root = self.settings.raw_docs_dir.resolve()
+        max_bytes = int(self.settings.ingest_max_file_bytes or 0)
+        canonicals: dict[str, str] = {}
+        outside_batch: dict[str, list[str]] = {}
+        if self.paths:
+            selected = {str(path) for path in files}
+            for entry in manifest.values():
+                if (
+                    entry.source not in selected
+                    and entry.status == MANIFEST_STATUS_OK
+                    and entry.stamp == self._stamp
+                ):
+                    outside_batch.setdefault(entry.sha256, []).append(entry.source)
+
+        def external_canonical(sha256: str) -> str | None:
+            # A targeted ingest leaves other sources alone, but only treats an
+            # out-of-batch row as canonical if its on-disk source still matches.
+            for source in outside_batch.pop(sha256, []):
+                try:
+                    path = _accept_corpus_path(Path(source), root)
+                    if path is None or str(path) != source:
+                        continue
+                    decision = file_review_for(review, source, raw_docs_dir=root)
+                    if decision is not None and decision.skip_index:
+                        continue
+                    digest, _, size = file_fingerprint(path)
+                except OSError:
+                    continue
+                if digest == sha256 and (max_bytes <= 0 or size <= max_bytes):
+                    canonicals[sha256] = source
+                    return source
+            return None
 
         written = 0
         total_files = len(files)
@@ -940,7 +1046,6 @@ class Ingestor:
                 else {}
             )
 
-            max_bytes = int(getattr(self.settings, "ingest_max_file_bytes", 0) or 0)
             if max_bytes > 0 and size > max_bytes:
                 self._mark_failed(
                     source=source,
@@ -952,63 +1057,84 @@ class Ingestor:
                 )
                 continue
 
-            existing = self.store.get_manifest(source)
-            # Skip unchanged ok / still-valid duplicates. Failed/skipped or newly preferred rows retry.
+            existing = manifest.get(source)
             prefer_matches = (
                 not preferred_reader or (existing is not None and existing.reader == preferred_reader)
             )
-            sidecar_ready = active_sidecar_path(self.settings, source).is_file()
             headings_ready = not need_heading_backfill
-            stored_prefers = {
-                str(k): str(v).strip().lower()
-                for k, v in sidecar_page_prefers(self.settings, source).items()
-            }
-            current_prefers = {
-                str(k): str(v).strip().lower()
-                for k, v in page_prefers.items()
-                if str(v).strip()
-            }
-            page_prefers_match = stored_prefers == current_prefers
-            if (
+            unchanged = (
                 existing is not None
                 and existing.sha256 == sha256
                 and existing.stamp == self._stamp
+            )
+            sidecar: dict = {}
+            if (
+                unchanged
+                and existing is not None
+                and existing.status == MANIFEST_STATUS_OK
                 and prefer_matches
-                and page_prefers_match
             ):
-                if (
-                    existing.status == MANIFEST_STATUS_OK
-                    and sidecar_ready
-                    and headings_ready
-                ):
-                    continue
-                if existing.status == MANIFEST_STATUS_DUPLICATE and self._duplicate_still_valid(
-                    existing, sha256
-                ):
-                    self._clear_source_content(source)
-                    self._drop_sidecars(source)
-                    continue
-
-            canonical = self.store.find_manifest_by_sha256(sha256)
-            if canonical is not None and canonical.source != source:
+                sidecar = read_active_sidecar_payload(self.settings, source)
+                current_prefers = {
+                    str(k): str(v).strip().lower() for k, v in page_prefers.items() if str(v).strip()
+                }
+                if (sidecar.get("page_prefers") or {}) != current_prefers:
+                    sidecar = {}
+            already_indexed = headings_ready and sidecar.get("span_metadata_synced") is True
+            canonical = canonicals.get(sha256)
+            if canonical is None and not already_indexed:
+                canonical = external_canonical(sha256)
+            if canonical is not None and canonical != source:
                 self._clear_source_content(source)
                 self._drop_sidecars(source)
+                if (
+                    unchanged
+                    and existing is not None
+                    and existing.status == MANIFEST_STATUS_DUPLICATE
+                    and existing.duplicate_of == canonical
+                ):
+                    continue
                 self._write_manifest(
                     source=source,
                     sha256=sha256,
                     mtime=mtime,
                     size=size,
                     status=MANIFEST_STATUS_DUPLICATE,
-                    duplicate_of=canonical.source,
+                    duplicate_of=canonical,
                     doc_date=datetime.fromtimestamp(mtime, tz=timezone.utc).date().isoformat(),
                 )
+                continue
+            if already_indexed:
+                canonicals[sha256] = source
+                continue
+            if (
+                headings_ready
+                and sidecar
+                and unchanged
+                and existing is not None
+                and existing.status == MANIFEST_STATUS_OK
+                and prefer_matches
+                and self._sidecar_metadata_current(source, sidecar, file_review)
+            ):
+                canonicals[sha256] = source
                 continue
 
             reader_id = ""
             fallback_from = ""
             doc: MillDocument | None = None
             try:
-                if self.reader is read_document:
+                if headings_ready and sidecar:
+                    # Repair old indexed spans from the same flour, without
+                    # re-running a reader or treating it as new source text.
+                    try:
+                        doc = document_from_dict(sidecar)
+                    except (KeyError, TypeError, ValueError):
+                        doc = None
+                if doc is not None:
+                    pages = mill_document_to_pages(doc)
+                    reader_id = doc.reader_id
+                    fallback_from = doc.fallback_from
+                elif self.reader is read_document:
                     def _on_reader(rid: str, *, _index=index, _name=file.name) -> None:
                         notify(
                             on_status,
@@ -1044,6 +1170,7 @@ class Ingestor:
                             page_prefers=page_prefers or None,
                             on_reader=_on_reader,
                             keep_loaded=True,
+                            timeout_s=self.settings.reader_timeout_s,
                         )
                     pages = mill_document_to_pages(doc)
                     reader_id = doc.reader_id
@@ -1114,11 +1241,6 @@ class Ingestor:
 
             try:
                 wrote = self.sync_file(packaged) if packaged else 0
-                checker = getattr(self.store, "spans_have_headings", None)
-                if packaged and callable(checker) and not bool(checker()):
-                    updater = getattr(self.store, "update_span_headings", None)
-                    if callable(updater):
-                        updater(packaged)
                 if not packaged:
                     self._clear_source_content(source)
                 written += wrote
@@ -1174,6 +1296,7 @@ class Ingestor:
                 fallback_from=fallback_from,
                 review_tags=review_tags,
             )
+            canonicals[sha256] = source
         if total_files:
             notify(
                 on_status,

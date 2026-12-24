@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from grain.hygiene import diversify_ids_by_source
-from grain.spans import to_span_ref
+from grain.spans import durable_ids_for, source_name, to_span_ref
 from mill.budget import count_messages, pack
 from mill.evidence import EvidenceStore, filter_candidates, format_offered, search_query
 from mill.llm import complete_result
@@ -94,6 +94,14 @@ class QueryResult:
     run: dict[str, Any] | None = field(default=None, repr=False)
 
 
+class QueryError(RuntimeError):
+    """Query failed after Mill wrote, or prepared, an error Run."""
+
+    def __init__(self, message: str, run: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.run = run
+
+
 def run_query(
     mill: Mill,
     query: str,
@@ -132,190 +140,269 @@ def run_query(
     prompt_tokens: list[int] = []
     completion_tokens: list[int] = []
 
-    store = EvidenceStore()
-    effective = search_query(query, "qa")
+    run_id = new_run_id()
+    written = False
+    effective = query
+    try:
+        store = EvidenceStore()
+        effective = search_query(query, "qa")
 
-    def _search_filter_rerank(q: str) -> list[str]:
-        status(f"Searching: {q}")
-        trace.append("search")
-        queries_run.append(q)
-        hits = mill.retrieve(q, k=k)
-        new_ids = store.add_hits(hits)
-        retrievals.append(
-            {
+        def _search_filter_rerank(q: str) -> list[str]:
+            status(f"Searching: {q}")
+            trace.append("search")
+            queries_run.append(q)
+            hits = mill.retrieve(q, k=k)
+            new_ids = store.add_hits(hits)
+            hit_ids = durable_ids_for(store, new_ids)
+            candidates = []
+            for hit in hits:
+                meta = hit.get("metadata") or {}
+                candidates.append({
+                    "id": str(hit["id"]),
+                    "source": source_name(meta.get("source") or hit.get("source") or "?"),
+                    "page": meta.get("page", hit.get("page")),
+                })
+            attempt: dict[str, Any] = {
                 "query": q,
-                "hit_ids": [store.spans[sid].chunk_id for sid in new_ids],
-                "distances": [h.get("distance") for h in hits],
+                "hit_ids": hit_ids,
+                "distances": [store.chunks[cid].get("distance") for cid in hit_ids],
+                "candidates": candidates,
+                "filter_survivors": [],
+                "rerank_scores": None,
+                "selected": [],
             }
-        )
-        status(f"Found {len(hits)} passages.")
-        if not new_ids:
-            return []
+            retrievals.append(attempt)
+            status(f"Found {len(hits)} passages.")
+            if not new_ids:
+                return []
 
-        trace.append("filter")
-        # Over-fetch before per-source cap so high-scoring needle hits survive.
-        base_limit = max(k or settings.top_k, 12) if settings.reranker_model else max_results
-        pre_cap = max(base_limit * 3, base_limit)
-        filtered = filter_candidates(new_ids, store, q, limit=pre_cap)
-        status(f"Filtered to {len(filtered)} passages.")
-        if not filtered:
-            return []
+            trace.append("filter")
+            # Over-fetch before per-source cap so high-scoring needle hits survive.
+            base_limit = max(k or settings.top_k, 12) if settings.reranker_model else max_results
+            pre_cap = max(base_limit * 3, base_limit)
+            attempt["filter_limit"] = pre_cap
+            attempt["candidate_limit"] = base_limit
+            filtered = filter_candidates(
+                new_ids, store, q, limit=pre_cap, min_score=settings.filter_min_score
+            )
+            status(f"Filtered to {len(filtered)} passages.")
+            if not filtered:
+                return []
 
-        def _source_for(sid: str) -> str:
-            hit = store.chunks[store.spans[sid].chunk_id]
-            return str((hit.get("metadata") or {}).get("source") or "")
+            def _source_for(sid: str) -> str:
+                hit = store.chunks[store.spans[sid].chunk_id]
+                return str((hit.get("metadata") or {}).get("source") or "")
 
-        filtered = diversify_ids_by_source(
-            filtered,
-            _source_for,
-            max_per_source=settings.retrieve_max_per_source,
-        )
-        filtered = filtered[:base_limit]
-        if not filtered:
-            return []
+            filtered = diversify_ids_by_source(
+                filtered,
+                _source_for,
+                max_per_source=settings.retrieve_max_per_source,
+            )
+            filtered = filtered[:base_limit]
+            attempt["filter_survivors"] = durable_ids_for(store, filtered)
+            if not filtered:
+                return []
 
-        rr = mill.reranker
-        if rr is None:
-            return filtered[:max_results]
+            rr = mill.reranker
+            if rr is None:
+                kept = filtered[:max_results]
+                attempt["selected"] = durable_ids_for(store, kept)
+                return kept
 
-        trace.append("rerank")
-        status("Reranking passages…")
-        texts = [store.chunks[store.spans[sid].chunk_id]["text"] for sid in filtered]
-        scores = rr.score(q, texts)
-        for sid, sc in zip(filtered, scores):
-            store.chunks[store.spans[sid].chunk_id]["rerank_score"] = sc
-        ranked = sorted(zip(scores, filtered), key=lambda item: item[0], reverse=True)
-        kept = [sid for sc, sid in ranked if sc >= settings.reranker_min_score][
-            :max_results
-        ]
-        status(f"Reranked to {len(kept)} passages.")
-        return kept
+            trace.append("rerank")
+            status("Reranking passages…")
+            texts = [store.chunks[store.spans[sid].chunk_id]["text"] for sid in filtered]
+            scores = rr.score(q, texts)
+            for sid, sc in zip(filtered, scores):
+                store.chunks[store.spans[sid].chunk_id]["rerank_score"] = sc
+            attempt["rerank_scores"] = {
+                store.spans[sid].chunk_id: float(sc) for sid, sc in zip(filtered, scores)
+            }
+            ranked = sorted(zip(scores, filtered), key=lambda item: item[0], reverse=True)
+            kept = [sid for sc, sid in ranked if sc >= settings.reranker_min_score][
+                :max_results
+            ]
+            attempt["selected"] = durable_ids_for(store, kept)
+            status(f"Reranked to {len(kept)} passages.")
+            return kept
 
-    selected = _search_filter_rerank(effective)
+        selected = _search_filter_rerank(effective)
 
-    if not selected and use_rewrite:
-        trace.append("rewrite")
-        status("Rewriting query (LLM)…")
-        llm_client = mill.ensure_chat()
-        user = (
-            f"Question: {query}\n"
-            f"Queries already tried: {', '.join(queries_run)}\n\n"
-            "Return the JSON rewrite object now."
-        )
-        res = complete_result(
-            mill.settings,
-            REWRITE_SYSTEM,
-            user,
-            client=llm_client,
-            json_schema=REWRITE_JSON_SCHEMA,
-            schema_name="rewrite_query",
-        )
-        if res.prompt_tokens is not None:
-            prompt_tokens.append(res.prompt_tokens)
-        if res.completion_tokens is not None:
-            completion_tokens.append(res.completion_tokens)
-        raw = _extract_json(res.content) if res.finish_reason != "length" else None
-        next_q = str((raw or {}).get("next_query") or "").strip()
-        if next_q and _norm(next_q) not in {_norm(v) for v in queries_run}:
-            effective = next_q
-            selected = _search_filter_rerank(next_q)
-
-    if selected and use_assess:
-        trace.append("assess")
-        status("Assessing applicability (LLM)…")
-        llm_client = mill.ensure_chat()
-        ctx = mill.profile
-        offered = selected
-        if ctx is not None:
-
-            def _make_msgs(ids: list[str]) -> list[dict[str, str]]:
-                block = format_offered(store, ids) if ids else "(no passages)"
-                return [
-                    {"role": "system", "content": ASSESS_SYSTEM},
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Question: {query}\n"
-                            f"Intent: qa\n"
-                            f"Current gap: (none)\n\n"
-                            f"Offered evidence:\n{block}\n\n"
-                            "Return the JSON decision object now."
-                        ),
-                    },
-                ]
-
-            try:
-                offered = pack(
-                    selected, _make_msgs, count_messages, ctx.window, ctx.completion_reserve
-                )
-            except ValueError:
-                offered = []
-        if offered:
-            block = format_offered(store, offered)
+        if not selected and use_rewrite:
+            trace.append("rewrite")
+            status("Rewriting query (LLM)…")
+            llm_client = mill.ensure_chat()
             user = (
                 f"Question: {query}\n"
-                f"Intent: qa\n"
-                f"Current gap: (none)\n\n"
-                f"Offered evidence:\n{block}\n\n"
-                "Return the JSON decision object now."
+                f"Queries already tried: {', '.join(queries_run)}\n\n"
+                "Return the JSON rewrite object now."
             )
             res = complete_result(
                 mill.settings,
-                ASSESS_SYSTEM,
+                REWRITE_SYSTEM,
                 user,
                 client=llm_client,
-                json_schema=_assess_schema(offered),
-                schema_name="assess_decision",
+                json_schema=REWRITE_JSON_SCHEMA,
+                schema_name="rewrite_query",
             )
             if res.prompt_tokens is not None:
                 prompt_tokens.append(res.prompt_tokens)
             if res.completion_tokens is not None:
                 completion_tokens.append(res.completion_tokens)
             raw = _extract_json(res.content) if res.finish_reason != "length" else None
-            offered_set = set(offered)
-            if raw and isinstance(raw.get("kept"), list):
-                selected = [
-                    sid
-                    for sid in raw["kept"]
-                    if isinstance(sid, str) and sid in offered_set
-                ]
-            else:
-                selected = []
+            next_q = str((raw or {}).get("next_query") or "").strip()
+            if next_q and _norm(next_q) not in {_norm(v) for v in queries_run}:
+                effective = next_q
+                selected = _search_filter_rerank(next_q)
 
-    selected_hits = [store.chunks[store.spans[sid].chunk_id] for sid in selected]
-    span_ids = [hit["id"] for hit in selected_hits]
-    spans: list[dict[str, Any]] = []
-    for hit in selected_hits:
-        ref = to_span_ref(hit, include_text=include_text)
-        if "rerank_score" in hit:
-            ref["score"] = round(float(hit["rerank_score"]), 4)
-        spans.append(ref)
+        if selected and use_assess:
+            trace.append("assess")
+            status("Assessing applicability (LLM)…")
+            llm_client = mill.ensure_chat()
+            ctx = mill.profile
+            offered = selected
+            if ctx is not None:
 
-    run: dict[str, Any] = {
-        "id": new_run_id(),
-        "ts": datetime.now(timezone.utc).isoformat(),
-        "question": query,
-        "effective_query": effective,
-        "trace": trace,
-        "queries_run": queries_run,
-        "retrievals": retrievals,
-        "kept": span_ids,
-        "citations": citations_from_contexts(selected_hits),
-        "outcome": "ready" if span_ids else "empty",
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "retrieval_count": len(queries_run),
-        "stamp": stamp_for(mill.settings),
-        "label": None,
-    }
-    if write_run:
-        append_run(run)
+                def _make_msgs(ids: list[str]) -> list[dict[str, str]]:
+                    block = format_offered(store, ids) if ids else "(no passages)"
+                    return [
+                        {"role": "system", "content": ASSESS_SYSTEM},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Question: {query}\n"
+                                f"Intent: qa\n"
+                                f"Current gap: (none)\n\n"
+                                f"Offered evidence:\n{block}\n\n"
+                                "Return the JSON decision object now."
+                            ),
+                        },
+                    ]
 
-    return QueryResult(
-        query=query,
-        effective_query=effective,
-        spans=spans,
-        span_ids=span_ids,
-        trace=trace,
-        run=run,
-    )
+                try:
+                    offered = pack(
+                        selected, _make_msgs, count_messages, ctx.window, ctx.completion_reserve
+                    )
+                except ValueError:
+                    offered = []
+            if offered:
+                block = format_offered(store, offered)
+                user = (
+                    f"Question: {query}\n"
+                    f"Intent: qa\n"
+                    f"Current gap: (none)\n\n"
+                    f"Offered evidence:\n{block}\n\n"
+                    "Return the JSON decision object now."
+                )
+                res = complete_result(
+                    mill.settings,
+                    ASSESS_SYSTEM,
+                    user,
+                    client=llm_client,
+                    json_schema=_assess_schema(offered),
+                    schema_name="assess_decision",
+                )
+                if res.prompt_tokens is not None:
+                    prompt_tokens.append(res.prompt_tokens)
+                if res.completion_tokens is not None:
+                    completion_tokens.append(res.completion_tokens)
+                raw = _extract_json(res.content) if res.finish_reason != "length" else None
+                offered_set = set(offered)
+                if raw and isinstance(raw.get("kept"), list):
+                    selected = [
+                        sid
+                        for sid in raw["kept"]
+                        if isinstance(sid, str) and sid in offered_set
+                    ]
+                else:
+                    selected = []
+
+        selected_hits = [store.chunks[store.spans[sid].chunk_id] for sid in selected]
+        span_ids = [hit["id"] for hit in selected_hits]
+        spans: list[dict[str, Any]] = []
+        for hit in selected_hits:
+            ref = to_span_ref(hit, include_text=include_text)
+            if "rerank_score" in hit:
+                ref["score"] = round(float(hit["rerank_score"]), 4)
+            spans.append(ref)
+
+        run: dict[str, Any] = {
+            "id": run_id,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "question": query,
+            "effective_query": effective,
+            "trace": trace,
+            "queries_run": queries_run,
+            "retrievals": retrievals,
+            "kept": span_ids,
+            "citations": citations_from_contexts(selected_hits),
+            "outcome": "ready" if span_ids else "empty",
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "retrieval_count": len(queries_run),
+            "stamp": {
+                **stamp_for(mill.settings),
+                "llm_stages": list(stages),
+                "llm_model": mill.settings.llm_model if stages else None,
+            },
+            "query_settings": {
+                "top_k": k if k is not None else settings.top_k,
+                "min_cosine": settings.min_cosine,
+                "filter_min_score": settings.filter_min_score,
+                "max_per_source": settings.retrieve_max_per_source,
+                "top_n": max_results,
+                "reranker_min_score": settings.reranker_min_score,
+            },
+            "label": None,
+        }
+        if write_run:
+            append_run(run)
+            written = True
+
+        return QueryResult(
+            query=query,
+            effective_query=effective,
+            spans=spans,
+            span_ids=span_ids,
+            trace=trace,
+            run=run,
+        )
+    except Exception as exc:
+        error_run: dict[str, Any] = {
+            "id": run_id,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "question": query,
+            "effective_query": effective,
+            "trace": list(trace),
+            "queries_run": list(queries_run),
+            "retrievals": list(retrievals),
+            "kept": [],
+            "citations": [],
+            "outcome": "error",
+            "error": str(exc) or type(exc).__name__,
+            "prompt_tokens": list(prompt_tokens),
+            "completion_tokens": list(completion_tokens),
+            "retrieval_count": len(queries_run),
+            "stamp": {
+                **stamp_for(mill.settings),
+                "llm_stages": list(stages),
+                "llm_model": mill.settings.llm_model if stages else None,
+            },
+            "query_settings": {
+                "top_k": k if k is not None else settings.top_k,
+                "min_cosine": settings.min_cosine,
+                "filter_min_score": settings.filter_min_score,
+                "max_per_source": settings.retrieve_max_per_source,
+                "top_n": max_results,
+                "reranker_min_score": settings.reranker_min_score,
+            },
+            "label": None,
+        }
+        saved = None
+        if write_run and not written:
+            try:
+                append_run(error_run)
+                saved = error_run
+            except Exception:
+                saved = None
+        raise QueryError(str(exc) or type(exc).__name__, run=saved) from exc

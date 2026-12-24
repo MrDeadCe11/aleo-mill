@@ -16,11 +16,13 @@ import queue
 import re
 import shutil
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from app.lifecycle import open_mill
+from app.open_doc import open_corpus_doc
 from grain.ingest import corpus_coverage_for, format_coverage
 from grain.packs import available_contexts, available_languages
 from grain.readers import (
@@ -230,8 +232,14 @@ def main() -> None:
     paned.pack(fill="both", expand=True)
 
     tree_frame = ttk.Frame(paned)
-    columns = ("score", "source", "page", "id")
-    tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=8)
+    columns = ("score", "source", "page", "id", "path")
+    tree = ttk.Treeview(
+        tree_frame,
+        columns=columns,
+        displaycolumns=("score", "source", "page", "id"),
+        show="headings",
+        height=8,
+    )
     tree.heading("score", text="Score")
     tree.heading("source", text="Source")
     tree.heading("page", text="Page")
@@ -240,14 +248,25 @@ def main() -> None:
     tree.column("source", width=360, anchor="w")
     tree.column("page", width=60, anchor="e")
     tree.column("id", width=160, anchor="w")
+    tree.column("path", width=0, stretch=False)
     tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=tree_scroll.set)
     tree.pack(side="left", fill="both", expand=True)
     tree_scroll.pack(side="right", fill="y")
     paned.add(tree_frame, weight=1)
 
-    inspector = scrolledtext.ScrolledText(paned, wrap="word", state="disabled", height=12)
-    paned.add(inspector, weight=2)
+    inspector_frame = ttk.Frame(paned)
+    open_bar = ttk.Frame(inspector_frame)
+    open_bar.pack(fill="x", pady=(0, 4))
+    open_btn = ttk.Button(open_bar, text="Open document", state="disabled")
+    open_btn.pack(side="left")
+    open_hint = ttk.Label(open_bar, text="Click a source to open the cited page.")
+    open_hint.pack(side="left", padx=(8, 0))
+    inspector = scrolledtext.ScrolledText(
+        inspector_frame, wrap="word", state="disabled", height=12
+    )
+    inspector.pack(fill="both", expand=True)
+    paned.add(inspector_frame, weight=2)
 
     # --- Tab: Compare ---
     from app.compare_view import CompareReviewPane
@@ -336,6 +355,8 @@ def main() -> None:
         ("RERANKER_MODEL", "Reranker model ('none' disables)"),
         ("TOP_K", "TOP_K (recall pool)"),
         ("MIN_COSINE", "MIN_COSINE"),
+        ("FILTER_MIN_SCORE", "Candidate filter min score"),
+        ("READER_TIMEOUT_S", "Reader timeout (seconds, 0 = off)"),
         ("RERANKER_TOP_N", "Reranker top N"),
         ("RERANKER_MIN_SCORE", "Reranker min score"),
         ("CHUNK_SIZE", "Chunk size"),
@@ -454,6 +475,8 @@ def main() -> None:
         query_entry.configure(state=state)
         search_btn.configure(state=state)
         ingest_btn.configure(state=state)
+        if not enabled:
+            open_btn.configure(state="disabled")
         compare_btn.configure(state=state)
         compare_pane.set_controls_enabled(enabled)
         rebuild_btn.configure(state=state)
@@ -472,6 +495,8 @@ def main() -> None:
         fields["RERANKER_MODEL"].set(settings.reranker_model or "none")
         fields["TOP_K"].set(str(settings.top_k))
         fields["MIN_COSINE"].set(str(settings.min_cosine))
+        fields["FILTER_MIN_SCORE"].set(str(settings.filter_min_score))
+        fields["READER_TIMEOUT_S"].set(str(settings.reader_timeout_s))
         fields["RERANKER_TOP_N"].set(str(settings.reranker_top_n))
         fields["RERANKER_MIN_SCORE"].set(str(settings.reranker_min_score))
         fields["CHUNK_SIZE"].set(str(settings.chunk_size))
@@ -582,17 +607,55 @@ def main() -> None:
 
         ui(_done)
 
+    def _selected_citation() -> tuple[str, str, int | None] | None:
+        sel = tree.selection()
+        if not sel:
+            return None
+        values = tree.item(sel[0], "values")
+        if len(values) < 4:
+            return None
+        span_id = str(values[3])
+        path = str(values[4]) if len(values) > 4 else ""
+        page_raw = str(values[2]).strip()
+        page = int(page_raw) if page_raw.isdigit() else None
+        return span_id, path, page
+
+    last_open_at = {"t": 0.0}
+
+    def open_selected_doc(_event: object | None = None) -> None:
+        mill = mill_ref["mill"]
+        citation = _selected_citation()
+        if mill is None or citation is None:
+            return
+        now = time.monotonic()
+        if now - last_open_at["t"] < 0.4:
+            return
+        last_open_at["t"] = now
+        _span_id, path, page = citation
+        if not path:
+            hit = mill.resolve_one(_span_id, include_bbox=False)
+            meta = (hit or {}).get("metadata") or {}
+            path = str(meta.get("source") or "")
+            if page is None and meta.get("page") is not None:
+                page = int(meta["page"])
+        try:
+            opened = open_corpus_doc(path, mill.settings.raw_docs_dir, page)
+        except Exception as exc:
+            status_var.set(f"Could not open document: {exc}")
+            return
+        loc = f" p.{page}" if page is not None else ""
+        status_var.set(f"Opened {opened.name}{loc}")
+
     def on_select_row(_event: object | None = None) -> None:
         mill = mill_ref["mill"]
         if mill is None:
             return
-        sel = tree.selection()
-        if not sel:
+        citation = _selected_citation()
+        if citation is None:
+            open_btn.configure(state="disabled")
             return
-        values = tree.item(sel[0], "values")
-        if len(values) < 4:
-            return
-        span_id = str(values[3])
+        span_id, path, _page = citation
+        open_btn.configure(state="normal" if path else "disabled")
         hit = mill.resolve_one(span_id, include_bbox=False)
         if hit is None:
             set_inspector(f"Span {span_id} not found in index.")
@@ -600,6 +663,21 @@ def main() -> None:
         meta = hit.get("metadata") or {}
         header = f"id={span_id}  source={meta.get('source', '?')}  p.{meta.get('page', '?')}\n{'─' * 60}\n"
         set_inspector(header + (hit.get("text") or ""))
+
+    def on_tree_click(event: tk.Event) -> None:
+        row = tree.identify_row(event.y)
+        col = tree.identify_column(event.x)
+        if not row:
+            return
+        tree.selection_set(row)
+        on_select_row()
+        if col == "#2":
+            open_selected_doc()
+
+    def on_tree_motion(event: tk.Event) -> None:
+        col = tree.identify_column(event.x)
+        row = tree.identify_row(event.y)
+        tree.configure(cursor="hand2" if row and col == "#2" else "")
 
     def run_query_submit(_event: object | None = None) -> None:
         nonlocal busy
@@ -614,6 +692,7 @@ def main() -> None:
         for item in tree.get_children():
             tree.delete(item)
         set_inspector("Searching…")
+        open_btn.configure(state="disabled")
         start_progress("Searching…")
 
         def _worker() -> None:
@@ -650,8 +729,10 @@ def main() -> None:
                             span.get("source", "?"),
                             span.get("page", ""),
                             span.get("id", ""),
+                            span.get("path", ""),
                         ),
                     )
+                open_btn.configure(state="disabled")
                 trace = " → ".join(res.trace)
                 status_var.set(
                     f"{len(res.spans)} spans · query={res.effective_query!r} · {trace}"
@@ -946,6 +1027,10 @@ def main() -> None:
         threading.Thread(target=_worker, daemon=True).start()
 
     tree.bind("<<TreeviewSelect>>", on_select_row)
+    tree.bind("<ButtonRelease-1>", on_tree_click)
+    tree.bind("<Double-1>", lambda _e: open_selected_doc())
+    tree.bind("<Motion>", on_tree_motion)
+    open_btn.configure(command=open_selected_doc)
     search_btn.configure(command=run_query_submit)
     query_entry.bind("<Return>", run_query_submit)
     ingest_btn.configure(command=lambda: run_ingest(False))

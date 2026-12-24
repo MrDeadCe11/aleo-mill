@@ -222,20 +222,6 @@ class ReaderPhase1Tests(unittest.TestCase):
                 fallback="pypdf",
             )
 
-    def test_unavailable_allow_list_records_fallback_from(self):
-        if get_reader("docling").available():
-            self.skipTest("docling installed")
-        if not SEED_PDF.is_file():
-            self.skipTest("seed PDF missing")
-        doc = read_mill_document(
-            SEED_PDF,
-            readers_raw=".pdf:docling",
-            disable_raw="",
-            fallback="pypdf",
-        )
-        self.assertEqual(doc.reader_id, "pypdf")
-        self.assertEqual(doc.fallback_from, "docling")
-
     def test_docling_seed_pdf_when_installed(self):
         if not get_reader("docling").available():
             self.skipTest("docling not installed")

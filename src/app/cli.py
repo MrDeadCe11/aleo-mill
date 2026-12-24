@@ -23,6 +23,7 @@ from typing import Any
 import typer
 
 from app.lifecycle import open_mill
+from app.open_doc import document_uri, osc8_link
 from grain.ingest import corpus_coverage_for, format_coverage
 from grain.retrieve import format_context, passage_label
 from grain.spans import hits_to_span_refs, to_span, to_span_ref
@@ -42,6 +43,21 @@ def _status_err(text: str) -> None:
 
 def _progress() -> CliProgress:
     return CliProgress()
+
+
+def _citation_label(
+    source: str,
+    page: object | None = None,
+    path: str | None = None,
+) -> str:
+    label = str(source or "?")
+    if page is not None and str(page) != "":
+        label = f"{label} p.{int(page)}"
+    target = str(path or "").strip()
+    if target and sys.stdout.isatty():
+        page_n = int(page) if page is not None and str(page) != "" else None
+        return osc8_link(label, document_uri(target, page_n))
+    return label
 
 
 @app.command("doctor")
@@ -121,10 +137,11 @@ def compare_readers_cmd(
         "--readers",
         help="Allow-list override (same shape as READERS). Empty uses settings.",
     ),
-    timeout: int = typer.Option(
-        0,
+    timeout: int | None = typer.Option(
+        None,
         "--timeout",
-        help="Per-reader timeout in seconds (0 = off). CLI main thread only.",
+        min=0,
+        help="Per-reader timeout in seconds. Defaults to READER_TIMEOUT_S (0 = off).",
     ),
     out: str = typer.Option(
         "",
@@ -323,15 +340,33 @@ def query_cmd(
             typer.echo("; ".join(report.errors) or "warmup failed", err=True)
             raise typer.Exit(code=1)
 
-        res = mill.query(
-            question,
-            k=k,
-            top_n=top_n,
-            include_text=full,
-            llm_stages=stages,
-            on_status=bar.status,
-            on_progress=bar.progress,
-        )
+        try:
+            res = mill.query(
+                question,
+                k=k,
+                top_n=top_n,
+                include_text=full,
+                llm_stages=stages,
+                on_status=bar.status,
+                on_progress=bar.progress,
+            )
+        except Exception as exc:
+            run = getattr(exc, "run", None) or {}
+            if as_json:
+                payload = {
+                    "query": question,
+                    "effective_query": run.get("effective_query"),
+                    "span_ids": [],
+                    "spans": [],
+                    "trace": run.get("trace") or [],
+                    "run_id": run.get("id"),
+                    "outcome": "error",
+                    "error": str(exc),
+                }
+                typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                typer.echo(f"Query error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
     finally:
         bar.close()
     if as_json:
@@ -341,6 +376,7 @@ def query_cmd(
             "span_ids": res.span_ids,
             "spans": res.spans,
             "trace": res.trace,
+            "run_id": (res.run or {}).get("id"),
         }
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         return
@@ -349,9 +385,13 @@ def query_cmd(
         typer.echo("No viable passages.")
         return
     for span in res.spans:
-        page = f" p.{span['page']}" if "page" in span else ""
         score = f"  score={span['score']}" if span.get("score") is not None else ""
-        typer.echo(f"- {span['source']}{page}  id={span['id']}{score}")
+        label = _citation_label(
+            str(span.get("source") or "?"),
+            span.get("page"),
+            str(span.get("path") or ""),
+        )
+        typer.echo(f"- {label}  id={span['id']}{score}")
         if full and span.get("text"):
             typer.echo(f"  {span['text']}\n")
 
@@ -401,7 +441,10 @@ def retrieve_cmd(
     typer.echo(format_context(hits))
     typer.echo("")
     for hit in hits:
-        typer.echo(f"- {passage_label(hit)}  id={hit.get('id')}")
+        meta = hit.get("metadata") or {}
+        source = str(meta.get("source") or hit.get("source") or "?")
+        label = _citation_label(Path(source).name, meta.get("page"), source)
+        typer.echo(f"- {label}  id={hit.get('id')}")
 
 
 @app.command("resolve")

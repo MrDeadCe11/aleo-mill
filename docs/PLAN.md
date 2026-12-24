@@ -26,7 +26,7 @@ Mill produces three shapes. Downstream Aleo apps consume them and never re-inges
 | **`QueryResult`** | `query` | CLI `--json`, Workbench GUI, headless callers |
 | **`Run`** | every `query` → `data/runs/YYYYMMDD.jsonl` | Proof (later Bakelog) |
 
-**`SpanRef` (thin handoff):** `id` (16-hex content-addressed `span_id`), `source`, `page` (or `locator` + `locator_type`), `score`, optional `text`. Full `Span` (from `resolve`) adds `text`, `headings`, `role`, and optional OCR-aware fields (`bbox`, `alts`, `quality`). `resolve(..., expand=True)` may add `expanded_text` and `expanded_ids`. Consumers ignore unknown fields.
+**`SpanRef` (thin handoff):** `id` (16-hex content-addressed `span_id`), `source`, `path` (corpus file path for opening the document), `page` (or `locator` + `locator_type`), `score`, optional `text`. Full `Span` (from `resolve`) adds `text`, `headings`, `role`, and optional OCR-aware fields (`bbox`, `alts`, `quality`). `resolve(..., expand=True)` may add `expanded_text` and `expanded_ids`. Consumers ignore unknown fields.
 
 **`QueryResult`:** `query`, `effective_query`, `spans` (ordered `SpanRef`s), `span_ids`, `trace`, `run`.
 
@@ -40,10 +40,19 @@ Mill produces three shapes. Downstream Aleo apps consume them and never re-inges
   "effective_query": "...",
   "trace": ["search", "filter", "rerank"],
   "queries_run": ["..."],
-  "retrievals": [{"query": "...", "hit_ids": ["..."], "distances": [0.2]}],
+  "retrievals": [{
+    "query": "...",
+    "hit_ids": ["a1b2c3d4e5f60718"],
+    "distances": [0.2],
+    "candidates": [{"id": "a1b2c3d4e5f60718", "source": "manual.pdf", "page": 4}],
+    "filter_survivors": ["a1b2c3d4e5f60718"],
+    "rerank_scores": {"a1b2c3d4e5f60718": 2.5},
+    "selected": ["a1b2c3d4e5f60718"]
+  }],
+  "query_settings": {"top_k": 10, "top_n": 4, "reranker_min_score": -4.0},
   "kept": ["a1b2c3d4e5f60718"],
   "citations": [{"source": "manual.pdf", "page": 4}],
-  "outcome": "ready",
+  "outcome": "ready|empty|error",
   "prompt_tokens": [],
   "completion_tokens": [],
   "retrieval_count": 1,
@@ -58,6 +67,13 @@ Mill produces three shapes. Downstream Aleo apps consume them and never re-inges
   "label": null
 }
 ```
+
+`filter_survivors` records what was eligible for final selection after filtering
+and diversity caps. `selected` is before optional applicability assessment.
+The [local auditor](CORPUS.md#local-run-audit) grades saved evidence without
+re-querying Mill; old runs without stage evidence remain readable, including
+historical `outcome: "refuse"` rows. A failed query appends `outcome: "error"`
+with the same `id` the caller can audit.
 
 **`label` (optional overlay):** Mill leaves `null`. Proof or a human reviewer may attach it later:
 
@@ -77,7 +93,7 @@ Mill core stays domain- and script-blind. Heavy stages sit behind replaceable in
 | Stage | Built-in default | Plugin replaces / extends |
 |---|---|---|
 | **Document reader** | `grain/readers/` plugin package: each reader is its own module behind a shared `DocumentReader` interface; digester (`ingest`) only calls that interface. Built-in modules for EPUB/DOCX/PPTX/HTML/TXT/CSV/images + legacy pypdf. Optional PDF modules: **Docling**, **Marker**, **MinerU**, **Unstructured**, **PyMuPDF4LLM**. Default: run all **enabled** PDF modules sequentially; disable any that prove redundant. | Custom formats / IIIF / TEI; `register_reader` |
-| **OCR / HTR** | Tesseract print (`-l` configurable) + **English form-handwriting engine** | Extra OCR engines for `alts`; manuscript HTR packs |
+| **OCR / HTR** | Tesseract print (`-l` configurable, TSV boxes + quality) | Optional handwriting `DocumentReader` (`role="supplement"`, added later); extra OCR engines for `alts`; manuscript HTR packs |
 | **Normalizer / packs** | Unicode NFKC + de-hyphen; `LANGUAGE_PACKS` + `CONTEXT_PACKS` (default `en` + `base`) | Domain packs (`industrial`, `research`, …) via config; `register_language` / `register_context` |
 | **Confusion / fuzzy table** | Generic OCR confusion hook (Slice C) | Per-script OCR/HTR confusion weights |
 | **Chunker** | Structure-aware heading/item split with window fallback | Domain chunkers (forms, tables, TEI, manuscript lines) |
@@ -196,15 +212,16 @@ Generic upgrades for any scanned, photographed, or mixed-print/handwriting corpu
 2. **OCR-aware fuzzy lookup:** weighted confusion table (`O↔0`, `I/l↔1`, pluggable per script) beside exact needles/BM25 with exact-first ranking — not unweighted edit-distance soup.
 3. **Page boxes (`bbox`):** word/line page-local geometry with one documented coordinate origin (native PDF positions, Tesseract TSV, or Docling `prov`) resolved on demand via `resolve()` so clients can highlight exact spans on the source page.
 4. **Honest quality flags (`quality`):** stamp `tier` (`native` | `multi_pass` | `first_pass` | `low` | `unreadable`), `confidence`, and `engines` on spans and runs. Down-rank or fail closed when only thin OCR exists; never pretend low-quality scans are native text.
-5. **English form handwriting (in current Mill stack):** printed template OCR **plus** a local handwriting-capable English engine for filled blanks, emitting boxes + confidence and distinguishing *intentionally blank field* from *unreadable / OCR failed* (consumed by Binder).
+5. **English form handwriting (optional reader module, added later):** printed template OCR **plus** an optional local handwriting-capable `DocumentReader` (`role="supplement"` for mixed printed forms, or `prefer:` for purely handwritten pages), emitting boxes + confidence and distinguishing *intentionally blank field* from *unreadable / OCR failed* (consumed by Binder). Step 5 builds the contract and plugin seam without installing a handwriting engine yet.
 
 | Optional Span field | Shape |
 |---|---|
 | `bbox` | `{x, y, w, h, page_w?, page_h?}` (or list of item/word boxes) |
 | `alts` | `[{text, engine?, score?}, …]` |
 | `quality` | `{tier, confidence?, engines?}` |
+| `field_state` | `"filled" \| "blank" \| "unreadable"` (optional; used by form/handwriting readers) |
 
-**Done when:** a scan with wrong primary OCR but right alt retrieves via needle/BM25; a known confusion (`O`/`0`) hits without embeddings; `resolve()` returns highlight geometry; low-quality scans are flagged/down-ranked; a filled English form yields handwriting spans with boxes/confidence and distinct blank vs unreadable findings.
+**Done when:** a scan with wrong primary OCR but right alt retrieves via needle/BM25; a known confusion (`O`/`0`) hits without embeddings; `resolve()` returns highlight geometry; low-quality scans are flagged/down-ranked; and a stub optional handwriting reader proves `filled` vs `blank` vs `unreadable` spans flow through ingest, sidecar, and `resolve()` with no core changes required when the real module is added later.
 
 ## Out of Mill (handoffs & future sibling packs)
 
@@ -221,8 +238,8 @@ Generic upgrades for any scanned, photographed, or mixed-print/handwriting corpu
 1. **Baseline replay** — (done) LLM-free replay of `evals/questions.jsonl`: 16/21 pass on 2026-12-19. Scorecard `data/runs/20261219-baseline-scorecard.json`; record `data/runs/BASELINE.md`. Misses stay frozen for later comparison.
 2. **Storage, scale & ingest hygiene** — (done) `SpanStore` + `LanceStore`, file manifest, batched embed/upsert, hygiene, Layer-1 needles table. Nested metadata / structure sidecars still with Step 4.
 3. **Needles & HITL review** — (done) Layer-1 + Layer-2 discovery, `needles.discovered.yaml` / `config/needles.yaml`, `aleo-mill needles discover|apply`, query-time phrase/override matcher.
-4. **Provenance & structure** — `grain/readers/` modules + `DocumentReader` interface; default sequential run of all enabled PDF readers (disable if redundant) → page/file diffs → opt-in local LLM shortlist → human verify/tag; then sidecars, headings, structure-aware chunking, `resolve(..., expand=True)`, on-demand `bbox`. Detail below.
-5. **OCR-aware flour** — `alts`, confusion-table fuzzy lookup, `quality.tier` gating, and the local **English form-handwriting** engine (exposing OCR/HTR + confusion plugin seams).
+4. **Provenance & structure** — (done) `grain/readers/` modules + `DocumentReader` interface; sequential PDF bakeoff, human review, sidecars, headings, structure-aware chunking, `resolve(..., expand=True)`, on-demand `bbox`. Step 4 replay on 2026-12-23: 15/21. Scorecard `data/runs/20261223-step4-scorecard.json`. Misses stay informational. Detail below.
+5. **OCR-aware flour** — Tesseract TSV boxes/quality, `alts`, confusion-table fuzzy lookup, `quality.tier` gating, and the optional **handwriting reader seam** (`role="supplement"` + `form_field`/`field_state` contract; actual handwriting module added later). Detail below.
 6. **Later** — multi-root corpus sites (one Mill box, many network folders); `pageindex` retrieval backend; sibling packs (Sieve, Binder, Proof, Greek HTR, archive/email/XLSX readers as real grain demands them).
 
 If a query finds the right page but drops a governing condition, fix chunking / context expansion / hygiene before adding new backends or downstream apps. Every new Mill stage extends the `Run` / index `stamp` so Proof can compare runs cleanly.
@@ -332,6 +349,7 @@ Build order is 0 → 10. Interface + modules (+ GUI reader toggles) → sequenti
 
 ### Phase 2 — Sequential compare + diff flags (done)
 - Default: all enabled PDF readers. `--readers` / `READERS_DISABLE` narrow the set. Runs **sequentially**: one reader fully done (or failed/timed out) before the next starts; one file at a time by default. No thread/process fan-out across readers — minimize peak GPU/RAM.
+- Set `READER_TIMEOUT_S` in `.env` or GUI Config to cap each fresh ingest or compare read, including worker startup. Compare CLI `--timeout SEC` overrides it; `0` disables the deadline. Compare keeps the latest `*-reader-diff.jsonl` in `data/runs`. Rebuild drops bakeoff shadows before the next flour is written.
 - Write Mill shadow sidecars under `data/processed/.../structure/<reader_id>/` (Mill JSON only).
 - Emit a diff report (`data/runs/…-reader-diff.jsonl` or equivalent):
   - Compare **stripped words** (Markdown/HTML/table chrome removed), not raw formatting.
@@ -372,7 +390,7 @@ Build order is 0 → 10. Interface + modules (+ GUI reader toggles) → sequenti
 
 ### Phase 6 — Heading breadcrumbs on spans (done)
 - Attach `headings: list[str]` to stored spans and to the full Span from `resolve()`.
-- Keep `SpanRef` thin (`id` / `source` / `page` / `score`).
+- Keep `SpanRef` thin (`id` / `source` / `path` / `page` / `score`).
 - Nested Lance metadata carries headings. Thin-structure spans (baseline / failed structure) get `[]`.
 
 **Done when:** `resolve(id)` returns headings when the active reader supplied them; query JSON stays SpanRef-shaped.
@@ -401,12 +419,88 @@ Build order is 0 → 10. Interface + modules (+ GUI reader toggles) → sequenti
 
 **Done when:** resolve of a structure-rich span returns geometry a client can highlight when the reader had boxes; missing boxes are explicit `null`, not invented.
 
-### Phase 10 — Rebuild + replay
+### Phase 10 — Rebuild + replay (done)
 - `--rebuild` runs the sequential PDF reader bakeoff (shadows + diff report; no LLM), then indexes flour chosen by `readers.review.yaml` prefers (else default preference order) under the structure / chunker stamp. Incremental ingest reuses current bakeoff shadows when present, otherwise first-success, and prunes Lance versions so only the latest flour remains. Set the production `INDEX_VERSION` here if the shipped flour contract needs a bump.
 - Replay `evals/questions.jsonl` and compare booklet-level scores to the 16/21 freeze in `data/runs/BASELINE.md`.
 - Record the new scorecard beside the Step 1 baseline. Misses stay informational; do not retune.
 
 **Done when:** new stamp is recorded; replay scorecard exists beside the Step 1 baseline.
+
+Recorded 2026-12-23: index stamp `index_version=1`, MiniLM, 12,429 chunks, 40/40 files, review prefers applied. Replay **15/21**. Scorecard `data/runs/20261223-step4-scorecard.json`. Baseline was 16/21. Gained `elec-1` and `confined-1`. Lost `ppe-1`, `fall-2`, and `refuse-2`. Still failing: `fall-1`, `excav-1`, `refuse-1`. `INDEX_VERSION` stayed `1`.
+
+## Step 5 — OCR-aware flour
+
+Upgrade scanned and noisy-document flour (`bbox`, `alts`, `quality`, confusion-table lookup) while keeping the **handwriting engine out of Step 5** as an optional `DocumentReader` module that can be added later without changing `ingest`, `store`, `compare`, or `resolve`.
+
+### Handwriting as an optional reader module (seam, not engine yet)
+
+Single-winner PDF selection works for purely handwritten pages, but fails on **printed forms with handwritten fill-ins** (a print reader mangles handwriting; a handwriting reader loses printed layout/tables). To avoid a rewrite when a handwriting module lands later:
+
+- **Reader roles (`primary` vs `supplement`):**
+  - `primary` (current behavior): readers compete in preference/bakeoff order to produce the base `MillDocument`.
+  - `supplement`: excluded from primary PDF word-diff compare by default; when installed and enabled, runs sequentially *after* the primary reader on matching files/pages (images, scanned PDFs, or pages with embedded images) and merges its items (`kind="form_field"`, `bbox`, `quality`, `alts`, `field_state="filled"|"blank"|"unreadable"`) into the same `MillDocument`.
+  - For purely handwritten documents, a human can still pick a handwriting reader directly via `prefer: <reader_id>` in `readers.review.yaml`.
+- **Registry, config, and GUI grouping:** stop splitting readers solely by `extensions == {".pdf"}` (`grain/readers/__init__.py` and `src/app/gui.py`), since a handwriting reader will claim both `.pdf` and image extensions. Group by reader metadata (`builtin`, `optional PDF`, `supplement / OCR`) so `READERS` / `READERS_DISABLE` and the GUI Readers panel toggle it cleanly and show `unavailable` when its dep/model is not installed.
+- **Sequential & stamped:** unload the primary reader before running any supplement reader, enforce `READER_TIMEOUT_S`, and stamp both `reader` and active supplement reader(s) on the manifest, sidecar, and index stamp.
+
+**Out of Step 5:** installing or running any handwriting model/dependency (TrOCR, PaddleOCR, etc.), and form template alignment/field mapping (Binder).
+
+Build order is 0 → 5.
+
+### Phase 0 — OCR-aware flour schema & reader role seam
+- Extend `MillItem` and `grain/readers/codec.py` with optional, backward-compatible fields:
+  - `alts: tuple[MillAlt, ...] = ()` (`text`, `engine`, `score`)
+  - `quality: MillQuality | None = None` (`tier`: `native | multi_pass | first_pass | low | unreadable`, `confidence`, `engines`)
+  - `field_state: str | None = None` (`filled | blank | unreadable`)
+  - Add `"form_field"` to `ITEM_KINDS`.
+- Add reader metadata (`role: "primary" | "supplement"`, `optional` / group) on `DocumentReader` and update registry, config, GUI Readers panel grouping, and `compare.py` so supplement readers stay out of primary PDF word-diff compare and merge sequentially after the primary reader during ingest.
+- Keep `SpanRef` unchanged; expose `quality`, `alts`, and `field_state` on full `Span` via `resolve()`.
+
+**Done when:** existing sidecars and tests load unchanged; codec round-trips `alts`, `quality`, and `field_state`; a stub `supplement` reader flows cleanly through registry, GUI grouping, ingest merge, sidecar, and `resolve()`.
+
+### Phase 1 — Builtin OCR upgrade (Tesseract TSV, language, rotation, quality)
+- Upgrade `grain/readers/builtin/ocr.py` (used by `pypdf` fallback and `image`):
+  - Make Tesseract language configurable (`OCR_LANG`, default `eng`) and stamp it on the index.
+  - Parse Tesseract TSV output for line/word `bbox` (converted to Mill top-left `pt` origin) and confidence scores instead of plain stdout.
+  - Run OSD/deskew on rotated scans before OCR; never silently drop pages that fail OCR.
+  - Emit honest `quality` per item/page (`native`, `first_pass`, `low`, or an explicit `unreadable` item when OCR yields nothing/garbage on an image page).
+- When a PDF page has both a native text layer and OCR text, keep the stronger reading as canonical `text` and preserve the other in `alts`.
+- Wire `grain/bbox.py` so `resolve()` returns OCR line/word boxes from the active sidecar the same way it returns Docling `prov` boxes.
+
+**Done when:** a scanned or rotated test PDF/image produces Mill items with top-left `bbox`, confidence-backed `quality.tier`, and explicit `unreadable` signaling; `resolve()` returns highlight geometry without inventing boxes.
+
+### Phase 2 — Multi-hypothesis `alts` in storage, FTS, and needles
+- Persist span `quality` (`tier`, `confidence`, `engines`) on `LanceStore` spans (migrating legacy tables with default columns like `role`/`headings`) and store `alts` on the active sidecar (plus indexed search text / `needles`).
+- Populate `alts` from mixed native + OCR reads and (when enabled) disagreeing bakeoff peer reads without altering canonical `text` or `span_id`.
+- Feed `alts` into Layer-1 needle extraction using the existing `Needle(is_alt=True, confidence=...)` columns in `grain/needles/model.py`, and include `alts` text in lexical/FTS recall while keeping canonical `text` for display and `span_id`.
+- Exclude `low` and `unreadable` spans from Layer-2 corpus-profiled needle discovery so OCR typos do not pollute `needles.discovered.yaml`.
+
+**Done when:** a scan whose primary OCR corrupts a code/term but whose `alt` has the right string retrieves via needle and lexical search, while `span_id` and displayed text remain canonical.
+
+### Phase 3 — Confusion-table fuzzy lookup (plugin hook)
+- Add a confusion-table hook on `grain/packs/` (`LanguagePack` / `ActiveHygiene`) with a small built-in English/Latin print-OCR default (`O↔0`, `I/l↔1`, `S↔5`, `B↔8`, `rn↔m`) and a clear seam for script-specific packs later.
+- In `grain/retrieve.py`, run bounded, weighted confusion variants after exact `needle_search` (cap variant fan-out; never unweighted edit-distance soup).
+- Rank exact needle hits above `is_alt` hits, and `is_alt` hits above confusion-table hits.
+- Record hit match kind (`exact` | `alt` | `confusion`) in the `Run` retrieval trace so `aleo-mill-audit` can inspect it.
+
+**Done when:** querying `1910.147` finds a scan indexed as `19l0.147` (or `P-104B` vs `P-1O4B`) without embeddings, and exact hits always outrank confusion hits.
+
+### Phase 4 — Quality gating, ranking, and honest exhaust
+- Down-rank `low` OCR quality hits in filtering/scoring (`mill/evidence.py`), and keep `unreadable` items from returning as grounded evidence (fail closed when only `unreadable` OCR exists).
+- Surface `low` / `unreadable` page counts in `FileManifest`, `aleo-mill status`, and the GUI so operators know which files need rescanning.
+- Stamp `ocr_lang`, active OCR/supplement engines, and hit `quality.tier` summary onto `Run` records in `mill/pipeline.py` so `aleo-mill-audit` can flag low-quality or unreadable retrievals offline.
+
+**Done when:** native text outranks `low` OCR at equal similarity; an unreadable-only page surfaces in `status` and fails closed on query; `Run` exhaust records quality tiers.
+
+### Phase 5 — Handwriting reader contract & Step 5 verification
+- Document the optional handwriting reader contract (and optional placeholder registration if desired) so a later English form-handwriting module only implements `DocumentReader` (`role="supplement"`, `available()`, `read()` emitting `form_field` items with `bbox`, `alts`, `quality`, and `field_state`).
+- Add contract tests with a fake handwriting reader verifying:
+  - `available() == False` surfaces cleanly as `unavailable` in CLI/GUI without breaking ingest.
+  - `filled` vs `blank` vs `unreadable` items survive ingest → sidecar → `resolve()`, keeping intentionally blank fields distinct from unreadable failures.
+  - Enabling a `supplement` reader does not disrupt `compare-readers` primary PDF diffs and honors sequential unload + `READER_TIMEOUT_S`.
+- Verify on scanned fixtures (including NIOSH scans) and replay `evals/questions.jsonl` to confirm no regressions on born-digital docs. Decide whether to bump `INDEX_VERSION` once the Step 5 schema settles.
+
+**Done when:** all Step 5 tests pass with zero handwriting dependencies installed, and adding a real handwriting module later requires one reader file and no core `ingest`/`store`/`compare`/`resolve` rewrites.
 
 ## Later — Multi-root corpus sites
 

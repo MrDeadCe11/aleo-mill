@@ -10,6 +10,15 @@ uv run aleo-mill ingest --rebuild
 uv run aleo-mill status
 ```
 
+For routine changes, run `uv run aleo-mill ingest` without `--rebuild`. A full
+incremental scan removes deleted sources and promotes surviving exact copies
+in the same run. Unchanged files whose sidecar still matches stored span
+metadata are skipped; a missing `span_metadata_synced` marker is stamped
+without re-embedding. A missing or unreadable corpus directory aborts ingest; a
+successfully scanned empty directory clears the old entries and releases
+unused Lance data and search indexes. Targeted ingest does not reconcile
+unselected paths.
+
 ## Layout
 
 - `data/raw/osha/`, `data/raw/niosh/` — fetched public-domain seed PDFs (gitignored).
@@ -27,6 +36,71 @@ uv run python scripts/replay_evals.py
 Writes stamped runs under `data/runs/YYYYMMDD.jsonl` and a scorecard at
 `data/runs/YYYYMMDD-baseline-scorecard.json`. Use `--no-write-runs` to score without appending runs.
 Frozen Lance baseline: `data/runs/BASELINE.md` (16/21 on 2026-12-19).
+
+## Correct labels and rescore saved results
+
+Put reviewed label changes in a JSON array with `id`, `before`, `after`, and
+`reason` on each row. See [the Step 4 corrections](../evals/corrections/step4-source-labels.json).
+Verify the actual document and relevant passage before changing a label.
+Use `expected_source_substr` for a source label or `expected_outcome: "empty"`
+for an out-of-corpus label. A stale `before` value or duplicate ID is an error.
+
+```bash
+python scripts/rescore_evals.py \
+  --scorecard data/runs/20261223-step4-scorecard.json \
+  --corrections evals/corrections/step4-source-labels.json \
+  --out data/runs/20261223-step4-rescored.json
+```
+
+This regrades only the saved citations and outcomes, reports gained/lost IDs, and
+refuses to overwrite a file. It does not query Mill, change ranking, or rebuild
+anything. For older scorecards without a question snapshot, use `--questions`
+to supply the original JSONL if it differs from `evals/questions.jsonl`.
+Edited question wording or newly indexed evidence needs a fresh replay. Use
+`scripts/replay_evals.py --corrections <file> --scorecard <new-path>` to apply the
+same labels on a fresh replay. That replay will save the effective questions in
+its scorecard for future corrections.
+
+## Local run audit
+
+The auditor reads saved evidence. It does not open LanceDB, run a model, or
+modify exhaust, labels, or ranking. Use `aleo-mill-audit` when installed, or
+`python scripts/audit_runs.py` from a checkout.
+
+```bash
+# One chat turn: use run_id from aleo-mill query --json; --run-id can repeat.
+# A failed query still writes an error run and returns that run_id in --json.
+aleo-mill-audit /path/to/mill/data/runs --run-id RUN_ID
+
+# Batch audit, with explicit dates and an optional weak-score review signal.
+aleo-mill-audit data/runs --since 2026-12-23 --until 2026-12-24 --weak-margin 0.5
+
+# Grade known cases from a saved scorecard (original or corrected).
+aleo-mill-audit --scorecard data/runs/20261223-step4-rescored.json
+
+# Check known PDF title expectations without scoring any queries.
+aleo-mill-audit --pdf-root data/raw --expect-titles evals/seed-title-checks.json
+```
+
+Default stdout is one versioned JSON report. Use `--format jsonl` for a summary
+record followed by finding and issue records; `--out` creates a new file
+without overwriting one. Findings are data, not process failures: exit `0` means
+the report was produced, not that every query passed. Check `missing_run_ids`
+when auditing a chat turn. Bad run lines are listed in `issues` without stopping
+the rest of the audit.
+
+`eval_miss` comes from an eval scorecard; `review_signal` flags unlabeled
+empty results, historical refusals, retries, recorded errors, or optionally
+weak rerank scores. Directory scans skip `*-reader-diff.jsonl` compare reports.
+`corpus_signal` flags possible title mismatches or unreadable titles against
+an explicit list: PDF metadata and cover text are hints, not authority to
+change a label. A normal-looking `ready` run is not proof of answerability.
+
+Pass run logs and `--scorecard` together for stage attribution. The join uses
+run IDs saved by new replays, never a guess based on question text. Older
+scorecards can still report labeled misses; their retrieval stage is `unknown`
+where not recorded. Run/date filters restrict results to matched run records,
+so unlinked historical grades are omitted when filtering.
 
 Nothing in Mill's core code depends on this corpus; point `RAW_DOCS_DIR` at any other folder to index a different library.
 

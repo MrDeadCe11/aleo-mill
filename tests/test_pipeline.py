@@ -73,6 +73,13 @@ class PipelineTests(unittest.TestCase):
         self.assertNotIn("headings", res.spans[0])
         self.assertEqual(res.trace, ["search", "filter", "rerank"])
         self.assertEqual(res.run["outcome"], "ready")
+        attempt = res.run["retrievals"][0]
+        self.assertEqual(attempt["candidates"][1],
+                         {"id": "hash0002", "source": "osha3186.pdf", "page": 10})
+        self.assertEqual(attempt["filter_survivors"], ["hash0001", "hash0002"])
+        self.assertEqual(attempt["rerank_scores"], {"hash0001": -9.0, "hash0002": 2.5})
+        self.assertEqual(attempt["selected"], ["hash0002"])
+        self.assertEqual(res.run["query_settings"]["reranker_min_score"], -4.0)
 
     def test_opt_in_rewrite_runs_when_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -113,6 +120,38 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(res.effective_query, "lockout tagout")
         self.assertIn("rewrite", res.trace)
         self.assertEqual(res.run["prompt_tokens"], [50])
+        self.assertEqual(res.run["retrievals"][0]["selected"], [])
+        self.assertEqual(res.run["retrievals"][1]["selected"], ["loto0001"])
+        self.assertEqual(res.run["stamp"]["llm_stages"], ["rewrite"])
+
+    def test_no_reranker_logs_final_selection_and_effective_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(_settings(Path(tmp), reranker_model=None, llm_stages=("assess",)))
+            mill.retrieve = MagicMock(return_value=[{
+                "id": "hit1", "text": "Question evidence", "cosine": 0.8,
+                "metadata": {"source": "/raw/manual.pdf", "page": 3},
+            }])
+            result = mill.query("Question", k=2, top_n=1, llm_stages=(), write_run=False)
+        attempt = result.run["retrievals"][0]
+        self.assertIsNone(attempt["rerank_scores"])
+        self.assertEqual(attempt["selected"], ["hit1"])
+        self.assertEqual(result.run["query_settings"]["top_k"], 2)
+        self.assertEqual(result.run["query_settings"]["top_n"], 1)
+        self.assertEqual(result.run["stamp"]["llm_stages"], [])
+
+    def test_candidate_filter_uses_configured_score_and_logs_it(self):
+        hits = [{
+            "id": "candidate", "text": "Unrelated boilerplate.", "cosine": 0.4,
+            "metadata": {"source": "/raw/manual.pdf", "page": 1},
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            for floor, outcome in ((0.2, "ready"), (0.6, "empty")):
+                with self.subTest(floor=floor):
+                    mill = Mill(_settings(Path(tmp), reranker_model=None, filter_min_score=floor))
+                    mill.retrieve = MagicMock(return_value=hits)
+                    result = mill.query("Torque spec", write_run=False)
+                    self.assertEqual(result.run["outcome"], outcome)
+                    self.assertEqual(result.run["query_settings"]["filter_min_score"], floor)
 
     def test_parse_llm_stages_and_save_env(self):
         self.assertEqual(parse_llm_stages(""), ())
@@ -127,6 +166,34 @@ class PipelineTests(unittest.TestCase):
             self.assertIn("TOP_K=10", text)
             self.assertIn("MIN_COSINE=0.3", text)
             self.assertIn("MILL_LLM_STAGES=rewrite", text)
+
+    def test_failed_query_writes_error_run(self):
+        from mill.pipeline import QueryError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(_settings(Path(tmp)))
+            mill.retrieve = MagicMock(side_effect=RuntimeError("embedder down"))
+            written: list[dict] = []
+            with (
+                patch("mill.pipeline.append_run", side_effect=written.append),
+                self.assertRaises(QueryError) as raised,
+            ):
+                mill.query("what is loto?")
+            self.assertEqual(str(raised.exception), "embedder down")
+            self.assertEqual(len(written), 1)
+            run = written[0]
+            self.assertEqual(run["outcome"], "error")
+            self.assertEqual(run["error"], "embedder down")
+            self.assertEqual(run["question"], "what is loto?")
+            self.assertEqual(run["id"], raised.exception.run["id"])
+            self.assertTrue(run["id"])
+
+            with (
+                patch("mill.pipeline.append_run") as append,
+                self.assertRaises(QueryError),
+            ):
+                mill.query("what is loto?", write_run=False)
+            append.assert_not_called()
 
     def test_search_query_wrapper_and_candidate_filter(self):
         from mill.evidence import EvidenceStore, filter_candidates, search_query

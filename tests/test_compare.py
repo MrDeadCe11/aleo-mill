@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 from grain.compare import (
     compare_readers,
     flagged_rows,
     format_side_by_side,
+    latest_diff_report,
     load_diff_rows,
     sidecar_path,
 )
@@ -78,7 +84,63 @@ class _StubPdf:
         )
 
 
+class _SlowPdf(_StubPdf):
+    def read(self, path: Path) -> MillDocument:
+        path.with_suffix(".pid").write_text(str(os.getpid()), encoding="utf-8")
+        Event().wait(25)
+        return super().read(path)
+
+
 class ComparePhase2Tests(unittest.TestCase):
+    def test_compare_unloads_reader_when_flagging_fails(self):
+        reader = _StubPdf("cmp-cleanup", "Shared procedure.")
+        register_reader(reader)
+        self.addCleanup(unregister_reader, reader.id)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = _settings(root)
+            settings.raw_docs_dir.mkdir()
+            (settings.raw_docs_dir / "test.pdf").write_bytes(b"%PDF-1.4 stub")
+            with (
+                patch.object(reader, "unload", create=True) as unload,
+                patch("grain.compare._flag_runs", side_effect=ValueError("flagging failed")),
+                self.assertRaisesRegex(ValueError, "flagging failed"),
+            ):
+                compare_readers(
+                    settings,
+                    readers_raw=reader.id,
+                    report_path=root / "diff.jsonl",
+                )
+            unload.assert_called_once_with()
+
+    def test_compare_honors_settings_timeout_from_background_thread(self):
+        reader = _SlowPdf("cmp-slow", "Shared procedure.")
+        register_reader(reader)
+        self.addCleanup(unregister_reader, reader.id)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = replace(_settings(root), reader_timeout_s=8)
+            settings.raw_docs_dir.mkdir()
+            pdf = settings.raw_docs_dir / "slow.pdf"
+            pdf.write_bytes(b"%PDF-1.4 stub")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                result = pool.submit(
+                    compare_readers,
+                    settings,
+                    readers_raw=reader.id,
+                    report_path=root / "diff.jsonl",
+                ).result(timeout=20)
+            metric = next(row for row in result.rows if row["kind"] == "metrics")
+            self.assertEqual(metric["state"], "timeout", metric)
+            pid = int(pdf.with_suffix(".pid").read_text(encoding="utf-8"))
+            self.assertNotEqual(pid, os.getpid())
+            self.assertNotIn(pid, [child.pid for child in multiprocessing.active_children()])
+        self.assertEqual(metric["sidecar"], "")
+        self.assertEqual(result.rows[0]["timeout_s"], 8)
+        self.assertIn("timeout", flagged_rows(result.rows)[0]["reasons"])
+
     def test_disagreeing_stubs_flag_file_and_page(self):
         left = _StubPdf("cmp-a", "Alpha text " * 40, kind="heading")
         right = _StubPdf("cmp-b", "Beta", kind="paragraph")
@@ -149,11 +211,13 @@ class ComparePhase2Tests(unittest.TestCase):
                 readers_raw=".pdf:pypdf",
                 disable_raw="",
                 paths=[dest],
+                timeout_s=20,
                 report_path=root / "seed-diff.jsonl",
             )
         metrics = [row for row in result.rows if row.get("kind") == "metrics"]
         self.assertEqual(len(metrics), 1)
         self.assertEqual(metrics[0]["reader_id"], "pypdf")
+        self.assertEqual(metrics[0]["state"], "active")
         self.assertGreater(metrics[0]["chars"], 0)
         self.assertGreaterEqual(metrics[0]["wall_s"], 0.0)
 
@@ -448,6 +512,31 @@ class ComparePhase2Tests(unittest.TestCase):
             self.assertEqual(right.calls, [])
             self.assertEqual(second.report_path, first.report_path)
             self.assertEqual(second.flagged_files, first.flagged_files)
+
+    def test_compare_keeps_only_the_latest_default_report(self):
+        reader = _StubPdf("cmp-prune", "Shared lockout procedure text " * 12)
+        register_reader(reader)
+        self.addCleanup(unregister_reader, reader.id)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "prune.pdf").write_bytes(b"%PDF-1.4 stub")
+            settings = _settings(root)
+            runs = root / "runs"
+            runs.mkdir()
+            stale = runs / "20260101-000000-reader-diff.jsonl"
+            stale.write_text('{"kind":"report"}\n', encoding="utf-8")
+            with patch("grain.compare.RUNS_DIR", runs):
+                result = compare_readers(
+                    settings,
+                    readers_raw=".pdf:cmp-prune",
+                    disable_raw="",
+                    force=True,
+                )
+            self.assertFalse(stale.is_file())
+            self.assertEqual(latest_diff_report(runs), result.report_path)
+            self.assertEqual(list(runs.glob("*-reader-diff.jsonl")), [result.report_path])
 
     def test_compare_reads_only_missing_or_changed_files(self):
         left = _StubPdf("cmp-miss-a", "Shared lockout procedure text " * 12)

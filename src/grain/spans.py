@@ -36,6 +36,7 @@ def to_span_ref(hit: dict, *, include_text: bool = False) -> dict[str, Any]:
     out: dict[str, Any] = {
         "id": hit.get("id"),
         "source": source_name(source),
+        "path": str(source),
         "score": score,
     }
     if page is not None:

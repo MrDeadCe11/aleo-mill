@@ -40,6 +40,11 @@ CHUNK_ROLES = frozenset(
     {"body", "toc", "cover", "index", "table", "footnote", "boilerplate"}
 )
 
+# Filter-score multipliers. Query-time knobs; mill.config Settings defaults match these.
+DEFAULT_ROLE_PENALTY_TABLE = 0.55
+DEFAULT_ROLE_PENALTY_NOISE = 0.25
+DEFAULT_ROLE_PENALTY_OTHER = 0.5
+
 # Layout-ish cues (not English word lists) — safe in core.
 _FOOTNOTE_HINT = re.compile(r"^\s*(\[\d+\]|\d+\.|†|‡|\*)\s+\S+", re.MULTILINE)
 _TABLE_HINT = re.compile(r"(\s\|\s.+\s\|\s)|(\t.+\t)")
@@ -89,15 +94,20 @@ def infer_role(text: str) -> str:
     return "body"
 
 
-def role_penalty(role: str) -> float:
+def role_penalty(
+    role: str,
+    *,
+    table_penalty: float = DEFAULT_ROLE_PENALTY_TABLE,
+    noise_penalty: float = DEFAULT_ROLE_PENALTY_NOISE,
+) -> float:
     """Multiplier applied to filter scores for non-body roles."""
     if role == "body" or role not in CHUNK_ROLES:
         return 1.0
     if role in {"table", "footnote"}:
-        return 0.55
+        return float(table_penalty)
     if role in {"toc", "index", "cover", "boilerplate"}:
-        return 0.25
-    return 0.5
+        return float(noise_penalty)
+    return DEFAULT_ROLE_PENALTY_OTHER
 
 
 def _margin_line_indices(raw_lines: Sequence[str], *, margin: int) -> set[int]:

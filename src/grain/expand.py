@@ -12,10 +12,17 @@ from typing import Any
 _JOIN = "\n\n"
 _JOIN_LEN = len(_JOIN)
 
+# Derived default when EXPAND_MAX_CHARS is 0.
+EXPAND_BUDGET_MULTIPLIER = 4
+EXPAND_BUDGET_FLOOR = 2400
 
-def expand_budget(chunk_size: int) -> int:
-    """Char budget for expanded text. Derived from ingest chunk size."""
-    return max(int(chunk_size) * 4, 2400)
+
+def expand_budget(chunk_size: int, max_chars: int = 0) -> int:
+    """Char budget for expanded text. `max_chars > 0` overrides the derived default."""
+    override = int(max_chars)
+    if override > 0:
+        return override
+    return max(int(chunk_size) * EXPAND_BUDGET_MULTIPLIER, EXPAND_BUDGET_FLOOR)
 
 
 def heading_key(hit: dict[str, Any]) -> tuple[str, ...]:

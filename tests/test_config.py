@@ -31,6 +31,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.store_backend, "lance")
         self.assertEqual(settings.ingest_batch_size, 128)
         self.assertEqual(settings.top_k, 10)
+        self.assertEqual(settings.filter_min_score, 0.2)
+        self.assertEqual(settings.reader_timeout_s, 0)
 
     def test_load_settings_invalid_store_backend_raises(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -50,6 +52,7 @@ class ConfigTests(unittest.TestCase):
                         "OPENAI_API_KEY=test-key",
                         "LLM_MODEL=my-model",
                         "TOP_K=3",
+                        "FILTER_MIN_SCORE=0.75",
                         "COLLECTION_NAME=unit_test",
                     ]
                 )
@@ -64,6 +67,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.openai_api_key, "test-key")
         self.assertEqual(settings.llm_model, "my-model")
         self.assertEqual(settings.top_k, 3)
+        self.assertEqual(settings.filter_min_score, 0.75)
         self.assertEqual(settings.collection_name, "unit_test")
 
     def test_load_settings_reader_keys(self):
@@ -74,6 +78,7 @@ class ConfigTests(unittest.TestCase):
                     [
                         "READERS=.pdf:pypdf,docling",
                         "READERS_DISABLE=marker",
+                        "READER_TIMEOUT_S=30",
                         "PDF_READER_FALLBACK=none",
                     ]
                 )
@@ -84,6 +89,7 @@ class ConfigTests(unittest.TestCase):
                 settings = load_settings(dotenv_path=env_path)
         self.assertEqual(settings.readers, ("pypdf", "docling"))
         self.assertEqual(settings.readers_disable, ("marker",))
+        self.assertEqual(settings.reader_timeout_s, 30)
         self.assertEqual(settings.pdf_reader_fallback, "")
 
     def test_probe_chat_unreachable(self):

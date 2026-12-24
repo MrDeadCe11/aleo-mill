@@ -336,7 +336,7 @@ class LanceStoreTests(unittest.TestCase):
                 _unit([float(i + 1), 0.0, 0.0, 0.0]) for i, _ in enumerate(texts)
             ]
             store = MagicMock()
-            store.existing_ids.return_value = set()
+            store.refresh_span_metadata.return_value = set()
             store.upsert.side_effect = lambda chunks, vectors: len(chunks)
             ingestor = Ingestor(settings, embeddings=emb, store=store)
             chunks = [

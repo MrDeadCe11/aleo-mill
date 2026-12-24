@@ -252,7 +252,7 @@ class SpanStore(Protocol):
 
     def ensure_span_columns(self) -> None: ...
 
-    def update_span_headings(self, chunks: Sequence[dict[str, Any]]) -> None: ...
+    def refresh_span_metadata(self, chunks: Sequence[dict[str, Any]]) -> set[str]: ...
 
     def index_needles_key(self) -> None: ...
 
@@ -768,12 +768,6 @@ class LanceStore:
             self._fts_ready = False
         else:
             tbl = self._ensure_span_columns(tbl)
-            schema_names = set(tbl.schema.names)
-            # Older indexes may lack `role` / `headings`; drop them so merge_insert still works.
-            for optional in ("role", "headings"):
-                if optional not in schema_names:
-                    for row in rows:
-                        row.pop(optional, None)
             (
                 tbl.merge_insert("id")
                 .when_matched_update_all()
@@ -795,30 +789,50 @@ class LanceStore:
         if tbl is not None:
             self._ensure_span_columns(tbl)
 
-    def update_span_headings(self, chunks: Sequence[dict[str, Any]]) -> None:
+    def refresh_span_metadata(self, chunks: Sequence[dict[str, Any]]) -> set[str]:
+        """Return existing IDs and update their changed role/headings, without vectors."""
         tbl = self._open_table()
         if tbl is None or not chunks:
-            return
+            return set()
         tbl = self._ensure_span_columns(tbl)
-        if "headings" not in set(tbl.schema.names):
-            return
-        grouped: dict[tuple[str, ...], list[str]] = {}
-        for chunk in chunks:
-            cid = str(chunk.get("id") or "")
-            if not cid:
-                continue
-            key = tuple(_normalize_headings(chunk.get("headings")))
-            grouped.setdefault(key, []).append(cid)
-        for headings, ids in grouped.items():
-            unique = list(dict.fromkeys(ids))
-            for start in range(0, len(unique), _IN_BATCH_SIZE):
-                batch = unique[start : start + _IN_BATCH_SIZE]
+        desired = {
+            str(chunk["id"]): (
+                str(chunk.get("role") or "body"),
+                tuple(_normalize_headings(chunk.get("headings"))),
+            )
+            for chunk in chunks
+        }
+        ids = list(desired)
+        found: set[str] = set()
+        grouped: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+        for start in range(0, len(ids), _IN_BATCH_SIZE):
+            batch = ids[start : start + _IN_BATCH_SIZE]
+            quoted = ", ".join(_sql_quote(cid) for cid in batch)
+            rows = (
+                tbl.search()
+                .where(f"id IN ({quoted})")
+                .select(["id", "role", "headings"])
+                .to_list()
+            )
+            for row in rows:
+                cid = str(row["id"])
+                found.add(cid)
+                prior = (
+                    str(row.get("role") or "body"),
+                    tuple(_normalize_headings(row.get("headings"))),
+                )
+                if prior != desired[cid]:
+                    grouped.setdefault(desired[cid], []).append(cid)
+        for (role, headings), changed in grouped.items():
+            for start in range(0, len(changed), _IN_BATCH_SIZE):
+                batch = changed[start : start + _IN_BATCH_SIZE]
                 quoted = ", ".join(_sql_quote(cid) for cid in batch)
                 tbl.update(
                     where=f"id IN ({quoted})",
-                    values={"headings": list(headings)},
+                    values={"role": role, "headings": list(headings)},
                 )
                 self._note_span_write(tbl)
+        return found
 
     def _ensure_span_columns(self, tbl: lancedb.table.Table) -> lancedb.table.Table:
         names = set(tbl.schema.names)
@@ -826,13 +840,11 @@ class LanceStore:
         if "role" not in names:
             transforms["role"] = "'body'"
         if "headings" not in names:
-            transforms["headings"] = "CAST([] AS list<string>)"
+            # Lance SQL can't cast directly to a list. Slice a typed list to empty.
+            transforms["headings"] = "array_slice(make_array(CAST('' AS STRING)), 1, 0)"
         if not transforms:
             return tbl
-        try:
-            tbl.add_columns(transforms)
-        except Exception:
-            return tbl
+        tbl.add_columns(transforms)
         self._table = None
         opened = self._open_table()
         return opened if opened is not None else tbl
@@ -860,7 +872,7 @@ class LanceStore:
         delete_sidecars_for_source(self.path, source)
 
     def rebuild(self) -> None:
-        from grain.structure import delete_active_sidecars
+        from grain.structure import delete_structure_sidecars
 
         db = self._connect()
         names = self._table_names()
@@ -878,7 +890,14 @@ class LanceStore:
         self._needles = None
         self._fts_ready = False
         self._span_writes = 0
-        delete_active_sidecars(self.path)
+        delete_structure_sidecars(self.path)
+
+    def _prune_empty_table(self, tbl: lancedb.table.Table) -> None:
+        # Even with no rows, the latest version can still reference old index
+        # files. Drop their metadata before optimizing away prior versions.
+        for index in tbl.list_indices():
+            tbl.drop_index(index.name)
+        self._optimize_table(tbl)
 
     def finalize_ingest(self) -> None:
         tbl = self._open_table()
@@ -894,12 +913,19 @@ class LanceStore:
             )
             self._fts_ready = True
             self._optimize_table(tbl)
+        elif tbl is not None:
+            self._prune_empty_table(tbl)
+            self._fts_ready = False
+        if tbl is not None:
             self._span_writes = 0
             self._table = None
-        self._maybe_index_needles_key()
         needles = self._open_needles()
         if needles is not None:
-            self._optimize_table(needles)
+            if needles.count_rows() > 0:
+                self._maybe_index_needles_key()
+                self._optimize_table(needles)
+            else:
+                self._prune_empty_table(needles)
             self._needles = None
         files = self._open_files()
         if files is not None:

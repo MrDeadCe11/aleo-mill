@@ -101,21 +101,19 @@ def drop_stale_write_temps(
     return removed
 
 
-def sidecar_page_prefers(settings: Settings, source: str | Path) -> dict[str, str]:
-    """Page-level reader prefers recorded on the active sidecar, if any."""
+def read_active_sidecar_payload(settings: Settings, source: str | Path) -> dict[str, Any]:
+    """Read active sidecar state for ingest; unusable sidecars require a fresh read."""
     path = active_sidecar_path(settings, source)
-    if not path.is_file():
-        return {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {}
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or raw.get("source") != normalize_source(source):
         return {}
-    stored = raw.get("page_prefers") or {}
-    if not isinstance(stored, dict):
+    items = raw.get("items")
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         return {}
-    return {str(k): str(v) for k, v in stored.items() if str(v).strip()}
+    return raw
 
 
 def write_active_sidecar(
@@ -126,10 +124,13 @@ def write_active_sidecar(
     review_tags: tuple[str, ...] | list[str] = (),
     review_notes: str = "",
     page_prefers: dict[int, str] | dict[str, str] | None = None,
+    span_metadata_synced: bool = False,
 ) -> Path:
     """Atomically write Mill JSON for the reader flour that was indexed."""
     dest = active_sidecar_path(settings, doc.source)
     payload: dict[str, Any] = document_to_dict(doc)
+    if span_metadata_synced:
+        payload["span_metadata_synced"] = True
     tags = [str(tag).strip() for tag in review_tags if str(tag).strip()]
     if review_prefer:
         payload["review_prefer"] = review_prefer
@@ -192,6 +193,26 @@ def delete_active_sidecars(lance_dir: Path) -> int:
     return removed
 
 
+def delete_structure_sidecars(lance_dir: Path) -> int:
+    """Remove active sidecars and bakeoff shadows. Used when the index is wiped."""
+    root = structure_root_for(lance_dir)
+    if not root.is_dir():
+        return 0
+    removed = delete_active_sidecars(lance_dir)
+    for reader_dir in list(root.iterdir()):
+        if not reader_dir.is_dir():
+            continue
+        for path in reader_dir.glob("*.json"):
+            if path.is_file():
+                path.unlink()
+                removed += 1
+        try:
+            next(reader_dir.iterdir())
+        except StopIteration:
+            reader_dir.rmdir()
+    return removed
+
+
 def ok_sidecar_coverage(
     settings: Settings,
     store,
@@ -225,9 +246,9 @@ def drop_orphan_active_sidecars(
     settings: Settings,
     keep_sources: list[Path] | tuple[Path, ...] | set[Path],
 ) -> int:
-    """Delete active sidecars and bakeoff shadows whose source is no longer kept."""
+    """Reconcile against a complete scan; an empty keep set removes all sidecars."""
     root = structure_root(settings)
-    if not root.is_dir() or not keep_sources:
+    if not root.is_dir():
         return 0
     keep = {normalize_source(path) for path in keep_sources}
     keep_digests = {source_digest(path) for path in keep_sources}
