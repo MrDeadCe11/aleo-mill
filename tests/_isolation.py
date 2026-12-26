@@ -1,6 +1,7 @@
 """Guarded test runner: copies allowlisted code into a disposable sandbox.
 
 Usage: ``uv run --no-sync python -m tests._isolation [module_stem ...]``
+       ``uv run --no-sync python -m tests._isolation --bench``
 
 Bubblewrap isolates native code and child processes on Linux. The stdlib-only
 sitecustomize hook adds diagnostics for Python interpreters that load site.
@@ -27,6 +28,9 @@ ENV_DOCLING_ARTIFACTS = "DOCLING_ARTIFACTS_PATH"
 
 SITE_DIR = ".isolation_site"
 MODEL_DIR = "models/docling"
+# A fixed path keeps span ids comparable between runs. Bubblewrap gives each
+# run a private /tmp, so this never touches the host's /tmp.
+BENCH_ROOT = Path("/tmp/mill-bench")
 MODEL_TEST_MODULES = frozenset({"test_readers_phase1"})
 COPY_TREES = ("src", "tests", "evals", "scripts")
 COPY_FILES = (
@@ -314,7 +318,9 @@ def inner_command(stems: list[str]) -> list[str]:
     return [sys.executable, "-c", code, *stems]
 
 
-def isolated_command(sandbox: Path, env: dict[str, str], stems: list[str]) -> list[str]:
+def isolated_command(
+    sandbox: Path, env: dict[str, str], stems: list[str], *, bench: bool = False
+) -> list[str]:
     """Expose the workspace and runtime, not the host home, checkout or network."""
     bwrap = shutil.which("bwrap", path=os.defpath)
     if sys.platform != "linux" or not bwrap:
@@ -345,7 +351,7 @@ def isolated_command(sandbox: Path, env: dict[str, str], stems: list[str]) -> li
 
     # Only the Tk tests need a local display. Never forward a remote DISPLAY.
     display = os.environ.get("DISPLAY")
-    if display and (not stems or "test_compare_view" in stems):
+    if display and not bench and (not stems or "test_compare_view" in stems):
         match = re.fullmatch(r":(\d+)(?:\.\d+)?", display)
         if not match:
             raise RuntimeError("Tk tests require a local X display")
@@ -355,7 +361,7 @@ def isolated_command(sandbox: Path, env: dict[str, str], stems: list[str]) -> li
     artifacts = env.get(ENV_DOCLING_ARTIFACTS)
     if artifacts:
         args.extend(["--ro-bind", artifacts, artifacts])
-    return [*args, "--", *inner_command(stems)]
+    return [*args, "--", *inner_command(["--bench"] if bench else stems)]
 
 
 def needs_models(stems: list[str], docling_installed: bool) -> bool:
@@ -382,19 +388,21 @@ def prepare_models(store: Path, sandbox: Path, pins: Path) -> dict[str, str]:
 def outer_main(argv: list[str]) -> int:
     import importlib.util
 
-    if "--bench" in argv:
-        return _usage_error("--bench is reserved for checkpoint 0B")
-    flags = [a for a in argv if a.startswith("-")]
+    bench = "--bench" in argv
+    if bench and argv != ["--bench"]:
+        return _usage_error("--bench takes no other arguments")
+    flags = [a for a in argv if a.startswith("-") and a != "--bench"]
     if flags:
         return _usage_error(f"unknown option(s): {' '.join(flags)}")
+    stems = [] if bench else argv
     real_root = Path(__file__).resolve().parents[1]
-    err = _validate_stems(argv, real_root / "tests")
+    err = _validate_stems(stems, real_root / "tests")
     if err:
         return _usage_error(err)
     from tests import _test_models as tm
 
     model_store = tm.default_store_root()
-    stage = needs_models(argv, importlib.util.find_spec("docling") is not None)
+    stage = not bench and needs_models(stems, importlib.util.find_spec("docling") is not None)
     # /tmp is often tmpfs. Keep the disposable workspace on the home filesystem
     # for Docling so copy-on-write snapshots can share the model data blocks.
     parent = tm.user_home() if stage else Path("/tmp")
@@ -414,7 +422,7 @@ def outer_main(argv: list[str]) -> int:
                         file=sys.stderr,
                     )
                     return 4
-            command = isolated_command(sandbox, env, argv)
+            command = isolated_command(sandbox, env, stems, bench=bench)
             print(f"isolation sandbox: {sandbox}", file=sys.stderr, flush=True)
             return subprocess.run(command, cwd=sandbox, env=env, check=False).returncode
     except (OSError, RuntimeError) as exc:
@@ -453,6 +461,37 @@ def _verify_isolation(sandbox: Path) -> str | None:
     return None
 
 
+def require_bench_isolation(root: Path) -> None:
+    """Recheck the sandbox in both the benchmark parent and the spawned worker."""
+    raw = os.environ.get(ENV_SANDBOX)
+    if not raw or os.environ.get(ENV_INNER) != "1":
+        raise RuntimeError("benchmark requires the isolated runner")
+    sandbox = Path(raw).resolve()
+    problem = _verify_isolation(sandbox)
+    if problem:
+        raise RuntimeError(f"benchmark isolation not established: {problem}")
+    if not os.statvfs(sys.executable).f_flag & os.ST_RDONLY:
+        raise RuntimeError("benchmark requires a read-only Python runtime")
+    # Unit tests use a child of the sandbox's TMPDIR. Never allow cleanup of
+    # arbitrary caller-supplied paths, even inside the namespace.
+    if root != BENCH_ROOT and root.parent != sandbox / "tmp":
+        raise RuntimeError("benchmark root outside isolated scratch")
+    if root.resolve() != root:
+        raise RuntimeError("benchmark root must not contain links or traversal")
+
+
+def inner_bench() -> int:
+    """Print the JSON report on stdout and a summary on stderr."""
+    import json
+
+    from scripts import bench_lifecycle
+
+    report = bench_lifecycle.run_bench(BENCH_ROOT)
+    print(bench_lifecycle.summarize(report), file=sys.stderr, flush=True)
+    print(json.dumps(report, indent=2, sort_keys=True), flush=True)
+    return 0
+
+
 def inner_main(argv: list[str]) -> int:
     import unittest
 
@@ -464,6 +503,10 @@ def inner_main(argv: list[str]) -> int:
     if problem:
         print(f"tests._isolation: isolation not established: {problem}", file=sys.stderr)
         return 3
+    if "--bench" in argv:
+        if argv != ["--bench"]:
+            return _usage_error("--bench takes no other arguments")
+        return inner_bench()
     tests_dir = sandbox / "tests"
     err = _validate_stems(argv, tests_dir)
     if err:
