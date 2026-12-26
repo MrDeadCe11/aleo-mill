@@ -28,9 +28,9 @@ from grain.readers import (
     unregister_reader,
 )
 from mill.config import Settings
+from tests.helpers import synthetic_pdf
 
-SEED_PDF = Path("data/raw/osha/osha3075-controlling-electrical-hazards.pdf")
-HOT_PDF = Path("data/raw/niosh/niosh-87-113-confined-spaces.pdf")
+HOT_PDF_NAME = "niosh-87-113-confined-spaces.pdf"
 
 
 def _settings(root: Path) -> Settings:
@@ -197,14 +197,11 @@ class ComparePhase2Tests(unittest.TestCase):
             self.assertTrue({"source", "reader_id", "items"} <= set(payload))
 
     def test_seed_pypdf_compare_writes_metrics(self):
-        if not SEED_PDF.is_file():
-            self.skipTest("seed PDF missing")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             raw = root / "raw"
             raw.mkdir()
-            dest = raw / SEED_PDF.name
-            dest.write_bytes(SEED_PDF.read_bytes())
+            dest = synthetic_pdf(raw / "synthetic-electrical.pdf")
             settings = _settings(root)
             result = compare_readers(
                 settings,
@@ -222,14 +219,11 @@ class ComparePhase2Tests(unittest.TestCase):
         self.assertGreaterEqual(metrics[0]["wall_s"], 0.0)
 
     def test_hot_page_always_sampled(self):
-        if not HOT_PDF.is_file():
-            self.skipTest("NIOSH-87 missing")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             raw = root / "raw"
             raw.mkdir()
-            dest = raw / HOT_PDF.name
-            dest.write_bytes(HOT_PDF.read_bytes())
+            dest = synthetic_pdf(raw / HOT_PDF_NAME, pages=6)
             settings = _settings(root)
             result = compare_readers(
                 settings,

@@ -41,14 +41,7 @@ from grain.readers.review import (
 from grain.spans import normalize_source
 from grain.store import MANIFEST_STATUS_OK, MANIFEST_STATUS_SKIPPED, LanceStore
 from mill.config import Settings, load_settings
-
-SEED_PDF = (
-    Path(__file__).resolve().parent.parent
-    / "data"
-    / "raw"
-    / "osha"
-    / "osha-fs3529-lockout-tagout-factsheet.pdf"
-)
+from tests.helpers import synthetic_pdf
 
 
 class _StubEmbeddings:
@@ -88,7 +81,7 @@ class _FakePdfReader:
 
 
 def _temp_settings(root: Path) -> Settings:
-    base = load_settings()
+    base = load_settings(dotenv_path=root / "synthetic.env")
     raw = root / "raw"
     lance = root / "lance"
     raw.mkdir(parents=True, exist_ok=True)
@@ -248,11 +241,11 @@ class ReaderReviewTests(unittest.TestCase):
             self.assertEqual(missing.text, "fallback text")
 
     def test_pdf_render_on_seed_pdf(self) -> None:
-        if not SEED_PDF.is_file():
-            self.skipTest("seed PDF not present")
-        count = pdf_page_count(SEED_PDF)
+        with tempfile.TemporaryDirectory() as tmp:
+            seed = synthetic_pdf(Path(tmp) / "synthetic-lockout.pdf")
+            count = pdf_page_count(seed)
+            png, w, h = render_pdf_page_png(seed, 1, dpi=72)
         self.assertGreaterEqual(count, 2)
-        png, w, h = render_pdf_page_png(SEED_PDF, 1, dpi=72)
         self.assertTrue(png.startswith(b"\x89PNG"))
         self.assertGreater(w, 100)
         self.assertGreater(h, 100)

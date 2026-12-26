@@ -65,7 +65,7 @@ class _CountingPdfReader:
 
 
 def _settings(root: Path, readers: tuple[str, ...]) -> Settings:
-    base = load_settings()
+    base = load_settings(dotenv_path=root / "synthetic.env")
     raw = root / "raw"
     lance = root / "lance"
     raw.mkdir(parents=True, exist_ok=True)

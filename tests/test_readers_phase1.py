@@ -25,11 +25,15 @@ from grain.readers.mapping import (
     push_heading,
 )
 from mill.version import INDEX_VERSION
-
-SEED_PDF = Path("data/raw/osha/osha3075-controlling-electrical-hazards.pdf")
+from tests.helpers import synthetic_pdf
 
 
 class ReaderPhase1Tests(unittest.TestCase):
+    def _seed_pdf(self) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return synthetic_pdf(Path(tmp.name) / "synthetic-electrical.pdf")
+
     def test_index_version_is_present(self):
         self.assertTrue(INDEX_VERSION)
 
@@ -144,10 +148,8 @@ class ReaderPhase1Tests(unittest.TestCase):
             self.assertEqual(ids, ["pypdf"])
 
     def test_legacy_pypdf_emits_mill_structure_for_seed_pdf(self):
-        if not SEED_PDF.is_file():
-            self.skipTest("seed PDF missing")
         doc = read_mill_document(
-            SEED_PDF, readers_raw=".pdf:pypdf", disable_raw="", fallback="pypdf"
+            self._seed_pdf(), readers_raw=".pdf:pypdf", disable_raw="", fallback="pypdf"
         )
         self.assertEqual(doc.reader_id, "pypdf")
         self.assertGreater(len(doc.items), 0)
@@ -201,10 +203,8 @@ class ReaderPhase1Tests(unittest.TestCase):
         self.assertEqual(doc.readers_ran, ("okpdf",))
 
         ran.clear()
-        if not SEED_PDF.is_file():
-            self.skipTest("seed PDF missing")
         doc = read_mill_document(
-            SEED_PDF,
+            self._seed_pdf(),
             readers_raw=".pdf:okpdf",
             disable_raw="",
             fallback="pypdf",
@@ -225,9 +225,7 @@ class ReaderPhase1Tests(unittest.TestCase):
     def test_docling_seed_pdf_when_installed(self):
         if not get_reader("docling").available():
             self.skipTest("docling not installed")
-        if not SEED_PDF.is_file():
-            self.skipTest("seed PDF missing")
-        doc = get_reader("docling").read(SEED_PDF)
+        doc = get_reader("docling").read(self._seed_pdf())
         self.assertEqual(doc.reader_id, "docling")
         self.assertGreater(len(doc.items), 0)
 

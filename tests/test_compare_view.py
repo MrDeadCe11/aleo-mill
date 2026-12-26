@@ -12,18 +12,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mill.config import load_settings
-
-SEED_PDF = (
-    Path(__file__).resolve().parent.parent
-    / "data"
-    / "raw"
-    / "osha"
-    / "osha-fs3529-lockout-tagout-factsheet.pdf"
-)
+from tests.helpers import synthetic_pdf
 
 
 def _temp_settings(root: Path):
-    base = load_settings()
+    base = load_settings(dotenv_path=root / "synthetic.env")
     raw = root / "raw"
     lance = root / "lance"
     raw.mkdir(parents=True, exist_ok=True)
@@ -77,8 +70,8 @@ class CompareReviewQueueTests(unittest.TestCase):
         self.review_yaml = self.root_dir / "readers.review.yaml"
         self.pdf_a = self.settings.raw_docs_dir / "alpha.pdf"
         self.pdf_b = self.settings.raw_docs_dir / "bravo.pdf"
-        self.pdf_a.write_bytes(SEED_PDF.read_bytes())
-        self.pdf_b.write_bytes(SEED_PDF.read_bytes())
+        synthetic_pdf(self.pdf_a)
+        synthetic_pdf(self.pdf_b)
         self.report = self.root_dir / "queue-reader-diff.jsonl"
         _write_report(self.report, [self.pdf_a, self.pdf_b])
 

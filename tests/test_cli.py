@@ -16,6 +16,7 @@ from app.cli import app
 from mill.config import ChatProbe, Settings
 from mill.pipeline import QueryError, QueryResult
 from mill.runtime import Mill, WarmupReport
+from tests.helpers import synthetic_pdf
 
 
 def _settings(tmp: Path) -> Settings:
@@ -59,15 +60,11 @@ class CliTests(unittest.TestCase):
         probe_fn.assert_not_called()
 
     def test_compare_readers_writes_report(self):
-        seed = Path("data/raw/osha/osha3075-controlling-electrical-hazards.pdf")
-        if not seed.is_file():
-            self.skipTest("seed PDF missing")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             raw = root / "raw"
             raw.mkdir()
-            dest = raw / seed.name
-            dest.write_bytes(seed.read_bytes())
+            synthetic_pdf(raw / "synthetic-electrical.pdf")
             settings = replace(_settings(root), reader_timeout_s=1)
             out = root / "cli-diff.jsonl"
             with patch("app.cli.load_settings", return_value=settings):

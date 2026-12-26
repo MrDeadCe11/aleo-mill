@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 import tempfile
 import unittest
 from dataclasses import replace
@@ -18,14 +17,6 @@ from grain.readers import MillDocument, MillItem, register_reader, unregister_re
 from grain.store import LanceStore
 from tests.test_reader_review import _StubEmbeddings, _temp_settings
 from tests.test_store import _FakeEmbeddings, _settings
-
-SEED_SCAN = (
-    Path(__file__).resolve().parent.parent
-    / "data"
-    / "raw"
-    / "niosh"
-    / "niosh-87-113-confined-spaces.pdf"
-)
 
 
 class _StructuredPdfReader:
@@ -279,6 +270,12 @@ class StructureChunkingTests(unittest.TestCase):
             unregister_reader("thinpdf")
 
     def test_niosh_scan_still_ingests(self) -> None:
+        import pymupdf
+        from pypdf import PdfReader
+
+        from grain.readers.builtin.ocr import ocr_tools_available
+
+        self.assertTrue(ocr_tools_available(), "scan test needs pdftoppm and Tesseract")
         with tempfile.TemporaryDirectory() as tmp:
             settings = replace(
                 _settings(Path(tmp)),
@@ -287,14 +284,27 @@ class StructureChunkingTests(unittest.TestCase):
                 pdf_reader_fallback="",
             )
             settings.raw_docs_dir.mkdir(parents=True, exist_ok=True)
-            dest = settings.raw_docs_dir / "scan-niosh.pdf"
-            shutil.copy(SEED_SCAN, dest)
+            pdf = settings.raw_docs_dir / "scan-niosh.pdf"
+            # Rasterize into a second PDF, discarding the original text layer.
+            with pymupdf.open() as source, pymupdf.open() as scan:
+                page = source.new_page(width=520, height=180)
+                page.insert_text(
+                    (32, 55), "Confined space entry procedure\n"
+                    "Check oxygen before entering the tank.", fontsize=21,
+                )
+                image = page.get_pixmap(dpi=200)
+                target = scan.new_page(width=520, height=180)
+                target.insert_image(target.rect, pixmap=image)
+                scan.save(pdf, deflate=True)
+            self.assertFalse(PdfReader(pdf).pages[0].extract_text().strip())
             store = LanceStore(settings.lance_dir, settings.collection_name)
             wrote = Ingestor(
                 settings, embeddings=_FakeEmbeddings(), store=store
             ).run(rebuild=True)
             self.assertGreater(wrote, 0)
-            self.assertTrue(list(store.iter_spans()))
+            spans = list(store.iter_spans())
+            self.assertTrue(spans)
+            self.assertIn("oxygen", " ".join(row["text"] for row in spans).lower())
 
 
 if __name__ == "__main__":
