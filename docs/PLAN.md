@@ -156,6 +156,10 @@ Six bottlenecks in the current stack will break on large corpora (10k+ files / 1
    - **Batched ingest + index stamp:** `INGEST_BATCH_SIZE`; `{collection}__meta` holds **index stamp** (embedder, chunk knobs, `index_version` from `mill.version`) separate from Run stamp (reranker / LLM stages).
    - **Hygiene:** path guards, mixed PDF OCR, DOCX `w:del` skip, NFKC/ligature/safe de-hyphen, Unicode tokenize, margin header/footer strip, roles, per-source diversity after filter.
    - **Needles:** `grain/needles/` Layer-1 + Layer-2 discover/apply + `config/needles.yaml` HITL; retrieve uses `needle_search`. Nested metadata / structure sidecars → Step 4.
+3. **Private-data hardening & storage split (planned, Phases 2–4):**
+   - **LanceDB for spans only:** keep Lance strictly on `generations/spans_g<N>/lance` with an explicit PyArrow schema, native FTS on `text`, scalar BTree indexes on `id` and `source_key`, and bounded Arrow batch writes (eliminating per-document table versions).
+   - **Stdlib SQLite WAL (`STRICT`, `synchronous=FULL`, `0600`) for everything else:** `corpora/registry.db` (collection → `corpus_id`), `corpora/<id>/state.db` (`corpus_meta`, `corpus_roots`, `active_state`, `documents`, `needles`, curation/needle tables, crash-recovery `pending_ops`), and a separate `corpora/<id>/audit.db` (`runs`, `run_archives`, `run_tombstones` + verified daily `.jsonl.gz` cold archives).
+   - **Relative identity & pure derived cache:** replace absolute paths in `source` and `span_id` with canonical `source_key` (`<root_id>:<rel_path>`) resolved via `corpus_roots` only at OS boundaries; move active sidecars to a versioned, content-addressed `parse_cache/` with no duplicated mutable review notes; apply needle updates as a pure SQLite transaction without touching Lance.
 
 
 ## Needles table & two-layer discovery (human-in-the-loop)

@@ -101,7 +101,7 @@ All four tables are opened by `LanceStore` in `src/grain/store.py`. Permissions 
 
 - **Location:** next to the file being written: `structure/`, `structure/<reader>/`, the review YAML directory, `LANCE_DIR`.
 - **Contents:** a partial copy of a sidecar or YAML file. **Permissions:** `0600`.
-- **Retention:** unlinked on any failure except `SIGKILL`. `drop_stale_write_temps` deletes `.*.tmp` older than one hour (age 0 at the end of a full ingest) recursively under the directory it is given. After `save_review` that directory is the review file's parent: `data/` for a corpus-local `readers.review.yaml` (covering `data/raw`, `data/processed` and `data/runs`) or `ROOT/config/` for the default file. After `save_suggestions` it covers all of `LANCE_DIR`, including table directories. Phase 2 scopes these sweeps.
+- **Retention:** unlinked on any failure except `SIGKILL`. `drop_stale_write_temps` deletes `.*.tmp` older than one hour (age 0 at the end of a full ingest) recursively under the directory it is given. After `save_review` that directory is the review file's parent: `data/` for a corpus-local `readers.review.yaml` (covering `data/raw`, `data/processed` and `data/runs`) or `ROOT/config/` for the default file. After `save_suggestions` it covers all of `LANCE_DIR`, including table directories. Phase 2 moves review/needle state into corpus-scoped SQLite WAL (`state.db`), moves active sidecars to a content-addressed `parse_cache/`, and scopes temp sweeps accordingly.
 
 ## Reports and logs (`ROOT/data/runs/`)
 
@@ -121,7 +121,7 @@ All four tables are opened by `LanceStore` in `src/grain/store.py`. Permissions 
 - **Sensitivity:** Queries and Metadata, potentially Content or Secrets. Candidates and citations use basenames, but `run_query` in `src/mill/pipeline.py` records `str(exc)` without redaction on failure. Full paths, document text or credentials can appear in exceptions or user-supplied text. Treat logs as sensitive before sharing or exporting them.
 - **Retention:** append-only; never rotated or pruned.
 - **Document removal:** kept; basenames and span ids of removed documents remain.
-- **Archive clear:** no code yet. Clearing would orphan `run_id` links in audit reports and eval scorecards. Phase 4 adds verified export, a gated clear and tombstones.
+- **Archive clear:** no code yet. Clearing would orphan `run_id` links in audit reports and eval scorecards. Phase 4 moves live run records into a separate per-corpus SQLite WAL (`audit.db`) and adds verified daily `.jsonl.gz` archival, range export, gated clearing, and ACID tombstones.
 
 ### Eval scorecards and audit reports
 
@@ -136,7 +136,7 @@ All four tables are opened by `LanceStore` in `src/grain/store.py`. Permissions 
 
 - **`needles.discovered.yaml`** in `store_dir`, written non-atomically by `needles discover`: keys with document frequency and **up to five raw samples from document text**. Content. Rewritten on each discover; never deleted, including on rebuild or document removal.
 - **`needles.phrases.yaml`** in `store_dir`, written by `needles apply`: normalized phrase and alias keys. Metadata. Rewritten on each apply; never deleted.
-- **Overrides** `<RAW_DOCS_DIR>/../needles.yaml`, else `ROOT/config/needles.yaml`: read only. Human-curated keys. Phase 2 replaces the tracked file with an example template.
+- **Overrides** `<RAW_DOCS_DIR>/../needles.yaml`, else `ROOT/config/needles.yaml`: read only. Human-curated keys. Phase 2 replaces tracked live YAML with `*.example.yaml` templates and moves operational needle overrides, discovered candidates, and phrases into corpus-scoped `state.db` (with explicit YAML import/export).
 
 ### `readers.review.yaml`
 
@@ -229,6 +229,6 @@ Stable baseline results (all 6 queries have non-tied top-5 cutoffs and uncapped 
 Observations for later phases:
 
 - A no-op ingest still writes a new version and rebuilds the FTS index (Phase 3 no-op skip).
-- Cold ingest writes about one table version per document before the final compaction.
+- Cold ingest writes about one table version per document before the final compaction (Phase 3 switches Lance `spans` writes to bounded Arrow batches and moves `__files`, `__meta`, and `__needles` to SQLite WAL `state.db`).
 - Parent peak RSS was 24.3 MiB; worker peak RSS was 1,237.1–1,239.1 MiB. Worker imports, including `sentence_transformers` and torch, took 3.86–3.87 s even with toy embeddings.
 - VRAM is unavailable inside the sandbox (no GPU device); the toy embeddings never use it.

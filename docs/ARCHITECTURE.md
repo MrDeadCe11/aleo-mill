@@ -67,11 +67,11 @@ Same pattern across packs, needles, and readers: **protocol + `register_*` + con
 
 | Seam | Today | Planned direction |
 |---|---|---|
-| Document reader | Builtin + optional PDF modules; sequential compare writes bakeoff shadows under `structure/<reader_id>/`; ingest writes the active Mill sidecar `structure/<digest>.json`; opt-in `--llm` writes advisory `readers.suggested.yaml` | Human `readers.review.yaml` remains the index authority |
+| Document reader | Builtin + optional PDF modules; sequential compare writes bakeoff shadows under `structure/<reader_id>/`; ingest writes the active Mill sidecar `structure/<digest>.json`; opt-in `--llm` writes advisory `readers.suggested.yaml` | Human curation remains the index authority; Phase 2 moves review/suggestion state into per-corpus SQLite WAL (`state.db`, with YAML import/export) and moves parsed documents to a content-addressed `parse_cache/` |
 | OCR / HTR | Tesseract print in `grain/readers/builtin/` | Multi-hypothesis `alts`, boxes, quality, English form handwriting |
 | Normalizer / hygiene | `grain/hygiene.py` + `grain/packs/` | Script normalizers (polytonic Greek, …) via `register_language` / `register_context` |
 | Embeddings | `LocalEmbeddings` | Embedder interface; in index stamp |
-| Store | `SpanStore` → `LanceStore` | Future local backends via `STORE_BACKEND` |
+| Store | `SpanStore` → `LanceStore` | Phase 2–4 split: LanceDB strictly for `spans` (vectors + FTS + scalar BTree, batched writes); stdlib SQLite WAL for `registry.db`, `state.db` (meta, roots, documents, needles, curation, active pointer), and `audit.db` (runs, archives, tombstones), keyed by relative `source_key` |
 | Exact / needles | `grain/needles/` + `needles.yaml` HITL | Domain extractors via `register_extractor` |
 | Rerank | `LocalReranker` | Reranker interface |
 | Retrieval backend | `embeddings` | Later `pageindex` |
