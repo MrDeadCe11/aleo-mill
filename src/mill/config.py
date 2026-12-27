@@ -1,22 +1,27 @@
 """Settings from environment / `.env`, plus optional chat probes for doctor.
 
-`load_settings()` is offline: env, YAML tables, paths. No network.
+`load_settings()` is offline: env, YAML tables, paths. No network. It merges
+`.env` under the process environment without writing to `os.environ`, so
+secrets from the file never reach child processes or third-party libraries.
 Reachability, auth, and `LLM_MODEL=auto` resolution belong to `probe_chat`
 (doctor / Mill warmup), not settings load.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
+import ipaddress
 import math
 import os
 import re
 import httpx
 import yaml
-from dotenv import dotenv_values, load_dotenv
-from openai import APIConnectionError, APIStatusError, OpenAI
+from dotenv import dotenv_values
+from openai import DefaultHttpxClient
 
 from grain.hygiene import DEFAULT_ROLE_PENALTY_NOISE, DEFAULT_ROLE_PENALTY_TABLE
 
@@ -102,6 +107,7 @@ class Settings:
     role_penalty_table: float = DEFAULT_ROLE_PENALTY_TABLE
     role_penalty_noise: float = DEFAULT_ROLE_PENALTY_NOISE
     expand_max_chars: int = DEFAULT_EXPAND_MAX_CHARS
+    llm_allow_remote: bool = False
 
     @property
     def store_dir(self) -> Path:
@@ -476,6 +482,9 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
           "local", secret=True, gui_section="llm", gui_widget="hidden", reload_runtime=True),
     _spec("LLM_MODEL", "llm_model", "llm", "Optional LLM model", "str", "auto",
           gui_section="llm", reload_runtime=True),
+    _spec("LLM_ALLOW_REMOTE", "llm_allow_remote", "llm",
+          "Allow non-loopback LLM URL", "bool", "false", gui_section="llm",
+          gui_widget="checkbox", reload_runtime=True),
     _spec("EMBEDDING_MODEL", "embedding_model", "ingest", "Embedding model", "str",
           DEFAULT_EMBEDDING_MODEL, requires_rebuild=True, gui_section="ingest",
           reload_runtime=True, validate_fn=_validate_nonempty),
@@ -650,8 +659,28 @@ def _validate_candidate_chunks(
     _validate_chunk_pair(*pair)
 
 
-def _env_raw(spec: ConfigSpec) -> str | None:
-    return os.getenv(spec.env_key)
+def effective_env(
+    *,
+    dotenv_path: Path | None = None,
+    overrides: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """`.env` values, then the process environment, then `overrides` (last wins).
+
+    Reads only; `os.environ` is never modified.
+    """
+    merged = _dotenv_file_map(dotenv_path or default_dotenv_path())
+    merged.update(os.environ)
+    if overrides:
+        merged.update(overrides)
+    return merged
+
+
+def env_value(key: str, *, dotenv_path: Path | None = None) -> str | None:
+    """One effective setting (process environment over `.env`) without exporting it."""
+    raw = os.environ.get(key)
+    if raw is not None:
+        return raw
+    return _dotenv_file_map(dotenv_path or default_dotenv_path()).get(key)
 
 
 def _parse_loaded(spec: ConfigSpec, raw: str | None) -> Any:
@@ -731,14 +760,19 @@ def _settings_from_raw(
     return values
 
 
-def _settings_from_env() -> dict[str, Any]:
-    return _settings_from_raw(_env_raw, activate_packs=True)
+def load_settings(
+    *,
+    dotenv_path: Path | None = None,
+    overrides: Mapping[str, str] | None = None,
+) -> Settings:
+    """Load Settings from `.env`, the process environment and defaults.
 
-
-def load_settings(*, dotenv_path: Path | None = None) -> Settings:
-    """Load Settings from `.env` + defaults. Offline — no chat/network calls."""
-    load_dotenv(dotenv_path or default_dotenv_path())
-    values = _settings_from_env()
+    Offline — no chat/network calls — and non-mutating: `.env` values are
+    merged under the shell environment without exporting them. `overrides`
+    win over both.
+    """
+    env_map = effective_env(dotenv_path=dotenv_path, overrides=overrides)
+    values = _settings_from_raw(lambda spec: env_map.get(spec.env_key), activate_packs=True)
     values["llm_thinking_budget"] = thinking_budget_for(values["llm_model"])
     return Settings(**values)
 
@@ -924,14 +958,97 @@ class ChatProbe:
     error: str | None = None
 
 
+class EndpointPolicyError(ValueError):
+    """An LLM URL that Mill refuses to contact."""
+
+
+def check_endpoint_url(url: str, *, allow_remote: bool = False) -> str:
+    """Return `url` stripped, or raise `EndpointPolicyError`.
+
+    Only `http`/`https`, no `user:pass@`. Unless `allow_remote`, the host must be
+    `localhost` or a literal loopback IP; other names are rejected without a DNS
+    lookup so a rebinding resolver cannot redirect the check.
+    """
+    text = str(url or "").strip()
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise EndpointPolicyError(f"LLM URL contains whitespace or control characters: {text!r}")
+    try:
+        parts = urlsplit(text)
+        parts.port
+        httpx.URL(text)
+    except (ValueError, httpx.InvalidURL) as exc:
+        raise EndpointPolicyError(f"invalid LLM URL {text!r}: {exc}") from None
+    if parts.scheme not in {"http", "https"}:
+        raise EndpointPolicyError(f"LLM URL must use http or https, got {text!r}")
+    if "@" in parts.netloc:
+        raise EndpointPolicyError("LLM URL must not embed credentials (user:pass@host)")
+    host = parts.hostname
+    if not host:
+        raise EndpointPolicyError(f"LLM URL has no host: {text!r}")
+    if allow_remote or host == "localhost":
+        return text
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        raise EndpointPolicyError(
+            f"LLM host {host!r} is not loopback; set LLM_ALLOW_REMOTE=true to allow it"
+        )
+    return text
+
+
+def check_llm_endpoint(url: str, settings: Settings) -> str:
+    """`check_endpoint_url` under the settings' `LLM_ALLOW_REMOTE` policy."""
+    return check_endpoint_url(url, allow_remote=settings.llm_allow_remote)
+
+
+def local_http_client(
+    timeout: float,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> httpx.Client:
+    """HTTP client for LLM probes: no proxy/netrc from the environment, no redirects."""
+    return httpx.Client(
+        timeout=timeout,
+        trust_env=False,
+        follow_redirects=False,
+        transport=transport,
+    )
+
+
+def llm_http_client(*, transport: Any = None) -> DefaultHttpxClient:
+    """HTTP client for the OpenAI SDK with the same proxy and redirect policy."""
+    return DefaultHttpxClient(trust_env=False, follow_redirects=False, transport=transport)
+
+
+# The OpenAI SDK refuses an empty key; this placeholder carries no credential.
+_SDK_PLACEHOLDER_KEY = "local"
+
+
+def sdk_api_key(api_key: str) -> str:
+    return api_key or _SDK_PLACEHOLDER_KEY
+
+
+def _auth_headers(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
 def models_url(openai_base_url: str) -> str:
     """`openai_base_url` already ends in `/v1`."""
     return openai_base_url.rstrip("/") + "/models"
 
 
-def ping_openai_base_url(openai_base_url: str, *, timeout: float = 2.0) -> bool:
+def ping_openai_base_url(
+    openai_base_url: str,
+    *,
+    timeout: float = 2.0,
+    allow_remote: bool = False,
+) -> bool:
+    url = check_endpoint_url(openai_base_url, allow_remote=allow_remote)
     try:
-        httpx.get(openai_base_url, timeout=timeout)
+        with local_http_client(timeout) as client:
+            client.get(url)
         return True
     except httpx.RequestError:
         return False
@@ -942,15 +1059,13 @@ def check_bearer_token_valid(
     bearer_token: str,
     *,
     timeout: float = 2.0,
+    allow_remote: bool = False,
 ) -> bool:
-    if not bearer_token:
-        return False
+    """True when GET {base}/models answers 200. An empty token sends no header."""
+    url = check_endpoint_url(openai_base_url, allow_remote=allow_remote)
     try:
-        response = httpx.get(
-            models_url(openai_base_url),
-            headers={"Authorization": f"Bearer {bearer_token}"},
-            timeout=timeout,
-        )
+        with local_http_client(timeout) as client:
+            response = client.get(models_url(url), headers=_auth_headers(bearer_token))
         return response.status_code == 200
     except httpx.RequestError:
         return False
@@ -961,13 +1076,12 @@ def fetch_served_model_id(
     api_key: str,
     *,
     timeout: float = 5.0,
+    allow_remote: bool = False,
 ) -> str:
     """Model id from GET {base}/models. Prefer `data[0].id`, else `models[0]`."""
-    response = httpx.get(
-        models_url(openai_base_url),
-        headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
-        timeout=timeout,
-    )
+    url = check_endpoint_url(openai_base_url, allow_remote=allow_remote)
+    with local_http_client(timeout) as client:
+        response = client.get(models_url(url), headers=_auth_headers(api_key))
     response.raise_for_status()
     body = response.json()
     entries = body.get("data") if isinstance(body, dict) else None
@@ -987,18 +1101,37 @@ def find_reachable_openai_base_url(
     *,
     timeout: float = 0.5,
 ) -> str | None:
-    """Try a short list of local ports. Returns None if none answer."""
+    """Try a short list of loopback ports without credentials. None if none answer."""
     for port in ports:
-        url = f"http://127.0.0.1:{port}/v1"
-        client = OpenAI(base_url=url, api_key="local", timeout=timeout, max_retries=0)
         try:
-            client.models.list()
+            url = check_endpoint_url(f"http://127.0.0.1:{port}/v1")
+            with local_http_client(timeout) as client:
+                client.get(models_url(url))
             return url
-        except APIStatusError:
-            return url
-        except APIConnectionError:
+        except (EndpointPolicyError, httpx.RequestError):
             continue
     return None
+
+
+def endpoint_test_settings(
+    saved: Settings,
+    url: str,
+    model: str,
+    *,
+    allow_remote: bool | None = None,
+) -> tuple[Settings, bool]:
+    """Settings to probe a form URL with, and whether a saved key was withheld.
+
+    The saved key goes only to the saved URL; any other URL is probed without a token.
+    `allow_remote` is the form's `LLM_ALLOW_REMOTE` value; None keeps the saved one.
+    """
+    url = url.strip()
+    model = model.strip() or "auto"
+    remote = saved.llm_allow_remote if allow_remote is None else allow_remote
+    probe = replace(saved, llm_model=model, llm_allow_remote=remote)
+    if url.rstrip("/") == saved.openai_base_url.strip().rstrip("/"):
+        return probe, False
+    return replace(probe, openai_base_url=url, openai_api_key=""), bool(saved.openai_api_key)
 
 
 def probe_chat(
@@ -1009,10 +1142,25 @@ def probe_chat(
     """Check configured chat URL (and optionally discover a common local port).
 
     On success, returns settings with `llm_model` resolved when it was `auto`,
-    and thinking budget recomputed for that id.
+    and thinking budget recomputed for that id. A discovered URL never receives
+    the configured API key; its resolved settings carry an empty key.
     """
     base_url = settings.openai_base_url
-    if not ping_openai_base_url(base_url):
+    api_key = settings.openai_api_key
+    allow_remote = settings.llm_allow_remote
+    try:
+        check_endpoint_url(base_url, allow_remote=allow_remote)
+    except EndpointPolicyError as exc:
+        return ChatProbe(
+            ok=False,
+            base_url=base_url,
+            reachable=False,
+            auth_ok=False,
+            served_model=None,
+            settings=None,
+            error=str(exc),
+        )
+    if not ping_openai_base_url(base_url, allow_remote=allow_remote):
         if not discover:
             return ChatProbe(
                 ok=False,
@@ -1035,8 +1183,9 @@ def probe_chat(
                 error=f"Chat server not reachable at {base_url}; no common local port answered",
             )
         base_url = found
+        api_key = ""
 
-    if not check_bearer_token_valid(base_url, settings.openai_api_key):
+    if not check_bearer_token_valid(base_url, api_key, allow_remote=allow_remote):
         return ChatProbe(
             ok=False,
             base_url=base_url,
@@ -1048,7 +1197,7 @@ def probe_chat(
         )
 
     try:
-        served = fetch_served_model_id(base_url, settings.openai_api_key)
+        served = fetch_served_model_id(base_url, api_key, allow_remote=allow_remote)
     except Exception as exc:
         return ChatProbe(
             ok=False,
@@ -1067,6 +1216,7 @@ def probe_chat(
     resolved = replace(
         settings,
         openai_base_url=base_url,
+        openai_api_key=api_key,
         llm_model=model,
         llm_thinking_budget=thinking_budget_for(model),
     )

@@ -158,8 +158,10 @@ All four tables are opened by `LanceStore` in `src/grain/store.py`. Permissions 
 
 - **Location:** `ROOT/.env`, rewritten non-atomically by `save_env_values` (CLI `config set`, `config reset`, GUI save).
 - **Contents:** `KEY=VALUE` settings. The GUI writes every visible field from the loaded settings, so shell overrides get persisted; it excludes `OPENAI_API_KEY`. CLI `config set OPENAI_API_KEY=…` writes the key.
+- **Loading:** read on every `load_settings` call without exporting to the process environment. Shell variables win over the file. Reader knobs (`READERS`, `PDF_READER_FALLBACK`, `ALLOW_EXTERNAL_CALLS`, `DOCLING_ARTIFACTS_PATH`, `UNSTRUCTURED_*`, `MINERU_*`) use the same lookup. CLI `config set`/`config reset` write only the file. GUI save keeps a shell-set key in a session override instead of writing the process environment.
 - **Sensitivity:** Secret when a key is set; otherwise settings and local paths.
 - **Permissions:** umask default for a new file. A crash mid-write can truncate it.
+- **LLM endpoint:** `OPENAI_BASE_URL` must be `http`/`https` without `user:pass@`. Its host must be `localhost` or a loopback IP unless `LLM_ALLOW_REMOTE=true`, with no DNS lookup. Probes and the chat client ignore proxy and netrc environment variables and do not follow redirects. `OPENAI_API_KEY` goes only to the configured URL. A port found by discovery, or an unsaved URL in GUI **Test LLM**, is probed without it. **Test LLM** applies the form's `LLM_ALLOW_REMOTE` checkbox. Changing the URL, key, model or `LLM_ALLOW_REMOTE` drops the cached chat client.
 
 ### Raw documents and GUI imports
 

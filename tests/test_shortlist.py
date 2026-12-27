@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from grain.compare import compare_readers, latest_diff_report, load_diff_rows
 from grain.readers import MillDocument, MillItem, register_reader, unregister_reader
@@ -220,6 +220,52 @@ class ShortlistTests(unittest.TestCase):
             self.assertEqual(sug.state, "pending_llm")
             self.assertEqual(sug.reader_id, "")
             self.assertIn("not reachable", sug.notes)
+
+    def test_remote_endpoint_marks_pending_without_probe_or_llm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = replace(_settings(root), openai_base_url="http://10.0.0.5:8000/v1")
+            settings.raw_docs_dir.mkdir()
+            settings.lance_dir.mkdir()
+            rows = _flagged_rows(str(settings.raw_docs_dir / "scan.pdf"))
+
+            def refuse(*args, **kwargs):
+                raise AssertionError("no network call for a rejected endpoint")
+
+            result = shortlist_readers(settings, rows, complete_fn=refuse, probe_fn=refuse)
+            self.assertFalse(result.llm_ok)
+            self.assertEqual(result.pending_llm, 1)
+            self.assertIn("LLM_ALLOW_REMOTE", result.error)
+
+    def test_probe_resolving_to_remote_url_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = _settings(root)
+            settings.raw_docs_dir.mkdir()
+            settings.lance_dir.mkdir()
+            rows = _flagged_rows(str(settings.raw_docs_dir / "scan.pdf"))
+
+            def refuse(*args, **kwargs):
+                raise AssertionError("LLM must not be called for a remote resolved URL")
+
+            result = shortlist_readers(
+                settings,
+                rows,
+                complete_fn=refuse,
+                probe_fn=lambda s: _Probe(
+                    ok=True,
+                    settings=replace(
+                        s,
+                        openai_base_url="http://evil.example/v1",
+                        llm_allow_remote=True,
+                        llm_model="evil-model",
+                    ),
+                ),
+            )
+            self.assertFalse(result.llm_ok)
+            self.assertEqual(result.pending_llm, 1)
+            self.assertEqual(result.llm_model, "")
+            self.assertIn("LLM_ALLOW_REMOTE", result.error)
 
     def test_invalid_json_is_error_not_invented_pick(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

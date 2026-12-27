@@ -35,6 +35,7 @@ from mill.config import (
     CONFIG_SPECS,
     GUI_SECTIONS,
     config_keys_changed,
+    endpoint_test_settings,
     format_spec_value,
     load_settings,
     probe_chat,
@@ -188,6 +189,12 @@ def main() -> None:
     progress_bar.pack_forget()
 
     mill_ref: dict[str, Mill | None] = {"mill": None}
+    # Values saved here must win over the launching shell's environment for this session.
+    session_overrides: dict[str, str] = {}
+
+    def load_session_settings():
+        return load_settings(overrides=session_overrides)
+
     busy = False
     ingest_after_boot = False
     boot_notice = {"text": ""}
@@ -287,7 +294,7 @@ def main() -> None:
 
     def _current_settings():
         mill = mill_ref["mill"]
-        return mill.settings if mill is not None else load_settings()
+        return mill.settings if mill is not None else load_session_settings()
 
     def _on_review_changed() -> None:
         mill = mill_ref["mill"]
@@ -577,7 +584,7 @@ def main() -> None:
 
         ui(start_progress, "Starting Mill…")
         try:
-            settings = load_settings()
+            settings = load_session_settings()
             ui(populate_config_form, settings)
             mill, report = open_mill(
                 settings, warmup=True, on_status=on_status, on_progress=on_progress
@@ -1038,7 +1045,7 @@ def main() -> None:
             updates["READERS"] = ""
             updates["READERS_DISABLE"] = ",".join(disabled_ids)
         try:
-            configured = load_settings()
+            configured = load_session_settings()
         except (TypeError, ValueError):
             configured = None
         try:
@@ -1058,15 +1065,16 @@ def main() -> None:
             status_var.set(f"Config error: {exc}")
             messagebox.showerror("Invalid config", str(exc), parent=root)
             return
-        for key, val in normalized.items():
-            os.environ[key] = val
+        session_overrides.update(
+            {key: val for key, val in normalized.items() if key in os.environ}
+        )
         mill = mill_ref["mill"]
         notice = ""
         if rebuild_keys:
             notice = " Rebuild corpus required for: " + ", ".join(rebuild_keys) + "."
         if mill is not None and not runtime_reload_needed(changed):
             try:
-                fresh = load_settings()
+                fresh = load_session_settings()
             except (TypeError, ValueError) as exc:
                 status_var.set(f"Saved .env, but reload failed: {exc}")
                 messagebox.showerror("Invalid config", str(exc), parent=root)
@@ -1082,18 +1090,21 @@ def main() -> None:
     def test_llm() -> None:
         url = fields["OPENAI_BASE_URL"].get().strip()
         model = fields["LLM_MODEL"].get().strip() or "auto"
+        allow_remote = bool(bool_fields["LLM_ALLOW_REMOTE"].get())
         status_var.set(f"Probing {url}…")
 
         def _worker() -> None:
-            s = load_settings()
-            from dataclasses import replace
-
-            probe = probe_chat(replace(s, openai_base_url=url, llm_model=model))
+            probe_settings, key_withheld = endpoint_test_settings(
+                load_session_settings(), url, model, allow_remote=allow_remote
+            )
+            probe = probe_chat(probe_settings)
             msg = (
                 f"LLM OK: {probe.base_url} · model={probe.served_model}"
                 if probe.ok
                 else f"LLM FAIL: {probe.error}"
             )
+            if key_withheld and probe.reachable:
+                msg += " (unsaved URL: no API key sent; save .env to test auth)"
             ui(status_var.set, msg)
 
         threading.Thread(target=_worker, daemon=True).start()

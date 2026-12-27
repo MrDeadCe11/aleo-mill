@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 from grain.readers.base import MillDocument, MillItem
 from grain.readers.mapping import push_heading
-from grain.readers.optional import OptionalPdfReader, module_available
+from grain.readers.optional import OptionalPdfReader, module_available, reader_setting
 from grain.spans import normalize_source
 
 
@@ -21,8 +20,8 @@ class UnstructuredReader(OptionalPdfReader):
         self.prepare()
         from unstructured.partition.pdf import partition_pdf  # type: ignore
 
-        strategy = os.getenv("UNSTRUCTURED_STRATEGY", "auto").strip() or "auto"
-        langs_raw = os.getenv("UNSTRUCTURED_LANGUAGES", "eng").strip()
+        strategy = reader_setting("UNSTRUCTURED_STRATEGY", "auto").strip() or "auto"
+        langs_raw = reader_setting("UNSTRUCTURED_LANGUAGES", "eng").strip()
         languages = [s.strip() for s in langs_raw.split(",") if s.strip()] or ["eng"]
         elements = partition_pdf(
             filename=str(path), strategy=strategy, languages=languages

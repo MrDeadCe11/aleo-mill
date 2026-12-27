@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -42,7 +41,7 @@ from grain.readers.builtin.ocr import (
 )
 from grain.readers.builtin.pypdf import page_image_count as _page_image_count
 from grain.readers.optional import OPTIONAL_PDF_READERS, release_memory
-from mill.config import parse_pdf_reader_fallback, parse_reader_ids
+from mill.config import env_value, parse_pdf_reader_fallback, parse_reader_ids
 
 PDF_READER_PREFERENCE = (
     "docling",
@@ -164,11 +163,11 @@ def configured_allow_disable(
     disable_raw: str | None = None,
 ) -> tuple[tuple[str, ...] | None, frozenset[str]]:
     allow_ids = parse_reader_ids(
-        readers_raw if readers_raw is not None else os.getenv("READERS", "")
+        readers_raw if readers_raw is not None else env_value("READERS") or ""
     )
     disable_ids = frozenset(
         parse_reader_ids(
-            disable_raw if disable_raw is not None else os.getenv("READERS_DISABLE", "")
+            disable_raw if disable_raw is not None else env_value("READERS_DISABLE") or ""
         )
     )
     allow = allow_ids or None
@@ -260,7 +259,7 @@ def read_mill_document(
     )
     _allow, disabled = configured_allow_disable(readers_raw, disable_raw)
     if fallback is None:
-        fallback_id = parse_pdf_reader_fallback(os.getenv("PDF_READER_FALLBACK"))
+        fallback_id = parse_pdf_reader_fallback(env_value("PDF_READER_FALLBACK"))
     else:
         fallback_id = parse_pdf_reader_fallback(fallback)
 

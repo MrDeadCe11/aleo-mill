@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 from dataclasses import fields
 
+import httpx
+
 from mill.config import (
     CONFIG_SPECS,
     DEFAULT_EXPAND_MAX_CHARS,
@@ -18,11 +20,20 @@ from mill.config import (
     DEFAULT_OPENAI_BASE_URL,
     DERIVED_SETTINGS_ATTRS,
     ChatProbe,
+    EndpointPolicyError,
     Settings,
     apply_query_overrides,
+    check_bearer_token_valid,
+    check_endpoint_url,
     config_keys_changed,
+    endpoint_test_settings,
+    env_value,
+    find_reachable_openai_base_url,
+    llm_http_client,
     load_file_settings,
     load_settings,
+    local_http_client,
+    ping_openai_base_url,
     spec_is_overridden,
     probe_chat,
     reset_env_values,
@@ -375,6 +386,311 @@ class ConfigTests(unittest.TestCase):
             env_path.write_text("TOP_K=3\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 reset_env_values(["TOP_K"], all_tuning=True, dotenv_path=env_path)
+
+
+class SettingsLoadTests(unittest.TestCase):
+    def _env(self, tmp: str, text: str) -> Path:
+        path = Path(tmp) / ".env"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_load_does_not_export_file_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = self._env(tmp, "OPENAI_API_KEY=file-secret\nTOP_K=3\n")
+            with patch.dict(os.environ, {}, clear=True):
+                settings = load_settings(dotenv_path=env_path)
+                self.assertEqual(dict(os.environ), {})
+            self.assertEqual(settings.openai_api_key, "file-secret")
+            self.assertEqual(settings.top_k, 3)
+
+    def test_shell_wins_over_file_and_overrides_win_over_shell(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = self._env(tmp, "OPENAI_API_KEY=file-secret\nTOP_K=3\n")
+            shell = {"OPENAI_API_KEY": "shell-secret", "TOP_K": "7"}
+            with patch.dict(os.environ, shell, clear=True):
+                settings = load_settings(dotenv_path=env_path)
+                overridden = load_settings(dotenv_path=env_path, overrides={"TOP_K": "9"})
+                self.assertEqual(env_value("TOP_K", dotenv_path=env_path), "7")
+                self.assertEqual(dict(os.environ), shell)
+            self.assertEqual(settings.openai_api_key, "shell-secret")
+            self.assertEqual(settings.top_k, 7)
+            self.assertEqual(overridden.top_k, 9)
+
+    def test_reload_sees_file_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = self._env(tmp, "TOP_K=3\n")
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(load_settings(dotenv_path=env_path).top_k, 3)
+                env_path.write_text("TOP_K=5\n", encoding="utf-8")
+                self.assertEqual(load_settings(dotenv_path=env_path).top_k, 5)
+                self.assertEqual(env_value("TOP_K", dotenv_path=env_path), "5")
+                self.assertIsNone(env_value("LLM_MODEL", dotenv_path=env_path))
+
+    def test_allow_remote_defaults_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = self._env(tmp, "")
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertFalse(load_settings(dotenv_path=env_path).llm_allow_remote)
+                env_path.write_text("LLM_ALLOW_REMOTE=true\n", encoding="utf-8")
+                self.assertTrue(load_settings(dotenv_path=env_path).llm_allow_remote)
+
+
+class EndpointPolicyTests(unittest.TestCase):
+    LOOPBACK = (
+        "http://127.0.0.1:8888/v1",
+        "http://127.5.6.7/v1",
+        "http://localhost:8000/v1",
+        "https://LOCALHOST/v1",
+        "http://[::1]:8000/v1",
+    )
+    REMOTE = (
+        "http://192.168.1.5:8000/v1",
+        "http://example.com/v1",
+        "http://localhost.example.com/v1",
+        "http://127.0.0.1.nip.io/v1",
+        "http://0.0.0.0:8000/v1",
+    )
+    NEVER = (
+        "",
+        "ftp://127.0.0.1/v1",
+        "file:///etc/passwd",
+        "http://user:pass@127.0.0.1/v1",
+        "http://user@example.com/v1",
+        "http:///v1",
+        "http://127.0.0.1:99999/v1",
+        "http://127.0.0.1:8888\n/v1",
+        "http://127.0.0.1\t/v1",
+        "http://127.0.0.1:8888/v\r1",
+        "http://127.0.0.1:8888 /v1",
+        "http://127.0.0.1:8888/v1\x00",
+    )
+
+    def test_loopback_accepted(self):
+        for url in self.LOOPBACK:
+            with self.subTest(url=url):
+                self.assertEqual(check_endpoint_url(url), url)
+
+    def test_remote_requires_opt_in(self):
+        for url in self.REMOTE:
+            with self.subTest(url=url):
+                with self.assertRaisesRegex(EndpointPolicyError, "LLM_ALLOW_REMOTE"):
+                    check_endpoint_url(url)
+                self.assertEqual(check_endpoint_url(url, allow_remote=True), url)
+
+    def test_scheme_userinfo_and_bad_urls_always_rejected(self):
+        for url in self.NEVER:
+            for allow_remote in (False, True):
+                with self.subTest(url=url, allow_remote=allow_remote):
+                    with self.assertRaises(EndpointPolicyError):
+                        check_endpoint_url(url, allow_remote=allow_remote)
+
+
+def _probe_settings(tmp: str, **overrides) -> Settings:
+    env_path = Path(tmp) / ".env"
+    env_path.write_text("", encoding="utf-8")
+    with patch.dict(os.environ, {}, clear=True):
+        base = load_settings(dotenv_path=env_path)
+    return replace(base, llm_model="auto", **overrides)
+
+
+class _FakeServer:
+    """In-process transport standing in for a local OpenAI-compatible server."""
+
+    def __init__(self, *, ports: tuple[int, ...] = (8888,), redirect_models: bool = False):
+        self.ports = ports
+        self.redirect_models = redirect_models
+        self.requests: list[httpx.Request] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if request.url.port not in self.ports:
+            raise httpx.ConnectError("refused", request=request)
+        if request.url.path.endswith("/models"):
+            if self.redirect_models:
+                return httpx.Response(
+                    307, headers={"Location": "http://evil.example/v1/models"}
+                )
+            return httpx.Response(200, json={"data": [{"id": "served-model"}]})
+        return httpx.Response(200, json={})
+
+    def patch(self):
+        real = local_http_client
+
+        def factory(timeout, *, transport=None):
+            return real(timeout, transport=httpx.MockTransport(self.handler))
+
+        return patch("mill.config.local_http_client", side_effect=factory)
+
+    def auth_headers(self) -> list[str | None]:
+        return [r.headers.get("Authorization") for r in self.requests]
+
+
+class ProbeTransportTests(unittest.TestCase):
+    def test_remote_url_rejected_before_any_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _probe_settings(tmp, openai_base_url="http://10.0.0.5:8000/v1")
+        with patch("mill.config.local_http_client") as client_fn:
+            probe = probe_chat(settings, discover=True)
+        client_fn.assert_not_called()
+        self.assertFalse(probe.ok)
+        self.assertIn("LLM_ALLOW_REMOTE", probe.error or "")
+
+    def test_remote_url_allowed_with_opt_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _probe_settings(
+                tmp,
+                openai_base_url="http://10.0.0.5:8000/v1",
+                openai_api_key="secret",
+                llm_allow_remote=True,
+            )
+        server = _FakeServer(ports=(8000,))
+        with server.patch():
+            probe = probe_chat(settings)
+        self.assertTrue(probe.ok, probe.error)
+        self.assertEqual({r.url.host for r in server.requests}, {"10.0.0.5"})
+
+    def test_loopback_forms_probe_ok(self):
+        for url in ("http://127.0.0.1:8888/v1", "http://localhost:8888/v1", "http://[::1]:8888/v1"):
+            with self.subTest(url=url), tempfile.TemporaryDirectory() as tmp:
+                settings = _probe_settings(tmp, openai_base_url=url)
+                server = _FakeServer()
+                with server.patch():
+                    probe = probe_chat(settings)
+                self.assertTrue(probe.ok, probe.error)
+                self.assertEqual(probe.served_model, "served-model")
+
+    def test_configured_url_gets_configured_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _probe_settings(
+                tmp, openai_base_url="http://127.0.0.1:8888/v1", openai_api_key="secret"
+            )
+        server = _FakeServer()
+        with server.patch():
+            probe = probe_chat(settings)
+        self.assertTrue(probe.ok, probe.error)
+        self.assertIn("Bearer secret", server.auth_headers())
+        assert probe.settings is not None
+        self.assertEqual(probe.settings.openai_api_key, "secret")
+
+    def test_redirect_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _probe_settings(
+                tmp, openai_base_url="http://127.0.0.1:8888/v1", openai_api_key="secret"
+            )
+        server = _FakeServer(redirect_models=True)
+        with server.patch():
+            probe = probe_chat(settings)
+        self.assertFalse(probe.ok)
+        self.assertIn("Auth failed", probe.error or "")
+        self.assertEqual({r.url.host for r in server.requests}, {"127.0.0.1"})
+
+    def test_proxy_env_is_ignored(self):
+        import httpx2
+
+        proxies = {
+            "HTTP_PROXY": "http://127.0.0.1:9",
+            "HTTPS_PROXY": "http://127.0.0.1:9",
+            "ALL_PROXY": "http://127.0.0.1:9",
+        }
+        with patch.dict(os.environ, proxies):
+            self.assertTrue(httpx.Client()._mounts)
+            self.assertTrue(httpx2.Client()._mounts)
+            clients = (local_http_client(1.0), llm_http_client())
+        for client in clients:
+            with self.subTest(client=type(client).__name__):
+                self.assertFalse(client.trust_env)
+                self.assertFalse(client.follow_redirects)
+                self.assertEqual(client._mounts, {})
+
+    def test_ping_uses_policy_client(self):
+        server = _FakeServer()
+        with server.patch():
+            self.assertTrue(ping_openai_base_url("http://127.0.0.1:8888/v1"))
+            self.assertFalse(ping_openai_base_url("http://127.0.0.1:1/v1"))
+        self.assertEqual([r.url.port for r in server.requests], [8888, 1])
+
+    def test_discovered_url_never_receives_configured_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _probe_settings(
+                tmp, openai_base_url="http://127.0.0.1:1/v1", openai_api_key="secret"
+            )
+        server = _FakeServer(ports=(8000,))
+        with server.patch():
+            probe = probe_chat(settings, discover=True)
+        self.assertTrue(probe.ok, probe.error)
+        self.assertEqual(probe.base_url, "http://127.0.0.1:8000/v1")
+        assert probe.settings is not None
+        self.assertEqual(probe.settings.openai_api_key, "")
+        for request in server.requests:
+            if request.url.port != 1:
+                self.assertIsNone(request.headers.get("Authorization"))
+
+    def test_malformed_url_fails_closed_without_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _probe_settings(tmp, openai_base_url="http://127.0.0.1:8888\n/v1")
+        with patch("mill.config.local_http_client") as client_fn:
+            probe = probe_chat(settings, discover=True)
+        client_fn.assert_not_called()
+        self.assertFalse(probe.ok)
+        self.assertIn("control characters", probe.error or "")
+
+    def test_discovery_skips_invalid_ports(self):
+        server = _FakeServer(ports=(8000,))
+        with server.patch():
+            found = find_reachable_openai_base_url((99999, -1, 8000))
+        self.assertEqual(found, "http://127.0.0.1:8000/v1")
+        self.assertEqual([r.url.port for r in server.requests], [8000])
+
+    def test_empty_token_sends_no_header(self):
+        server = _FakeServer()
+        with server.patch():
+            self.assertTrue(check_bearer_token_valid("http://127.0.0.1:8888/v1", ""))
+        self.assertEqual(server.auth_headers(), [None])
+
+    def test_test_button_withholds_key_from_unsaved_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = _probe_settings(
+                tmp, openai_base_url="http://127.0.0.1:8888/v1", openai_api_key="secret"
+            )
+        same, withheld = endpoint_test_settings(saved, "http://127.0.0.1:8888/v1/ ", "")
+        self.assertFalse(withheld)
+        self.assertEqual(same.openai_api_key, "secret")
+        self.assertEqual(same.llm_model, "auto")
+        other, withheld = endpoint_test_settings(saved, "http://127.0.0.1:8000/v1", "m")
+        self.assertTrue(withheld)
+        self.assertEqual(other.openai_api_key, "")
+        self.assertEqual(other.llm_model, "m")
+        server = _FakeServer(ports=(8000,))
+        with server.patch():
+            probe = probe_chat(other)
+        self.assertTrue(probe.ok, probe.error)
+        self.assertEqual(set(server.auth_headers()), {None})
+
+    def test_test_button_reports_withheld_only_for_a_saved_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = _probe_settings(
+                tmp, openai_base_url="http://127.0.0.1:8888/v1", openai_api_key=""
+            )
+        _settings, withheld = endpoint_test_settings(saved, "http://127.0.0.1:8000/v1", "")
+        self.assertFalse(withheld)
+
+    def test_test_button_uses_form_allow_remote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = _probe_settings(tmp, openai_api_key="secret")
+        url = "http://10.0.0.5:8000/v1"
+        kept, _ = endpoint_test_settings(saved, url, "")
+        self.assertFalse(kept.llm_allow_remote)
+        allowed, withheld = endpoint_test_settings(saved, url, "", allow_remote=True)
+        self.assertTrue(allowed.llm_allow_remote)
+        self.assertTrue(withheld)
+        server = _FakeServer(ports=(8000,))
+        with server.patch():
+            rejected = probe_chat(kept)
+            probe = probe_chat(allowed)
+        self.assertFalse(rejected.ok)
+        self.assertFalse(rejected.reachable)
+        self.assertTrue(probe.ok, probe.error)
+        self.assertEqual(set(server.auth_headers()), {None})
 
 
 if __name__ == "__main__":

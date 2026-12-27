@@ -24,7 +24,15 @@ from grain.needles import (
 from grain.rerank import LocalReranker
 from grain.store import SpanStore, open_store
 from mill.budget import ContextProfile, context_profile_for
-from mill.config import ChatProbe, Settings, apply_query_overrides, probe_chat
+from mill.config import (
+    ChatProbe,
+    Settings,
+    apply_query_overrides,
+    check_llm_endpoint,
+    llm_http_client,
+    probe_chat,
+    sdk_api_key,
+)
 
 
 from mill.progress import ProgressFn, StatusFn, notify
@@ -52,6 +60,16 @@ class WarmupReport:
         return self.embeddings_ok and self.index_ok
 
 
+def _chat_config(settings: Settings) -> tuple[object, ...]:
+    """Configured chat connection, before a probe resolves `auto` or discovers a port."""
+    return (
+        settings.openai_base_url.strip().rstrip("/"),
+        settings.openai_api_key,
+        settings.llm_model.strip().lower(),
+        settings.llm_allow_remote,
+    )
+
+
 class Mill:
     """Process-scoped resources for grain + mill.
 
@@ -71,6 +89,7 @@ class Mill:
         self._profile: ContextProfile | None = None
         self._profile_resolved = False
         self._chat_probed = False
+        self._chat_config: tuple[object, ...] | None = None
         self._needle_overrides: NeedleOverrides | None = None
         self._needle_phrases: list[str] | None = None
 
@@ -83,17 +102,19 @@ class Mill:
         from grain.packs import activate
 
         incoming = settings
-        if (
-            self._chat_probed
-            and incoming.llm_model.strip().lower() == "auto"
-            and self._settings.llm_model.strip().lower() != "auto"
-        ):
-            incoming = replace(
-                incoming,
-                llm_model=self._settings.llm_model,
-                llm_thinking_budget=self._settings.llm_thinking_budget,
-                openai_base_url=self._settings.openai_base_url,
-            )
+        if self._chat_probed:
+            if _chat_config(incoming) == self._chat_config:
+                incoming = replace(
+                    incoming,
+                    llm_model=self._settings.llm_model,
+                    llm_thinking_budget=self._settings.llm_thinking_budget,
+                    openai_base_url=self._settings.openai_base_url,
+                    openai_api_key=self._settings.openai_api_key,
+                )
+            else:
+                self._llm = None
+                self._chat_probed = False
+                self._chat_config = None
         self._settings = incoming
         activate(incoming.language_packs, incoming.context_packs)
         self._profile_resolved = False
@@ -227,12 +248,15 @@ class Mill:
         if not probe.ok or probe.settings is None:
             raise RuntimeError(probe.error or "Chat probe failed")
 
+        base_url = check_llm_endpoint(probe.settings.openai_base_url, self._settings)
+        self._chat_config = _chat_config(self._settings)
         self._settings = probe.settings
         self._profile = context_profile_for(self._settings)
         self._profile_resolved = True
         self._llm = OpenAI(
-            base_url=self._settings.openai_base_url,
-            api_key=self._settings.openai_api_key,
+            base_url=base_url,
+            api_key=sdk_api_key(self._settings.openai_api_key),
+            http_client=llm_http_client(),
         )
         self._chat_probed = True
         return self._llm

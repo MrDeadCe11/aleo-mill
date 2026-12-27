@@ -29,8 +29,16 @@ def module_available(name: str) -> bool:
     return importlib.util.find_spec(name) is not None
 
 
+def reader_setting(key: str, default: str = "") -> str:
+    """Shell value, else `.env` value, else `default`. An empty value is kept as set."""
+    from mill.config import env_value
+
+    raw = env_value(key)
+    return default if raw is None else raw
+
+
 def offline() -> bool:
-    flag = os.getenv("ALLOW_EXTERNAL_CALLS", "true").strip().lower()
+    flag = reader_setting("ALLOW_EXTERNAL_CALLS", "true").strip().lower()
     return flag not in {"1", "true", "yes", "on"}
 
 

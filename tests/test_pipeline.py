@@ -290,5 +290,69 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(mill.settings.min_cosine, 0)
 
 
+class LlmEndpointTests(unittest.TestCase):
+    def test_remote_url_rejected_before_client_call(self):
+        from mill.config import EndpointPolicyError
+        from mill.llm import complete, complete_result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp), openai_base_url="http://10.0.0.5:8000/v1")
+        client = MagicMock()
+        for fn in (complete_result, complete):
+            with self.subTest(fn=fn.__name__):
+                with self.assertRaises(EndpointPolicyError):
+                    fn(settings, "system", "user", client=client)
+        client.chat.completions.create.assert_not_called()
+
+    def test_reused_client_with_remote_base_url_is_rejected(self):
+        import httpx2
+        from openai import OpenAI
+
+        from mill.config import EndpointPolicyError, llm_http_client
+        from mill.llm import complete_result
+
+        def handler(request):
+            raise AssertionError(f"request sent to {request.url}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+        client = OpenAI(
+            base_url="http://evil.example/v1",
+            api_key="local",
+            max_retries=0,
+            http_client=llm_http_client(transport=httpx2.MockTransport(handler)),
+        )
+        with self.assertRaises(EndpointPolicyError):
+            complete_result(settings, "system", "user", client=client)
+
+    def test_sdk_client_does_not_follow_redirects(self):
+        import httpx2
+        from openai import APIStatusError, OpenAI
+
+        from mill.config import llm_http_client
+        from mill.llm import complete_result
+
+        seen: list[str] = []
+
+        def handler(request):
+            seen.append(str(request.url))
+            return httpx2.Response(
+                307, headers={"Location": "http://evil.example/v1/chat/completions"}
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+        client = OpenAI(
+            base_url=settings.openai_base_url,
+            api_key="local",
+            max_retries=0,
+            http_client=llm_http_client(transport=httpx2.MockTransport(handler)),
+        )
+        with self.assertRaises(APIStatusError):
+            complete_result(settings, "system", "user", client=client)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].startswith("http://127.0.0.1:9/v1/"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -925,7 +924,6 @@ def config_set_cmd(
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
     for key, val in normalized.items():
-        os.environ[key] = val
         typer.echo(f"{key}={redact_spec_value(spec_for(key), val)}")
     typer.echo(f"wrote {path}")
     if rebuild:
@@ -956,7 +954,6 @@ def config_reset_cmd(
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
     for key, val in updates.items():
-        os.environ[key] = val
         typer.echo(f"{key}={redact_spec_value(spec_for(key), val)}")
     typer.echo(f"reset {len(updates)} key(s)")
     rebuild: list[str] = []

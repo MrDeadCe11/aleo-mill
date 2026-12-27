@@ -9,13 +9,13 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from grain.compare import flagged_rows
 from grain.readers.review import review_key, save_suggestions
-from mill.config import Settings, probe_chat
+from mill.config import ChatProbe, EndpointPolicyError, Settings, check_llm_endpoint, probe_chat
 from mill.llm import complete_result
 from mill.progress import ProgressFn, notify
 from mill.prompts import READER_SELECT_SYSTEM
@@ -219,6 +219,23 @@ def _parse_suggestion(
     return reader_id, confidence, codes, notes
 
 
+def _policy_probe(settings: Settings, url: str) -> ChatProbe | None:
+    """A failed probe when `url` breaks the endpoint policy, else None."""
+    try:
+        check_llm_endpoint(url, settings)
+    except EndpointPolicyError as exc:
+        return ChatProbe(
+            ok=False,
+            base_url=url,
+            reachable=False,
+            auth_ok=False,
+            served_model=None,
+            settings=None,
+            error=str(exc),
+        )
+    return None
+
+
 def shortlist_readers(
     settings: Settings,
     rows: Sequence[dict[str, Any]],
@@ -236,12 +253,18 @@ def shortlist_readers(
     Invalid or unknown picks become `error`. Human review YAML is not read or written.
     """
     flagged = flagged_rows(rows)
-    probe = (probe_fn or probe_chat)(settings)
+    probe = _policy_probe(settings, settings.openai_base_url)
+    if probe is None:
+        probe = (probe_fn or probe_chat)(settings)
     llm_model = ""
     resolved = settings
     if getattr(probe, "ok", False) and getattr(probe, "settings", None) is not None:
-        resolved = probe.settings
-        llm_model = str(resolved.llm_model or getattr(probe, "served_model", "") or "")
+        rejected = _policy_probe(settings, probe.settings.openai_base_url)
+        if rejected is not None:
+            probe = rejected
+        else:
+            resolved = replace(probe.settings, llm_allow_remote=settings.llm_allow_remote)
+            llm_model = str(resolved.llm_model or getattr(probe, "served_model", "") or "")
     elif getattr(probe, "served_model", None):
         llm_model = str(probe.served_model)
 

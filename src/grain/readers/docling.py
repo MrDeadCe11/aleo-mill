@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
 from grain.readers.base import BBox, MillDocument, MillItem
 from grain.readers.mapping import bbox_from_xyxy, kind_from_label, label_key, push_heading
-from grain.readers.optional import OptionalPdfReader, module_available, release_memory
+from grain.readers.optional import (
+    OptionalPdfReader,
+    module_available,
+    reader_setting,
+    release_memory,
+)
 from grain.spans import normalize_source
 
 
@@ -38,7 +42,7 @@ class DoclingReader(OptionalPdfReader):
             PdfFormatOption,
         )
 
-        artifacts = os.getenv("DOCLING_ARTIFACTS_PATH", "").strip()
+        artifacts = reader_setting("DOCLING_ARTIFACTS_PATH").strip()
         key = (artifacts, True)
         if self._converter is not None and self._converter_key == key:
             return self._converter

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import tempfile
 from html.parser import HTMLParser
@@ -12,7 +11,7 @@ from typing import Any
 
 from grain.readers.base import MillDocument, MillItem
 from grain.readers.mapping import bbox_from_xyxy, markdown_to_items, push_heading
-from grain.readers.optional import OptionalPdfReader, module_available
+from grain.readers.optional import OptionalPdfReader, module_available, reader_setting
 from grain.spans import normalize_source
 
 _SKIP_TYPES = frozenset(
@@ -145,8 +144,8 @@ def _mineru4_payload(path: Path) -> Any:
     from mineru.parser import parse  # type: ignore
     from mineru.render import RenderFormat, render  # type: ignore
 
-    tier = os.getenv("MINERU_TIER", "standard").strip() or "standard"
-    ocr_mode = os.getenv("MINERU_OCR_MODE", "auto").strip() or "auto"
+    tier = reader_setting("MINERU_TIER", "standard").strip() or "standard"
+    ocr_mode = reader_setting("MINERU_OCR_MODE", "auto").strip() or "auto"
     result = parse(path, tier=tier, ocr_mode=ocr_mode)
     try:
         return render(result.middle_json, RenderFormat.CONTENT_LIST)
@@ -166,7 +165,7 @@ def _magic_pdf_payload(path: Path) -> Any:
     dataset = PymuDocDataset(pdf_bytes)
     infer = dataset.apply(doc_analyze, ocr=True)
     with tempfile.TemporaryDirectory(prefix="mill-mineru-") as tmp:
-        image_dir = os.getenv("MINERU_IMAGE_DIR", tmp)
+        image_dir = reader_setting("MINERU_IMAGE_DIR", tmp)
         pipe = infer.pipe_ocr_mode(FileBasedDataWriter(tmp))
         return pipe.get_content_list(image_dir)
 

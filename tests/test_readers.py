@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from grain.ingest import corpus_files
 from grain.readers import (
+    configured_allow_disable,
     read_csv,
     read_document,
     read_docx,
@@ -18,6 +20,61 @@ from grain.readers import (
     read_pptx,
     read_text,
 )
+from grain.readers.optional import offline, reader_setting
+
+
+class ReaderSettingTests(unittest.TestCase):
+    """Reader knobs see `.env` without it being exported to the environment."""
+
+    def _run(self, dotenv: str, shell: dict[str, str], fn):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env").write_text(dotenv, encoding="utf-8")
+            with patch("mill.config.ROOT", root), patch.dict(os.environ, shell, clear=True):
+                result = fn()
+                self.assertEqual(dict(os.environ), shell)
+        return result
+
+    def test_offline_reads_dotenv(self):
+        self.assertTrue(self._run("ALLOW_EXTERNAL_CALLS=false\n", {}, offline))
+        self.assertFalse(self._run("ALLOW_EXTERNAL_CALLS=true\n", {}, offline))
+        self.assertFalse(self._run("", {}, offline))
+
+    def test_empty_allow_external_calls_is_offline(self):
+        self.assertTrue(self._run("ALLOW_EXTERNAL_CALLS=\n", {}, offline))
+        self.assertTrue(self._run("", {"ALLOW_EXTERNAL_CALLS": ""}, offline))
+
+    def test_shell_wins_over_dotenv(self):
+        self.assertFalse(
+            self._run("ALLOW_EXTERNAL_CALLS=false\n", {"ALLOW_EXTERNAL_CALLS": "true"}, offline)
+        )
+        self.assertEqual(
+            self._run(
+                "UNSTRUCTURED_STRATEGY=fast\n",
+                {"UNSTRUCTURED_STRATEGY": "hi_res"},
+                lambda: reader_setting("UNSTRUCTURED_STRATEGY", "auto"),
+            ),
+            "hi_res",
+        )
+
+    def test_reader_knobs_read_dotenv(self):
+        self.assertEqual(
+            self._run(
+                "UNSTRUCTURED_STRATEGY=fast\n",
+                {},
+                lambda: reader_setting("UNSTRUCTURED_STRATEGY", "auto"),
+            ),
+            "fast",
+        )
+        self.assertEqual(
+            self._run("", {}, lambda: reader_setting("MINERU_TIER", "standard")),
+            "standard",
+        )
+        allow, disabled = self._run(
+            "READERS=docling,marker\nREADERS_DISABLE=marker\n", {}, configured_allow_disable
+        )
+        self.assertEqual(allow, ("docling", "marker"))
+        self.assertEqual(disabled, frozenset({"marker"}))
 
 
 class ReaderTests(unittest.TestCase):

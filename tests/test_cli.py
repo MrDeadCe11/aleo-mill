@@ -354,6 +354,28 @@ class CliTests(unittest.TestCase):
             self.assertEqual(loaded.top_k, 9)
             self.assertNotIn("export TOP_K", env_path.read_text(encoding="utf-8"))
 
+    def test_config_set_and_reset_do_not_export_to_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("TOP_K=5\n", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                set_result = self.runner.invoke(
+                    app, ["config", "set", "TOP_K=9", "OPENAI_API_KEY=file-secret"]
+                )
+                after_set = dict(os.environ)
+                reset_result = self.runner.invoke(app, ["config", "reset", "TOP_K"])
+                after_reset = dict(os.environ)
+            self.assertEqual(set_result.exit_code, 0, set_result.output)
+            self.assertEqual(reset_result.exit_code, 0, reset_result.output)
+            self.assertEqual(after_set, {})
+            self.assertEqual(after_reset, {})
+            self.assertNotIn("file-secret", set_result.output)
+            self.assertIn("OPENAI_API_KEY=file-secret", env_path.read_text(encoding="utf-8"))
+
     def test_config_reset_repairs_malformed_value(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

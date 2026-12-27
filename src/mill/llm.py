@@ -13,7 +13,7 @@ from typing import Any
 
 from openai import APIStatusError, OpenAI
 
-from mill.config import Settings
+from mill.config import Settings, check_llm_endpoint, llm_http_client, sdk_api_key
 
 
 @dataclass(frozen=True)
@@ -53,6 +53,24 @@ def visible_reply(message: object, finish_reason: str | None) -> str:
     if finish_reason == "length":
         return "The model hit the token limit before it wrote an answer."
     return ""
+
+
+def _client_for(settings: Settings, client: OpenAI | None) -> OpenAI:
+    """Check the endpoint policy, then reuse `client` or build one bound to `settings`.
+
+    A reused `OpenAI` client is checked against its own `base_url`, which is where
+    its requests go.
+    """
+    base_url = check_llm_endpoint(settings.openai_base_url, settings)
+    if client is not None:
+        if isinstance(client, OpenAI):
+            check_llm_endpoint(str(client.base_url), settings)
+        return client
+    return OpenAI(
+        base_url=base_url,
+        api_key=sdk_api_key(settings.openai_api_key),
+        http_client=llm_http_client(),
+    )
 
 
 def _create_with_format(
@@ -111,10 +129,7 @@ def complete_result(
     json_object: bool = False,
 ) -> CompletionResult:
     """Chat completion with content, reasoning, finish_reason, and token usage."""
-    openai = client or OpenAI(
-        base_url=settings.openai_base_url,
-        api_key=settings.openai_api_key,
-    )
+    openai = _client_for(settings, client)
     extra: dict[str, object] = {}
     if settings.llm_thinking_budget is not None:
         extra["thinking_budget_tokens"] = settings.llm_thinking_budget
@@ -164,10 +179,7 @@ def complete(
     client: OpenAI | None = None,
 ):
     """Raw chat completion choice. Prefer complete_result() for decisions."""
-    openai = client or OpenAI(
-        base_url=settings.openai_base_url,
-        api_key=settings.openai_api_key,
-    )
+    openai = _client_for(settings, client)
     extra: dict[str, object] = {}
     if settings.llm_thinking_budget is not None:
         extra["thinking_budget_tokens"] = settings.llm_thinking_budget

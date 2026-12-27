@@ -270,6 +270,111 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(mill.settings.top_k, 7)
             self.assertTrue(mill.chat_ready)
 
+    def _ok_probe(self, resolved: Settings) -> ChatProbe:
+        return ChatProbe(
+            ok=True,
+            base_url=resolved.openai_base_url,
+            reachable=True,
+            auth_ok=True,
+            served_model=resolved.llm_model,
+            settings=resolved,
+        )
+
+    def test_chat_client_ignores_proxy_env_and_redirects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(_settings(Path(tmp)), openai_api_key="")
+            mill = Mill(settings)
+            with (
+                patch("mill.runtime.probe_chat", return_value=self._ok_probe(settings)),
+                patch("mill.runtime.OpenAI", return_value=object()) as openai_fn,
+            ):
+                mill.ensure_chat()
+            kwargs = openai_fn.call_args.kwargs
+            self.assertEqual(kwargs["base_url"], settings.openai_base_url)
+            self.assertEqual(kwargs["api_key"], "local")
+            client = kwargs["http_client"]
+            self.assertFalse(client.trust_env)
+            self.assertFalse(client.follow_redirects)
+
+    def test_chat_rejects_probe_resolving_to_remote_url(self):
+        from mill.config import EndpointPolicyError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            remote = replace(
+                settings, openai_base_url="http://evil.example/v1", llm_allow_remote=True
+            )
+            mill = Mill(settings)
+            with (
+                patch("mill.runtime.probe_chat", return_value=self._ok_probe(remote)),
+                patch("mill.runtime.OpenAI") as openai_fn,
+            ):
+                with self.assertRaises(EndpointPolicyError):
+                    mill.ensure_chat()
+            openai_fn.assert_not_called()
+            self.assertFalse(mill.chat_ready)
+
+    def test_apply_settings_keeps_key_bound_to_discovered_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(_settings(Path(tmp)), openai_api_key="configured-secret")
+            discovered = replace(
+                settings,
+                openai_base_url="http://127.0.0.1:8000/v1",
+                openai_api_key="",
+                llm_model="served-model",
+            )
+            mill = Mill(settings)
+            with (
+                patch("mill.runtime.probe_chat", return_value=self._ok_probe(discovered)),
+                patch("mill.runtime.OpenAI", return_value=object()),
+            ):
+                mill.ensure_chat(discover=True)
+            mill.apply_settings(replace(settings, top_k=7))
+            self.assertEqual(mill.settings.openai_base_url, "http://127.0.0.1:8000/v1")
+            self.assertEqual(mill.settings.openai_api_key, "")
+
+    def test_apply_settings_keeps_discovered_binding_with_explicit_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(
+                _settings(Path(tmp)), llm_model="pinned-model", openai_api_key="configured-secret"
+            )
+            discovered = replace(
+                settings, openai_base_url="http://127.0.0.1:8000/v1", openai_api_key=""
+            )
+            mill = Mill(settings)
+            with (
+                patch("mill.runtime.probe_chat", return_value=self._ok_probe(discovered)),
+                patch("mill.runtime.OpenAI", return_value=object()),
+            ):
+                mill.ensure_chat(discover=True)
+            mill.apply_settings(replace(settings, top_k=7))
+            self.assertEqual(mill.settings.openai_base_url, "http://127.0.0.1:8000/v1")
+            self.assertEqual(mill.settings.openai_api_key, "")
+            self.assertEqual(mill.settings.top_k, 7)
+            self.assertTrue(mill.chat_ready)
+
+    def test_apply_settings_drops_client_when_connection_changes(self):
+        changes = {
+            "url": {"openai_base_url": "http://127.0.0.1:9000/v1"},
+            "key": {"openai_api_key": "rotated"},
+            "model": {"llm_model": "other-model"},
+            "allow_remote": {"llm_allow_remote": True},
+        }
+        for name, change in changes.items():
+            with self.subTest(change=name), tempfile.TemporaryDirectory() as tmp:
+                settings = _settings(Path(tmp))
+                resolved = replace(settings, llm_model="served-model")
+                mill = Mill(settings)
+                with (
+                    patch("mill.runtime.probe_chat", return_value=self._ok_probe(resolved)),
+                    patch("mill.runtime.OpenAI", return_value=object()),
+                ):
+                    mill.ensure_chat()
+                incoming = replace(settings, **change)
+                mill.apply_settings(incoming)
+                self.assertFalse(mill.chat_ready)
+                self.assertEqual(mill.settings, incoming)
+
 
 if __name__ == "__main__":
     unittest.main()
