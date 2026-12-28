@@ -181,28 +181,37 @@ All four tables are opened by `LanceStore` in `src/grain/store.py`. Permissions 
 
 ### Child processes
 
-- The reader worker, `tesseract`/`pdftoppm`, and the document viewer start with an allowlisted environment (`src/grain/procenv.py`). Every profile gets the process basics, locale and `XDG_*`. `tesseract`/`pdftoppm` add `TESSDATA_PREFIX`, `OMP_*` and `LD_LIBRARY_PATH`. The reader worker adds Python paths, model cache paths, the TLS trust store, GPU/thread knobs and reader settings, and always sets `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` so a token saved under `HF_HOME` is never sent. The viewer adds only the display and session-bus variables, none of Mill's Python, library or model paths. API keys, tokens, cloud credentials and proxy variables stay in the parent.
+- The reader worker, `tesseract`/`pdftoppm`, and the document viewer start with an allowlisted environment (`src/grain/procenv.py`). Every profile gets the process basics, locale and `XDG_*`. `tesseract`/`pdftoppm` add `TESSDATA_PREFIX`, `OMP_*` and `LD_LIBRARY_PATH`. The reader worker adds Python paths, model cache paths, the TLS trust store, GPU/thread knobs and reader settings, and always sets `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` so a token saved under `HF_HOME` is never sent, and turns library telemetry off. The viewer adds only the display and session-bus variables, none of Mill's Python, library or model paths. API keys, tokens, cloud credentials and proxy variables stay in the parent.
 - Optional readers (Docling, Marker, MinerU, Unstructured, pymupdf4llm) always run in the reader worker, with or without a deadline, because they launch their own subprocesses (Docling runs Tesseract) without an explicit environment. Each read loads the reader's models afresh in a new worker. Built-in readers run in-process unless `READER_TIMEOUT_S > 0`.
-- The reader worker gets the caller's effective `ALLOW_EXTERNAL_CALLS` (including session overrides) in both directions; when off, it also gets the Hugging Face offline flags. Mill, the model loaders and in-process reads switch the running process offline and turn Hugging Face telemetry off.
+- The reader worker gets the caller's effective `ALLOW_EXTERNAL_CALLS` (including session overrides) in both directions; when off, it also gets the Hugging Face offline flags. Docling and Marker workers start with those flags in either case. Mill, the model loaders and in-process reads always turn library telemetry off in the running process, and switch it offline when external calls are off.
 - After every read, successful or not, the worker's process group is killed before the worker is reaped, so anything a reader launched and left running is stopped.
 
-### Third-party model caches
+### Model store (`~/.local/share/aleo-mill/models/`)
 
-- **Hugging Face** (`~/.cache/huggingface` by default; `HF_HOME`, `HF_HUB_CACHE`): embedding model (`src/grain/embeddings.py`) and reranker (`src/grain/rerank.py`). Mill sets no cache path. Downloads happen only while `ALLOW_EXTERNAL_CALLS=true`, which is the default: with `EMBEDDING_REFRESH=true`, or on a cache miss. With `ALLOW_EXTERNAL_CALLS=false`, refresh and a cache miss raise before any download call, and Mill forces `HF_HUB_OFFLINE`, `HF_DATASETS_OFFLINE`, `TRANSFORMERS_OFFLINE` and `HF_HUB_DISABLE_TELEMETRY` for the rest of the process, including an already-imported `huggingface_hub`. Mill never clears offline flags the user set.
-- **Docling:** loads from `DOCLING_ARTIFACTS_PATH` when set, otherwise through its own Hugging Face lookups, which the offline flags block when external calls are off.
-- **Marker, MinerU:** their own model caches and downloaders; whether they honor the Hugging Face offline flags is library behavior. Their worker gets the flags when `ALLOW_EXTERNAL_CALLS` is off.
+- **Contents:** public model files pinned in `src/mill/models/pins.json`, one set per component under `sets/<manifest sha256>/`: embedding model, reranker, Docling, and Marker when installed by name. Also `staging/`, a lock file, and `verified/<digest>.json` (sizes, times and inodes from the last full check). No user data.
+- **Written by:** `aleo-mill models install` (the only networked step), `models import`, `models prune --yes`, and `scripts/fetch_test_models.py --fetch`. Downloads are anonymous, ignore proxies, go only to Hugging Face hosts, and are checked against pinned sizes and SHA-256 before the set is published.
+- **Read by:** the embedding model, the reranker, Docling and Marker, by local path. A missing, altered or unpinned model raises with the install command. Mill does not fall back to a download or the Hugging Face cache. `DOCLING_ARTIFACTS_PATH` may point elsewhere, but only at a folder holding the same pinned files and nothing else. Docling also refuses to load if its installed version is not the one its pins were reviewed with.
+- **Checked before indexing:** ingest and live comparison check the selected PDF readers before starting. Automatic selection skips missing optional packages. Explicit selection requires the reader's package and pinned files. Ingest also checks the fallback and file/page review preferences before clearing an index.
+- **Checks:** every byte is hashed on install, import and `models verify`. By default, verification covers required components and any installed optional components. Other loads rehash only when a file's size, times or inode changed.
+- **Permissions:** `0700` directories, `0600` files, owner checked.
+- **Retention:** manual. Sets the current pins do not select stay until `models prune --yes`. Reverting a pin selects the old set again. Unaffected by document removal or archive clear.
+- **Air-gapped sites:** `models export --out BUNDLE` exports only required components, even if Marker is installed. To ship Marker separately, run `models export --component marker --out MARKER_BUNDLE`. With `--component`, only named components are exported; repeat the flag for each one. On the receiving machine, `models import BUNDLE` checks the whole file list first and refuses any set the installed pins do not select.
+- **License:** Marker's weights carry Datalab's revenue-limited terms. The license file is part of the set, and install, export and import print a notice.
+
+### Readers without pinned models
+
+- **MinerU, Unstructured, pymupdf4llm** have their own downloaders, which do not all honor the Hugging Face offline flags. With `ALLOW_EXTERNAL_CALLS=false`, installed readers that need downloads are marked `unavailable_offline` and excluded before scheduling. A mixed selection runs the remaining readers. Selecting only blocked readers or naming one as a fallback or review preference stops the run. With `true`, the default, they may download to their own caches on first use.
+- **Marker** runs in `fast` mode, on its in-process ONNX models only. Its larger Surya model needs a separate inference server that can outlive the reader worker, so Mill never starts one.
+- **Library telemetry:** ONNX Runtime sends usage events to Microsoft by default, and keeps a device ID in `~/.cache/Microsoft/DeveloperTools/.onnxruntime`. Unstructured also reports usage. Mill sets `HF_HUB_DISABLE_TELEMETRY=1`, `ORT_DISABLE_TELEMETRY=1` and `DO_NOT_TRACK=1` before importing Sentence Transformers for embeddings or reranking, even when external calls are allowed. Reader workers start with the same flags. Workers from before 1C did not, so that directory may already exist.
 - **Tesseract:** system package; no downloads.
-- **Sensitivity:** Public weights. Never pruned by Mill; unaffected by document removal or archive clear.
 
 ## Test-only storage
 
-### Test model store (`~/.local/share/aleo-mill/models/`)
+### Test models
 
-Separate from the live caches above; tests never read the Hugging Face cache. Details in [TEST_MODELS.md](TEST_MODELS.md).
+Tests read the Docling set from the model store above and never the Hugging Face cache. Details in [TEST_MODELS.md](TEST_MODELS.md).
 
-- **Contents:** public Docling weights and configs pinned in `tests/model_pins.json`, under `sets/<manifest sha256>/`, plus `staging/`. No user data.
-- **Permissions:** `0700` directories, `0600` files, owner checked.
-- **Retention:** manual. Written only by `scripts/fetch_test_models.py --fetch`. Old sets stay until removed by hand; reverting the pins selects the previous set.
+- **Pins:** `tests/model_pins.json`, identical to the packaged Docling component, so both use one set.
 - **Per-run copy cost:** the guarded runner snapshots the 384 MB set into each Docling-enabled sandbox. On btrfs or XFS the snapshot is a reflink and shares the data blocks; elsewhere it is a full copy. Focused runs without `test_readers_phase1` and `--bench` do not read the store.
 
 ### Isolation sandbox

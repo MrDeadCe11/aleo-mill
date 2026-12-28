@@ -452,13 +452,14 @@ def main() -> None:
             ttk.Label(readers_frame, text=title).pack(anchor="w", pady=(4, 2))
             for reader in readers:
                 state = reader_state(
-                    reader, disabled=set(disabled), allow=allow_set
+                    reader, disabled=set(disabled), allow=allow_set,
+                    allow_external_calls=settings.allow_external_calls if settings else None,
                 )
                 var = tk.BooleanVar(value=state == "active")
                 reader_vars[reader.id] = var
                 label = f"{reader.id}  [{state}]  {', '.join(sorted(reader.extensions))}"
                 chk = ttk.Checkbutton(readers_frame, text=label, variable=var)
-                if state == "unavailable":
+                if state in {"unavailable", "unavailable_offline"}:
                     chk.state(["disabled"])
                     var.set(False)
                 chk.pack(anchor="w")

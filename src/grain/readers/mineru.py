@@ -118,6 +118,7 @@ def _row_text(row: dict[str, Any], kind_raw: str) -> str:
 
 class MineruReader(OptionalPdfReader):
     id = "mineru"
+    unpinned_downloads = True
 
     def available(self) -> bool:
         return module_available("mineru") or module_available("magic_pdf")

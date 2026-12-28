@@ -4,7 +4,7 @@ Mill uses two local retrieval models on-box:
 - **Embedder (`EMBEDDING_MODEL`):** turns chunks and queries into normalized dense vectors for semantic recall.
 - **Reranker (`RERANKER_MODEL`):** cross-encoder that scores `(query, passage)` text pairs on the top hybrid candidates before returning `SpanRef`s.
 
-Neither model is a chat LLM, and vectors never leave the machine. Both load offline-first from the local Hugging Face cache (`ALLOW_EXTERNAL_CALLS` / `EMBEDDING_REFRESH` control first-time download).
+Neither model is a chat LLM, and vectors never leave the machine. Both load by local path from the verified model store that `aleo-mill models install` fills. A missing, altered or unpinned model is an error, never a download.
 
 ## How embeddings work here
 
@@ -13,6 +13,8 @@ Neither model is a chat LLM, and vectors never leave the machine. Both load offl
 ## Pick an embedding model once
 
 Pin `EMBEDDING_MODEL` for the corpus size you intend to keep, and stamp it on the index alongside vector dimension, query instruction/prefix, `CHUNK_SIZE`, and `CHUNK_OVERLAP`. Changing any of those puts new vectors in an incompatible space and requires `aleo-mill ingest --rebuild`.
+
+Only the MiniLM embedder and reranker are pinned in `src/mill/models/pins.json` today. The other models below are sizing guidance: setting one is refused until its files are reviewed and pinned ([TEST_MODELS.md](TEST_MODELS.md#updating-production-pins)).
 
 Chunk counts below assume ~800-character chunks with 120 overlap. Raw float32 vector storage is `chunks × dimensions × 4` bytes.
 
@@ -67,4 +69,4 @@ Past ~100k–1M chunks, three mechanisms matter more than jumping from a 0.6B to
 uv run python -m grain.embeddings
 ```
 
-Verifies the local embedder loads from cache and ranks semantically related strings above unrelated ones.
+Verifies the local embedder loads from the model store and ranks semantically related strings above unrelated ones.

@@ -1,0 +1,349 @@
+{
+  "schema": 1,
+  "components": {
+    "embedding-minilm": {
+      "role": "embedding",
+      "optional": false,
+      "model_ids": [
+        "sentence-transformers/all-MiniLM-L6-v2"
+      ],
+      "license": "Apache-2.0",
+      "notice": "",
+      "manifest": {
+        "schema": 1,
+        "repos": [
+          {
+            "repo_id": "sentence-transformers/all-MiniLM-L6-v2",
+            "upstream_ref": "main",
+            "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+            "dest": "sentence-transformers--all-MiniLM-L6-v2",
+            "files": [
+              {
+                "path": "1_Pooling/config.json",
+                "size": 190,
+                "sha256": "4be450dde3b0273bb9787637cfbd28fe04a7ba6ab9d36ac48e92b11e350ffc23"
+              },
+              {
+                "path": "config.json",
+                "size": 612,
+                "sha256": "953f9c0d463486b10a6871cc2fd59f223b2c70184f49815e7efbcab5d8908b41"
+              },
+              {
+                "path": "config_sentence_transformers.json",
+                "size": 116,
+                "sha256": "061ca9d39661d6c6d6de5ba27f79a1cd5770ea247f8d46412a68a498dc5ac9f3"
+              },
+              {
+                "path": "model.safetensors",
+                "size": 90868376,
+                "sha256": "53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db"
+              },
+              {
+                "path": "modules.json",
+                "size": 349,
+                "sha256": "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf"
+              },
+              {
+                "path": "sentence_bert_config.json",
+                "size": 53,
+                "sha256": "fc1993fde0a95c24ec6c022539d41cf6e2f7c9721e5415d6fb6897472a9cd4b7"
+              },
+              {
+                "path": "special_tokens_map.json",
+                "size": 112,
+                "sha256": "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3"
+              },
+              {
+                "path": "tokenizer.json",
+                "size": 466247,
+                "sha256": "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037"
+              },
+              {
+                "path": "tokenizer_config.json",
+                "size": 350,
+                "sha256": "acb92769e8195aabd29b7b2137a9e6d6e25c476a4f15aa4355c233426c61576b"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "reranker-minilm": {
+      "role": "reranker",
+      "optional": false,
+      "model_ids": [
+        "cross-encoder/ms-marco-MiniLM-L-6-v2",
+        "cross-encoder/ms-marco-MiniLM-L6-v2"
+      ],
+      "license": "Apache-2.0",
+      "notice": "",
+      "manifest": {
+        "schema": 1,
+        "repos": [
+          {
+            "repo_id": "cross-encoder/ms-marco-MiniLM-L6-v2",
+            "upstream_ref": "main",
+            "revision": "233902d25c440f23af6f7d6e94d2946bac0bee0a",
+            "dest": "cross-encoder--ms-marco-MiniLM-L6-v2",
+            "files": [
+              {
+                "path": "config.json",
+                "size": 794,
+                "sha256": "380e02c93f431831be65d99a4e7e5f67c133985bf2e77d9d4eba46847190bacc"
+              },
+              {
+                "path": "model.safetensors",
+                "size": 90870598,
+                "sha256": "821d1aa69520101d6e0737f78a042ae25b19e5cb9160701909d10434f4aeb0ae"
+              },
+              {
+                "path": "special_tokens_map.json",
+                "size": 132,
+                "sha256": "3c3507f36dff57bce437223db3b3081d1e2b52ec3e56ee55438193ecb2c94dd6"
+              },
+              {
+                "path": "tokenizer.json",
+                "size": 711396,
+                "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"
+              },
+              {
+                "path": "tokenizer_config.json",
+                "size": 1330,
+                "sha256": "a5c2e5a7b1a29a0702cd28c08a399b5ecc110c263009d17f7e3b415f25905fd8"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "marker": {
+      "role": "reader",
+      "optional": true,
+      "model_ids": [],
+      "license": "Modified OpenRAIL-M (Datalab)",
+      "notice": "Marker models by Datalab (https://huggingface.co/datalab-to/indra-ocr), under a modified OpenRAIL-M license. A paid Datalab license is required above $5M in prior-year revenue or total funding. The license also bars products that compete with Datalab. Its use restrictions apply to every user and must be in the customer agreement. The full text is installed with the models as LICENSE.",
+      "manifest": {
+        "schema": 1,
+        "repos": [
+          {
+            "repo_id": "datalab-to/indra-ocr",
+            "upstream_ref": "v1.2.0",
+            "revision": "a04fa100e778192aa54d040a983983c6d3ee4ce5",
+            "dest": "datalab-to--indra-ocr",
+            "files": [
+              {
+                "path": "LICENSE",
+                "size": 14744,
+                "sha256": "b6be9042dce439368b606444256cd97624a97c67dfae33957b87c3a0b461ae03"
+              },
+              {
+                "path": "det.onnx",
+                "size": 389948,
+                "sha256": "f2bd4cba23e9c328cf7ec824634e423e191a2c6aacbbf35c62bd79dd70f62f59"
+              },
+              {
+                "path": "hw.onnx",
+                "size": 191005,
+                "sha256": "a93343c37e5566669252b718145bc6419b359a3bc44c4e22121a12a6d76fec4a"
+              },
+              {
+                "path": "lm.npz",
+                "size": 15375436,
+                "sha256": "c5846a4fd7b56419a75d9555a8372fcacf922e88b7b5bf514658f16614f8b6de"
+              },
+              {
+                "path": "lm_cjk.npz",
+                "size": 18955160,
+                "sha256": "6d64f13f4f90f4e529bd63340c6df76238d007feaef2abb903d8cd28d92bc2f3"
+              },
+              {
+                "path": "lm_world.npz",
+                "size": 11641215,
+                "sha256": "34df5e74a2fcbb9cf5e7f360a559375ffa2e04d2d2943a42308c177bcb444d5d"
+              },
+              {
+                "path": "math_accept.json",
+                "size": 661,
+                "sha256": "6674eb765cd5dc67a3db7f2b61b50647e972e69395057f45440f8b17a953c2fb"
+              },
+              {
+                "path": "math_dec_init.onnx",
+                "size": 1356364,
+                "sha256": "1d371ab2da0010fab9f5bd9d305f0320d71f0770e483bcbe7e71e00704da878d"
+              },
+              {
+                "path": "math_dec_step_kv.onnx",
+                "size": 13307265,
+                "sha256": "7ea2499f0b85b53fe360db740b3489088672740fb28cee74ddff6aa4b2b058c4"
+              },
+              {
+                "path": "math_enc.onnx",
+                "size": 9889575,
+                "sha256": "579e79144546471c2a169a1578961c70800efd3716712fe7e79b3da67ca5a327"
+              },
+              {
+                "path": "math_gate.json",
+                "size": 332,
+                "sha256": "6ba44123d58d444004ccacf07f38814feb9acecaffb24eb7c1098a5c29744b24"
+              },
+              {
+                "path": "math_meta.json",
+                "size": 29820,
+                "sha256": "bd444fc8ca287d9f46209c8186618d63f03ebd11268dd867c6e2774511fe8d35"
+              },
+              {
+                "path": "math_span.json",
+                "size": 6116,
+                "sha256": "6b9e00d9c590e62cca0ca13e3bcf7be4438744af14df08ba93e74e2353856d62"
+              },
+              {
+                "path": "math_span.onnx",
+                "size": 281670,
+                "sha256": "3a2cf3522a5b2328978e3960c1f3f3534bc277331413d1f669dac30470beb05d"
+              },
+              {
+                "path": "math_span_img.json",
+                "size": 84,
+                "sha256": "4ebc1eecc3faf4cd2c8804bb3a87a372e6619fb347482a2c868465cf5ded695e"
+              },
+              {
+                "path": "math_span_img.onnx",
+                "size": 538375,
+                "sha256": "f53a6ee1450c746e8b7e26e8c50ce3ef8ee676be51891e0c1f107330b3bb85eb"
+              },
+              {
+                "path": "mathcls.onnx",
+                "size": 191005,
+                "sha256": "faddb072a2fab660f800cee954c05799090ab023f8b121e9fab354b0bfbf48d2"
+              },
+              {
+                "path": "meta.json",
+                "size": 212035,
+                "sha256": "8c28c6f0aeb81fa23b39ba4e5a89279a19755719fde5b948e0c8dacd71700115"
+              },
+              {
+                "path": "order.onnx",
+                "size": 3025760,
+                "sha256": "39e88629bca761896834379e33e65ffbf5a4b92bb937d60a73797cf8d23a7fc0"
+              },
+              {
+                "path": "orient.onnx",
+                "size": 371802,
+                "sha256": "20eaf670f55a7cf9facfe1bdd6c7b8e40be75bbf4d48a3df43f66aa3bbd874fd"
+              },
+              {
+                "path": "rec.onnx",
+                "size": 5040846,
+                "sha256": "f70335cbbe4162130a414d6c360857f05b6380d4f9af5d8980685508be7bb0f7"
+              },
+              {
+                "path": "rec_cjk.onnx",
+                "size": 10174686,
+                "sha256": "e4703a817d413713089a078acbb2ba022dc20e6d688abfa1e2ff3a3bcb904f61"
+              },
+              {
+                "path": "rec_hw.onnx",
+                "size": 5073807,
+                "sha256": "727feec5fa3f0258e74194e55a6904b9d588a0943e79496b09db24602c9c489b"
+              },
+              {
+                "path": "rec_rtl.onnx",
+                "size": 4811378,
+                "sha256": "4e03410c5c8bc403597073b6f33c5f8e3bdcaa51094702ec36e6dfd7b599d267"
+              },
+              {
+                "path": "rec_world.onnx",
+                "size": 5626675,
+                "sha256": "050392e23392bee3bd40509689319f204372947d145d10ce4dd3026cf091d544"
+              },
+              {
+                "path": "rotcls.onnx",
+                "size": 58060,
+                "sha256": "bcc035ac8b60696b1464e6c10d9eaa3e51a8f725617849dd3e1be00fd96c5bcd"
+              },
+              {
+                "path": "script.onnx",
+                "size": 191630,
+                "sha256": "b6ce4e926e19c243faaf37bd46880398bf2cb4ae56a29e1177a3b017c1280e36"
+              },
+              {
+                "path": "table_verify.json",
+                "size": 6407,
+                "sha256": "3aa1e21044109c17d46842f8306b68c4919e506840fa3a76ba071ca2c850edd9"
+              },
+              {
+                "path": "tsr_refine.onnx",
+                "size": 472688,
+                "sha256": "742c4f35c44935f723e24ec0d41361b0ac7d8de72372c0812a9730356db34f8e"
+              },
+              {
+                "path": "tsr_rel.onnx",
+                "size": 5632014,
+                "sha256": "013cc764c34978cf762c59e1c774f643112b8afd7a3409a1ae840da0ff8f59fc"
+              },
+              {
+                "path": "tsr_split.onnx",
+                "size": 1521197,
+                "sha256": "1df1e71a0da41251d3da15f1e61b9426ab9b83454674e8a5f43ac1461d309454"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "docling": {
+      "role": "reader",
+      "optional": false,
+      "model_ids": [],
+      "license": "Apache-2.0 (layout), CDLA-Permissive-2.0 and Apache-2.0 (tables)",
+      "notice": "",
+      "manifest": {
+        "schema": 1,
+        "docling_version": "2.159.1",
+        "repos": [
+          {
+            "repo_id": "docling-project/docling-layout-heron",
+            "upstream_ref": "main",
+            "revision": "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8",
+            "dest": "docling-project--docling-layout-heron",
+            "files": [
+              {
+                "path": "config.json",
+                "size": 3268,
+                "sha256": "fdea30805ce2f5666b147fca941dcdd27ad468e27d6ed21902207d3da056a97d"
+              },
+              {
+                "path": "preprocessor_config.json",
+                "size": 444,
+                "sha256": "cd38cd59999e7a95d68e487fbe5132df3d4e5c32a0836add57e6126ba0c4eaf1"
+              },
+              {
+                "path": "model.safetensors",
+                "size": 171658996,
+                "sha256": "00333a43451945aaf89db8ca9c0a17e75d1537c17db60fdb91aa95f4c7929e0c"
+              }
+            ]
+          },
+          {
+            "repo_id": "docling-project/docling-models",
+            "upstream_ref": "v2.3.0",
+            "revision": "fc0f2d45e2218ea24bce5045f58a389aed16dc23",
+            "dest": "docling-project--docling-models",
+            "files": [
+              {
+                "path": "model_artifacts/tableformer/accurate/tm_config.json",
+                "size": 7060,
+                "sha256": "984e122ceb8ccf84d84c9d2882f6f2302a44b4f1e577babd6289892c36f3cffd"
+              },
+              {
+                "path": "model_artifacts/tableformer/accurate/tableformer_accurate.safetensors",
+                "size": 212758388,
+                "sha256": "2a7d6c924b3cd12fb99a09280ca9c33a89c5d60b93253617d2e088c1a40374d9"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

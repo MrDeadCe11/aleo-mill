@@ -157,7 +157,9 @@ def read_with_timeout(
     with tempfile.TemporaryDirectory(prefix="mill-reader-") as directory:
         work = Path(directory)
         _write_request(work, reader, path)
-        env = child_env("worker", offline=not allow)
+        # Readers with pinned models never need the network, so they start offline too.
+        pinned = bool(getattr(reader, "component", None))
+        env = child_env("worker", offline=pinned or not allow)
         env["ALLOW_EXTERNAL_CALLS"] = "true" if allow else "false"
         env["TMPDIR"] = directory
         # A fresh interpreter rather than fork: Tk, Torch, and Lance may already own threads.

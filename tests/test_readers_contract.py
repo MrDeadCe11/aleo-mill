@@ -371,6 +371,19 @@ class WorkerIsolationTests(unittest.TestCase):
         self._assert_no_secrets(seen)
         self.assertNotEqual(int(pdf.with_suffix(".pid").read_text()), os.getpid())
 
+    def test_pinned_reader_worker_starts_offline_when_calls_are_allowed(self):
+        clear = {"HF_HUB_OFFLINE": "", "TRANSFORMERS_OFFLINE": ""}
+        for component, flag in (("some-models", "1"), (None, None)):
+            reader = _EnvProbeReader()
+            reader.component = component
+            with self.subTest(component=component):
+                _doc, seen, _pdf = self._read(
+                    "ok", 20, clear, reader=reader, allow_external_calls=True
+                )
+                self.assertEqual(seen["HF_HUB_OFFLINE"], flag)
+                self.assertEqual(seen["TRANSFORMERS_OFFLINE"], flag)
+                self.assertEqual(seen["ALLOW_EXTERNAL_CALLS"], "true")
+
     def _tool_record(self, extra_env: dict[str, str], **kwargs) -> dict:
         import json
 
@@ -623,7 +636,10 @@ class ChildEnvTests(unittest.TestCase):
             apply_offline_env(True)
             self.assertNotIn("HF_HUB_OFFLINE", os.environ)
             self.assertFalse(hub_constants.is_offline_mode())
-            self.assertFalse(hub_constants.HF_HUB_DISABLE_TELEMETRY)
+            # Telemetry is off whatever the setting.
+            for key in ("HF_HUB_DISABLE_TELEMETRY", "ORT_DISABLE_TELEMETRY", "DO_NOT_TRACK"):
+                self.assertEqual(os.environ[key], "1")
+            self.assertTrue(hub_constants.HF_HUB_DISABLE_TELEMETRY)
             apply_offline_env(False)
             self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
             self.assertEqual(os.environ["TRANSFORMERS_OFFLINE"], "1")

@@ -12,6 +12,7 @@ from grain.spans import normalize_source
 
 class Pymupdf4llmReader(OptionalPdfReader):
     id = "pymupdf4llm"
+    unpinned_downloads = True
 
     def available(self) -> bool:
         return module_available("pymupdf4llm")

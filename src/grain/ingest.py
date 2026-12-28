@@ -28,6 +28,7 @@ from grain.readers import (
     read_epub,
     read_mill_document,
     read_pdf,
+    require_reader_models,
     unload_readers,
 )
 from grain.readers.base import MillDocument, MillItem
@@ -50,7 +51,7 @@ from grain.store import (
     SpanStore,
     open_store,
 )
-from mill.config import Settings
+from mill.config import Settings, parse_pdf_reader_fallback
 from mill.progress import ProgressFn, notify
 from mill.stamp import index_stamp_for
 
@@ -559,9 +560,7 @@ class Ingestor:
         self.store: SpanStore = (
             store if store is not None else open_store(settings)
         )
-        self._stamp = json.dumps(
-            index_stamp_for(settings), sort_keys=True, default=str
-        )
+        self._stamp = json.dumps(index_stamp_for(settings), sort_keys=True, default=str)
         self._needle_policy = None
 
     def chunk_page(
@@ -744,7 +743,8 @@ class Ingestor:
         readers_raw = ",".join(self.settings.readers)
         disable_raw = ",".join(self.settings.readers_disable)
         enabled = enabled_readers_for_path(
-            pdfs[0], readers_raw=readers_raw, disable_raw=disable_raw
+            pdfs[0], readers_raw=readers_raw, disable_raw=disable_raw,
+            allow_external_calls=self.settings.allow_external_calls,
         )
         if len(enabled) < 2:
             return False
@@ -768,6 +768,42 @@ class Ingestor:
             force=True,
         )
         return True
+
+    def _prepare_pdf_readers(self, files: list[Path], review) -> None:
+        """Stamp index-wide dependencies, then check the readers this batch needs."""
+        from grain.readers.review import file_review_for
+
+        # Include overrides outside a targeted batch so all ingests agree on the stamp.
+        review_readers = frozenset(
+            name
+            for entry in review.files.values()
+            if not entry.skip_index
+            for name in (entry.prefer, *(page.prefer for page in entry.pages.values()))
+            if name
+        )
+        self._stamp = json.dumps(
+            index_stamp_for(self.settings, review_readers=review_readers),
+            sort_keys=True, default=str,
+        )
+        pdfs = [path for path in files if path.suffix.lower() == ".pdf"]
+        if not pdfs:
+            return
+        named: set[str] = set()
+        for path in pdfs:
+            entry = file_review_for(
+                review, normalize_source(path), raw_docs_dir=self.settings.raw_docs_dir
+            )
+            if entry is not None and not entry.skip_index:
+                named |= {entry.prefer, *(page.prefer for page in entry.pages.values())}
+        fallback = parse_pdf_reader_fallback(self.settings.pdf_reader_fallback)
+        if fallback not in self.settings.readers_disable:
+            named.add(fallback)
+        require_reader_models(
+            ",".join(self.settings.readers),
+            ",".join(self.settings.readers_disable),
+            named=named,
+            allow_external_calls=self.settings.allow_external_calls,
+        )
 
     def _require_matching_stamp(self) -> None:
         """Refuse to mutate an existing index when settings stamp drifted."""
@@ -890,6 +926,8 @@ class Ingestor:
         drop_stale_write_temps(structure_root(self.settings))
         self._needle_policy = None
         review = load_review(review_path(self.settings))
+        if self.reader is read_document:
+            self._prepare_pdf_readers(files, review)
         if rebuild:
             self.store.rebuild()
             self._run_rebuild_bakeoff(

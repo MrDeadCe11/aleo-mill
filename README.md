@@ -29,6 +29,7 @@ mill/
 ```bash
 cp .env.example .env
 uv sync
+uv run aleo-mill models install   # one download; everything after loads offline
 
 uv run aleo-mill doctor
 uv run aleo-mill status

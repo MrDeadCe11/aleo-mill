@@ -57,12 +57,40 @@ class OptionalPdfReader:
     # Third-party code launches its own subprocesses (Docling runs Tesseract) without
     # an explicit environment, so it always runs in the allowlisted reader worker.
     isolated = True
+    # Pinned model component this reader loads from (see `mill.models`).
+    component: str | None = None
+    # The library may fetch files Mill has not pinned, some outside Hugging Face
+    # where its offline flags do not apply.
+    unpinned_downloads = False
 
     def available(self) -> bool:
         raise NotImplementedError
 
+    def library_installed(self) -> bool:
+        """The reader's package is importable, whether or not its models are installed."""
+        return self.available()
+
     def prepare(self) -> None:
+        """Call before importing reader libraries. Readers with pinned models never go online."""
+        from grain.procenv import apply_offline_env
+
+        if self.component is not None:
+            apply_offline_env(False)
+            return
+        if self.unpinned_downloads and offline():
+            raise RuntimeError(
+                f"{self.id} has no pinned models, so it does not run while "
+                "ALLOW_EXTERNAL_CALLS=false"
+            )
         enforce_offline_env()
+
+    def models_path(self) -> Path:
+        """Verified folder of this reader's pinned models. Raises if missing or changed."""
+        from mill.models import component_path
+
+        if self.component is None:
+            raise RuntimeError(f"{self.id} has no pinned models")
+        return component_path(self.component)
 
     def unload(self) -> None:
         """Drop cached vendor models. Phase 2 compare can call this between readers."""

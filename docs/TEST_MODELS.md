@@ -6,9 +6,10 @@ The guarded test runner (`uv run --no-sync python -m tests._isolation`) never do
 ~/.local/share/aleo-mill/models/
   sets/<manifest-sha256>/   published, verified sets (one per pin manifest)
   staging/                  in-progress downloads; removed on failure
+  verified/                 file metadata from the last full check
 ```
 
-The store path is fixed. It does not follow `HOME`, `XDG_*`, `HF_HOME` or the Hugging Face cache. Provisioning creates `0700` directories and `0600` files. Sets contain public model artifacts and pin metadata only.
+`aleo-mill models install` uses the same store, so an installed Docling component also serves the tests. The store path is fixed. It does not follow `HOME`, `XDG_*`, `HF_HOME` or the Hugging Face cache. Provisioning creates `0700` directories and `0600` files. Sets contain public model artifacts and pin metadata only.
 
 ## Guarded runner prerequisites
 
@@ -25,7 +26,7 @@ The scan ingestion test needs PyMuPDF, `pdftoppm` and Tesseract with English dat
 - `docling-project/docling-layout-heron`: layout model (config, preprocessor config, safetensors weights).
 - `docling-project/docling-models` (upstream `v2.3.0`): accurate TableFormer (config, safetensors weights).
 
-Only `.json` and `.safetensors` artifacts are accepted. `upstream_ref` documents the source; downloads use the immutable commit, not the branch or tag. The installed Docling version must match the reviewed manifest.
+Only `.json`, `.safetensors`, `.onnx` and `.npz` artifacts, and a `LICENSE` file, are accepted. `upstream_ref` documents the source; downloads use the immutable commit, not the branch or tag. The installed Docling version must match the reviewed manifest.
 
 ## Provisioning (manual, network)
 
@@ -46,6 +47,16 @@ uv run --no-sync python scripts/fetch_test_models.py --verify
 4. Run `uv run --no-sync python -m tests._isolation test_readers_phase1`, then the full guarded suite.
 
 Old sets are kept. Reverting `tests/model_pins.json` selects the previous set again. Nothing prunes sets automatically.
+
+## Updating production pins
+
+`src/mill/models/pins.json` pins every model Mill loads, grouped by component. Its Docling entry must equal `tests/model_pins.json`; a test checks this.
+
+1. Draft: `uv run --no-sync python scripts/fetch_test_models.py --propose-components /tmp/pins.draft.json`. To add a model, extend `COMPONENT_SPEC` in that script first.
+2. Review the diff, including the license, then replace `pins.json`.
+3. Run `uv run aleo-mill models install`, then `models verify`, then the full guarded suite.
+
+A changed embedding or selected extraction pin requires `aleo-mill ingest --rebuild`. The index stamp includes the configured fallback and file/page review preferences outside `READERS`, even on a targeted ingest. Marker counts only where its model set is installed. Changing the reranker pin does not require a rebuild.
 
 ## How tests use the set
 

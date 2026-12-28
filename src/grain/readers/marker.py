@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -32,15 +33,33 @@ def split_marker_pages(markdown: str) -> list[tuple[int, str]]:
     return pages
 
 
+def _use_pinned_models(models: Path) -> None:
+    """Point Marker at local files. Its settings are read once, when it is imported."""
+    os.environ["INDRA_OCR_MODEL_DIR"] = str(models)
+    # Marker downloads a font from its own host unless this file exists. Only its
+    # HTML and debug output use the font, so any existing file will do.
+    os.environ["FONT_PATH"] = str(models / "LICENSE")
+    # The Surya model needs a server that outlives the reader worker, or a pulled
+    # container image. `fast` mode does not use it; never start one.
+    os.environ["SURYA_INFERENCE_AUTOSTART"] = "false"
+
+
 class MarkerReader(OptionalPdfReader):
     id = "marker"
+    component = "marker"
 
     def __init__(self) -> None:
         self._models: Any = None
         self._converter: Any = None
 
-    def available(self) -> bool:
+    def library_installed(self) -> bool:
         return module_available("marker")
+
+    def available(self) -> bool:
+        """Marker models are an optional install, so a missing set means unavailable."""
+        from mill.models import get_component, is_installed
+
+        return self.library_installed() and is_installed(get_component(self.component))
 
     def unload(self) -> None:
         self._models = None
@@ -65,25 +84,21 @@ class MarkerReader(OptionalPdfReader):
         )
 
     def _marker_markdown(self, path: Path) -> str:
-        try:
-            from marker.converters.pdf import PdfConverter  # type: ignore
-            from marker.models import create_model_dict  # type: ignore
-            from marker.output import text_from_rendered  # type: ignore
-        except ImportError:
-            from marker.convert import convert_single_pdf  # type: ignore
-            from marker.models import load_all_models  # type: ignore
+        from mill.models import get_component
 
-            if self._models is None:
-                self._models = load_all_models()
-            text, _, _ = convert_single_pdf(str(path), self._models)
-            return str(text or "")
+        [repo] = get_component(self.component).manifest["repos"]
+        _use_pinned_models(self.models_path() / repo["dest"])
+        from marker.converters.pdf import PdfConverter  # type: ignore
+        from marker.models import create_model_dict  # type: ignore
+        from marker.output import text_from_rendered  # type: ignore
 
         if self._models is None:
             self._models = create_model_dict()
         if self._converter is None:
             self._converter = PdfConverter(
                 artifact_dict=self._models,
-                config={"paginate_output": True},
+                # Marker's in-process models only; see `_use_pinned_models`.
+                config={"paginate_output": True, "mode": "fast"},
             )
         rendered = self._converter(str(path))
         text, _, _ = text_from_rendered(rendered)

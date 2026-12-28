@@ -1,47 +1,44 @@
 """Local embeddings — vectors must not leave the machine.
 
-The model id is `Settings.embedding_model`. Prove with a tiny similarity
+The model id is `Settings.embedding_model`, one of the models pinned in
+`mill/models/pins.json`, loaded from the verified local store. Prove with a tiny similarity
 check (docs/PLAN.md step 3): `uv run python -m grain.embeddings`.
 """
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
-from sentence_transformers import SentenceTransformer
 
 from grain.procenv import apply_offline_env
 from mill.config import Settings, load_settings
+from mill.models import model_path
+
+if TYPE_CHECKING:
+    from sentence_transformers import SentenceTransformer
 
 
-def refresh_refused(name: str) -> RuntimeError:
-    return RuntimeError(
-        f"EMBEDDING_REFRESH=true would download {name}, but ALLOW_EXTERNAL_CALLS=false. "
-        "Allow external calls or turn refresh off."
+def pinned_model_path(name: str, role: str, *, allow_external_calls: bool, refresh: bool) -> str:
+    """Verified local folder for `name`. Nothing is downloaded, whatever the settings."""
+    apply_offline_env(allow_external_calls)
+    if refresh:
+        raise RuntimeError(
+            "EMBEDDING_REFRESH=true is no longer supported: models are pinned and only "
+            "`aleo-mill models install` downloads them. Set it to false."
+        )
+    return str(model_path(name, role))
+
+
+def load_embedding_model(
+    name: str, *, allow_external_calls: bool, refresh: bool
+) -> SentenceTransformer:
+    path = pinned_model_path(
+        name, "embedding", allow_external_calls=allow_external_calls, refresh=refresh
     )
+    # The model stack reads telemetry switches at import time.
+    from sentence_transformers import SentenceTransformer
 
-
-def cache_miss(name: str) -> RuntimeError:
-    return RuntimeError(
-        f"{name} is not in the local Hugging Face cache and ALLOW_EXTERNAL_CALLS=false. "
-        "Set ALLOW_EXTERNAL_CALLS=true and load it once to download it."
-    )
-
-
-def load_embedding_model(name: str, *, allow_download: bool, refresh: bool) -> SentenceTransformer:
-    """Load `name` from the Hugging Face cache. Download only on a miss, or when `refresh` is set.
-
-    With `allow_download` off, nothing is downloaded: Hugging Face is forced offline,
-    and refresh and a cache miss both raise.
-    """
-    apply_offline_env(allow_download)
-    if refresh and not allow_download:
-        raise refresh_refused(name)
-    if not refresh:
-        try:
-            return SentenceTransformer(name, local_files_only=True)
-        except OSError:
-            if not allow_download:
-                raise cache_miss(name) from None
-    return SentenceTransformer(name, local_files_only=False)
+    return SentenceTransformer(path, local_files_only=True)
 
 
 class LocalEmbeddings:
@@ -49,7 +46,7 @@ class LocalEmbeddings:
         self.model_name = settings.embedding_model
         self.model = load_embedding_model(
             self.model_name,
-            allow_download=settings.allow_external_calls,
+            allow_external_calls=settings.allow_external_calls,
             refresh=settings.embedding_refresh,
         )
 

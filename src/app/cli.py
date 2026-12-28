@@ -11,6 +11,7 @@
   aleo-mill readers
   aleo-mill compare-readers [--readers IDS] [--timeout SEC] [--from-sidecars] [--rebuild] [--llm]
   aleo-mill review status|list|shortlist|set|clear
+  aleo-mill models install|verify|list|prune|export|import
   aleo-mill gui
 """
 
@@ -19,7 +20,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import typer
 
@@ -54,6 +55,11 @@ app = typer.Typer(
 
 def _status_err(text: str) -> None:
     print(text, file=sys.stderr)
+
+
+def _fail(message: str) -> NoReturn:
+    typer.echo(message, err=True)
+    raise typer.Exit(code=1)
 
 
 def _progress() -> CliProgress:
@@ -108,6 +114,8 @@ def doctor(
         f"llm_stages: {', '.join(settings.llm_stages) if settings.llm_stages else '(none — LLM-free)'}"
     )
     _echo_readers(settings)
+    typer.echo("models:")
+    _echo_models()
 
     if not chat and not settings.llm_stages:
         return
@@ -134,7 +142,10 @@ def _echo_readers(settings) -> None:
     allow_set = set(allow) if allow is not None else None
     typer.echo("readers:")
     for reader in list_readers():
-        state = reader_state(reader, disabled=set(disabled), allow=allow_set)
+        state = reader_state(
+            reader, disabled=set(disabled), allow=allow_set,
+            allow_external_calls=settings.allow_external_calls,
+        )
         typer.echo(f"  {reader.id}: {state}")
 
 
@@ -182,6 +193,7 @@ def compare_readers_cmd(
     """Compare PDF readers. Reuse current shadows unless --rebuild or files changed."""
     from grain.compare import compare_readers, flagged_rows, format_side_by_side
     from grain.readers.review import suggested_path
+    from mill.models import ModelError
 
     settings = load_settings()
     bar = _progress()
@@ -197,6 +209,9 @@ def compare_readers_cmd(
             force=rebuild,
             llm=llm,
         )
+    except ModelError as exc:
+        bar.close()
+        _fail(str(exc))
     finally:
         bar.close()
     typer.echo(f"report: {result.report_path}")
@@ -303,13 +318,14 @@ def ingest_cmd(
         raise typer.Exit(code=1)
 
     from grain.ingest import StampMismatchError
+    from mill.models import ModelError
 
     try:
         written = mill.ingest(
             rebuild=rebuild, on_status=bar.status, on_progress=bar.progress
         )
         bar.close()
-    except StampMismatchError as exc:
+    except (StampMismatchError, ModelError) as exc:
         bar.close()
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
@@ -974,6 +990,166 @@ def config_reset_cmd(
             + ", ".join(rebuild)
             + ". Run: aleo-mill ingest --rebuild"
         )
+
+
+models_app = typer.Typer(
+    help="Install and check the pinned models. Only `install` uses the network.",
+    no_args_is_help=True,
+)
+app.add_typer(models_app, name="models")
+
+
+def _echo_models() -> None:
+    from mill.models import is_installed, load_components
+    from mill.models.manifest import total_bytes
+
+    for c in load_components().values():
+        state = "installed" if is_installed(c) else "missing"
+        kind = "optional" if c.optional else "required"
+        size = total_bytes(c.manifest) / 1e6
+        typer.echo(f"  {c.name}: {state}  ({kind}, {size:.0f} MB, {c.digest[:12]}, {c.license})")
+
+
+def _pick_components(names: list[str] | None, *, include_installed_optional: bool = False) -> list:
+    """Use named components or default to required ones. Only verify adds installed extras."""
+    from mill.models import get_component, is_installed, load_components
+
+    if names:
+        return [get_component(name) for name in dict.fromkeys(names)]
+    return [
+        c
+        for c in load_components().values()
+        if not c.optional or (include_installed_optional and is_installed(c))
+    ]
+
+
+@models_app.command("install")
+def models_install_cmd(
+    component: list[str] | None = typer.Option(
+        None, "--component", help="Install only this component. Repeatable. Default: all required."
+    ),
+) -> None:
+    """Download the pinned files, verify them, and publish each set atomically."""
+    from mill.models import ModelError, default_store_root, hub
+    from mill.models.store import provision_set
+
+    try:
+        for c in _pick_components(component):
+            if c.notice:
+                typer.echo(c.notice)
+            _status_err(f"{c.name}: installing")
+            path, reused = provision_set(default_store_root(), c.manifest, hub.http_download)
+            typer.echo(f"{c.name}: {'already installed' if reused else 'installed'} {path}")
+    except (ModelError, OSError) as exc:
+        _fail(f"models install: {exc}")
+
+
+@models_app.command("verify")
+def models_verify_cmd(
+    component: list[str] | None = typer.Option(None, "--component", help="Repeatable."),
+) -> None:
+    """Hash every pinned file again, offline."""
+    from mill.models import ModelError, check_library, default_store_root
+    from mill.models.store import verify_set
+
+    failed = False
+    try:
+        chosen = _pick_components(component, include_installed_optional=True)
+    except ModelError as exc:
+        _fail(f"models verify: {exc}")
+    for c in chosen:
+        try:
+            verify_set(default_store_root(), c.manifest)
+            check_library(c)
+            typer.echo(f"{c.name}: ok")
+        except (ModelError, OSError) as exc:
+            failed = True
+            typer.echo(f"{c.name}: FAIL: {exc}", err=True)
+    if failed:
+        raise typer.Exit(code=1)
+
+
+@models_app.command("list")
+def models_list_cmd() -> None:
+    """Show pinned components, and published sets the current pins do not select."""
+    from mill.models import default_store_root, load_components
+    from mill.models.store import published_sets
+
+    typer.echo(f"store: {default_store_root()}")
+    _echo_models()
+    selected = {c.digest for c in load_components().values()}
+    for digest in published_sets(default_store_root()):
+        if digest not in selected:
+            typer.echo(f"  {digest[:12]}: not selected by the current pins")
+
+
+@models_app.command("prune")
+def models_prune_cmd(
+    yes: bool = typer.Option(False, "--yes", help="Remove the sets. Without it, only list them."),
+) -> None:
+    """Remove sets the current pins do not select. Reverting to them needs a new install."""
+    from mill.models import ModelError, default_store_root, load_components
+    from mill.models.store import prune_sets, published_sets
+
+    keep = {c.digest for c in load_components().values()}
+    stale = [d for d in published_sets(default_store_root()) if d not in keep]
+    if not yes:
+        for digest in stale:
+            typer.echo(f"would remove {digest}")
+        typer.echo("Nothing removed. Pass --yes to remove." if stale else "Nothing to remove.")
+        return
+    try:
+        removed = prune_sets(default_store_root(), keep)
+    except (ModelError, OSError) as exc:
+        _fail(f"models prune: {exc}")
+    for digest in removed:
+        typer.echo(f"removed {digest}")
+    if not removed:
+        typer.echo("Nothing to remove.")
+
+
+@models_app.command("export")
+def models_export_cmd(
+    out: Path = typer.Option(..., "--out", help="Bundle file to create."),
+    component: list[str] | None = typer.Option(
+        None, "--component", help="Export only this component. Repeatable. Default: all required."
+    ),
+) -> None:
+    """Verify installed sets and write them to one file for a site without a network."""
+    from mill.models import ModelError, default_store_root
+    from mill.models.store import export_bundle
+
+    try:
+        chosen = _pick_components(component)
+        path = export_bundle(default_store_root(), [c.manifest for c in chosen], out)
+    except (ModelError, OSError) as exc:
+        _fail(f"models export: {exc}")
+    for c in chosen:
+        if c.notice:
+            typer.echo(c.notice)
+    typer.echo(f"exported {', '.join(c.name for c in chosen)} to {path}")
+
+
+@models_app.command("import")
+def models_import_cmd(
+    bundle: Path = typer.Argument(..., help="File written by `models export`."),
+) -> None:
+    """Install from a bundle, offline. Refuses anything this version does not pin."""
+    from mill.models import ModelError, default_store_root, load_components
+    from mill.models.store import import_bundle
+
+    by_digest = {c.digest: c for c in load_components().values()}
+    try:
+        published = import_bundle(
+            default_store_root(), bundle, {d: c.manifest for d, c in by_digest.items()}
+        )
+    except (ModelError, OSError) as exc:
+        _fail(f"models import: {exc}")
+    for digest, path, reused in published:
+        c = by_digest[digest]
+        if c.notice:
+            typer.echo(c.notice)
+        typer.echo(f"{c.name}: {'already installed' if reused else 'installed'} {path}")
 
 
 @app.command("gui")

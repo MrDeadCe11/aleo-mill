@@ -6,7 +6,7 @@ Offline mode is one-way for a process: once forced it is not turned back off.
 Profiles:
 - `tool`: native command-line tools (`tesseract`, `pdftoppm`).
 - `worker`: Mill's own Python reader worker (Python paths, model caches, GPU knobs, reader
-  settings); implicit Hugging Face tokens are always disabled.
+  settings); implicit Hugging Face tokens and library telemetry are always disabled.
 - `desktop`: a document viewer (display and session bus, none of Mill's Python or library paths).
 """
 
@@ -88,17 +88,24 @@ _PROFILES: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
     "desktop": (_BASE_KEYS | _DESKTOP_KEYS, _BASE_PREFIXES),
 }
 
+# ONNX Runtime (Marker, pymupdf4llm) posts events to Microsoft and Unstructured pings
+# its vendor by default; neither follows the Hugging Face offline flags.
+TELEMETRY_OFF = {
+    "HF_HUB_DISABLE_TELEMETRY": "1",
+    "ORT_DISABLE_TELEMETRY": "1",
+    "DO_NOT_TRACK": "1",
+}
+
 # `HF_HOME` reaches the worker, and with it any token saved by `hf auth login`;
 # huggingface_hub sends that token on every Hub request unless this is set.
 _FORCED: dict[str, dict[str, str]] = {
-    "worker": {"HF_HUB_DISABLE_IMPLICIT_TOKEN": "1"},
+    "worker": {"HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", **TELEMETRY_OFF},
 }
 
 OFFLINE_ENV = {
     "HF_HUB_OFFLINE": "1",
     "HF_DATASETS_OFFLINE": "1",
     "TRANSFORMERS_OFFLINE": "1",
-    "HF_HUB_DISABLE_TELEMETRY": "1",
 }
 
 
@@ -123,15 +130,17 @@ def child_env(
 
 
 def apply_offline_env(allow_external_calls: bool) -> None:
-    """Force Hugging Face offline and telemetry off in this process when external calls are off.
+    """Turn library telemetry off in this process, and Hugging Face offline when calls are off.
 
     `huggingface_hub` reads these flags once at import, so an already-imported
     module is switched too. Children inherit the flags.
     """
+    constants = sys.modules.get("huggingface_hub.constants")
+    os.environ.update(TELEMETRY_OFF)
+    if constants is not None:
+        constants.HF_HUB_DISABLE_TELEMETRY = True
     if allow_external_calls:
         return
     os.environ.update(OFFLINE_ENV)
-    constants = sys.modules.get("huggingface_hub.constants")
     if constants is not None:
         constants.HF_HUB_OFFLINE = True
-        constants.HF_HUB_DISABLE_TELEMETRY = True

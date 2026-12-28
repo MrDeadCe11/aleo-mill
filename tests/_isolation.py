@@ -35,6 +35,7 @@ MODEL_TEST_MODULES = frozenset({"test_readers_phase1"})
 COPY_TREES = ("src", "tests", "evals", "scripts")
 COPY_FILES = (
     "src/grain/packs/language/data/stopwords-iso.json",
+    "src/mill/models/pins.json",
     "evals/corrections/step4-source-labels.json",
     "evals/questions.jsonl",
     "evals/seed-title-checks.json",

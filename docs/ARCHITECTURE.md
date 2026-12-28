@@ -48,13 +48,14 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `grain/expand.py` | Query-time `resolve(..., expand=True)` section context, heading-bounded |
 | `grain/bbox.py` | On-demand `resolve()` page-local boxes from the active structure sidecar |
 | `grain/ingest.py` | Digester: walk corpus → **reader interface** → structure-aware chunk (window fallback) → manifest → batched embed → Layer-1 needles |
-| `grain/embeddings.py` | Local SentenceTransformer embedder (offline-first HF cache) |
+| `grain/embeddings.py` | Local SentenceTransformer embedder, loaded by path from the verified model store |
 | `grain/store.py` | `SpanStore` protocol + `LanceStore` (vectors, FTS, files manifest, meta stamp, needles) |
 | `grain/needles/` | Layer-1 extractors, Layer-2 discover, HITL overrides, apply, query matcher |
-| `grain/rerank.py` | Local CrossEncoder reranker |
-| `grain/procenv.py` | Allowlisted child-process environments (`tool`, `worker`, `desktop` profiles); one-way Hugging Face offline and telemetry switch |
+| `grain/rerank.py` | Local CrossEncoder reranker, loaded the same way |
+| `grain/procenv.py` | Allowlisted child-process environments (`tool`, `worker`, `desktop` profiles); one-way Hugging Face offline switch; library telemetry always off |
 | `grain/retrieve.py` | Hybrid retrieval: vector + FTS + needle lookup |
 | `mill/config.py` | Offline, non-exporting `.env` loader, `CONFIG_SPECS` registry, `save_env_values`, LLM endpoint policy and HTTP clients, optional `probe_chat` |
+| `mill/models/` | Pinned model components (`pins.json`), verified store, install, export/import. Stdlib only |
 | `mill/stamp.py` | `index_stamp_for` (re-embed gate) vs `stamp_for` (Run exhaust) |
 | `mill/runtime.py` | Long-lived `Mill` caching embeddings, reranker, store, needle YAML |
 | `mill/evidence.py` | Per-query `EvidenceStore`, filtering |

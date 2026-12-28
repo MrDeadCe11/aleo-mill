@@ -12,6 +12,7 @@ from grain.spans import normalize_source
 
 class UnstructuredReader(OptionalPdfReader):
     id = "unstructured"
+    unpinned_downloads = True
 
     def available(self) -> bool:
         return module_available("unstructured")

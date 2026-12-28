@@ -25,6 +25,7 @@ from grain.readers import (
     enabled_readers_for_path,
     list_readers,
     reader_state,
+    require_reader_models,
 )
 from grain.readers.codec import document_from_dict, document_to_dict
 from grain.readers.timed import ReaderTimeout, read_with_timeout, runs_in_worker
@@ -132,7 +133,10 @@ def document_from_bakeoff_shadows(
     source = normalize_source(source)
     path = Path(source)
     enabled = list(
-        enabled_readers_for_path(path, readers_raw=readers_raw, disable_raw=disable_raw)
+        enabled_readers_for_path(
+            path, readers_raw=readers_raw, disable_raw=disable_raw,
+            allow_external_calls=settings.allow_external_calls,
+        )
     )
     prefer_id = (prefer or "").strip().lower()
     page_pref_map = {
@@ -652,6 +656,8 @@ def _serve_existing_report(
     disable_raw: str,
     report_path: Path | None,
     llm: bool,
+    allow_external_calls: bool,
+    skipped: list[dict[str, str]],
 ) -> CompareResult | None:
     candidate = report_path if report_path is not None else latest_diff_report()
     if candidate is None or not candidate.is_file():
@@ -662,6 +668,11 @@ def _serve_existing_report(
     ):
         return None
     header = rows[0]
+    if (
+        header.get("allow_external_calls") != allow_external_calls
+        or header.get("skipped_readers") != skipped
+    ):
+        return None
     if llm and not header.get("llm_shortlist"):
         return None
     return CompareResult(
@@ -839,6 +850,27 @@ def compare_readers(
         disable_raw if disable_raw is not None else ",".join(settings.readers_disable)
     )
     pdfs = _pdf_paths(settings, paths)
+    if pdfs and not from_sidecars:
+        require_reader_models(
+            readers_raw, disable_raw, allow_external_calls=settings.allow_external_calls
+        )
+    # All paths here are PDFs. Use the same eligible readers for reuse, progress and execution.
+    enabled = enabled_readers_for_path(
+        "any.pdf", readers_raw=readers_raw, disable_raw=disable_raw,
+        allow_external_calls=settings.allow_external_calls,
+    )
+    allow, disabled = configured_allow_disable(readers_raw, disable_raw)
+    allow_set = set(allow) if allow is not None else None
+    skipped = []
+    for reader in list_readers():
+        if ".pdf" not in reader.extensions:
+            continue
+        state = reader_state(
+            reader, disabled=set(disabled), allow=allow_set,
+            allow_external_calls=settings.allow_external_calls,
+        )
+        if state != "active":
+            skipped.append({"reader_id": reader.id, "state": state})
     fingerprints = {
         normalize_source(path): file_fingerprint(path) for path in pdfs
     }
@@ -848,9 +880,6 @@ def compare_readers(
         for path in pdfs:
             source = normalize_source(path)
             sha256 = fingerprints[source][0]
-            enabled = enabled_readers_for_path(
-                path, readers_raw=readers_raw, disable_raw=disable_raw
-            )
             if not enabled or any(
                 not sidecar_is_current(
                     settings, reader.id, source, path, sha256=sha256
@@ -866,6 +895,8 @@ def compare_readers(
                 disable_raw=disable_raw,
                 report_path=report_path,
                 llm=llm,
+                allow_external_calls=settings.allow_external_calls,
+                skipped=skipped,
             )
             if served is not None:
                 served.structure_dir = structure_root(settings)
@@ -895,16 +926,6 @@ def compare_readers(
     out.parent.mkdir(parents=True, exist_ok=True)
     structure_root(settings).mkdir(parents=True, exist_ok=True)
 
-    allow, disabled = configured_allow_disable(readers_raw, disable_raw)
-    allow_set = set(allow) if allow is not None else None
-    skipped = []
-    for reader in list_readers():
-        if ".pdf" not in reader.extensions:
-            continue
-        state = reader_state(reader, disabled=set(disabled), allow=allow_set)
-        if state != "active":
-            skipped.append({"reader_id": reader.id, "state": state})
-
     header = {
         "kind": "report",
         "ts": datetime.now(timezone.utc).isoformat(),
@@ -931,24 +952,11 @@ def compare_readers(
     agreed_files = 0
     active_reader = None
     step = 0
-    total_steps = 0
-    for path in pdfs:
-        enabled_n = len(
-            enabled_readers_for_path(
-                path, readers_raw=readers_raw, disable_raw=disable_raw
-            )
-        )
-        total_steps += max(enabled_n, 1)
-    total_steps = max(total_steps, 1)
+    total_steps = max(len(pdfs) * max(len(enabled), 1), 1)
 
     with ExitStack() as cleanup:
         for index, path in enumerate(pdfs, 1):
             source = normalize_source(path)
-            enabled = list(
-                enabled_readers_for_path(
-                    path, readers_raw=readers_raw, disable_raw=disable_raw
-                )
-            )
             runs: list[ReaderRun] = []
             if from_sidecars:
                 reader_ids = [reader.id for reader in enabled]

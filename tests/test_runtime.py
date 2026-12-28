@@ -377,36 +377,68 @@ class RuntimeTests(unittest.TestCase):
 
 
 class OfflineModelLoadTests(unittest.TestCase):
-    """With external calls off, model loads never reach a download."""
+    """Models load from the verified store by path, never from a cache or a download."""
 
     def _loaders(self):
         from grain.embeddings import load_embedding_model
         from grain.rerank import load_reranker_model
 
         return (
-            ("grain.embeddings.SentenceTransformer", load_embedding_model),
-            ("grain.rerank.CrossEncoder", load_reranker_model),
+            ("sentence_transformers.SentenceTransformer", load_embedding_model),
+            ("sentence_transformers.CrossEncoder", load_reranker_model),
         )
 
-    def test_refresh_refused_without_download_call(self):
+    def _pinned(self):
+        return patch("grain.embeddings.model_path", return_value=Path("/store/model"))
+
+    def test_refresh_refused_whatever_the_setting(self):
         for target, load in self._loaders():
-            with self.subTest(target=target), patch(target) as model_cls:
-                with self.assertRaisesRegex(RuntimeError, "ALLOW_EXTERNAL_CALLS=false"):
-                    load("org/model", allow_download=False, refresh=True)
+            for allow in (False, True):
+                with (
+                    self.subTest(target=target, allow=allow),
+                    self._online_hub()[0],
+                    self._pinned(),
+                    patch(target) as model_cls,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "aleo-mill models install"):
+                        load("org/model", allow_external_calls=allow, refresh=True)
+                    model_cls.assert_not_called()
+
+    def test_missing_set_raises_whatever_the_setting(self):
+        from mill.config import DEFAULT_EMBEDDING_MODEL, DEFAULT_RERANKER_MODEL
+
+        names = (DEFAULT_EMBEDDING_MODEL, DEFAULT_RERANKER_MODEL)
+        with tempfile.TemporaryDirectory() as tmp:
+            for (target, load), name in zip(self._loaders(), names):
+                for allow in (False, True):
+                    with (
+                        self.subTest(target=target, allow=allow),
+                        self._online_hub()[0],
+                        patch("mill.models.default_store_root", return_value=Path(tmp) / "none"),
+                        patch(target) as model_cls,
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "aleo-mill models install"):
+                            load(name, allow_external_calls=allow, refresh=False)
+                        model_cls.assert_not_called()
+
+    def test_unpinned_model_is_refused(self):
+        for target, load in self._loaders():
+            with self.subTest(target=target), self._online_hub()[0], patch(target) as model_cls:
+                with self.assertRaisesRegex(RuntimeError, "not a pinned"):
+                    load("org/model", allow_external_calls=True, refresh=False)
                 model_cls.assert_not_called()
 
-    def test_cache_miss_offline_only_tries_local_files(self):
+    def test_loads_by_local_path_only(self):
         for target, load in self._loaders():
-            with self.subTest(target=target), patch(target, side_effect=OSError("miss")) as model_cls:
-                with self.assertRaisesRegex(RuntimeError, "not in the local Hugging Face cache"):
-                    load("org/model", allow_download=False, refresh=False)
-                model_cls.assert_called_once_with("org/model", local_files_only=True)
-
-    def test_allowed_refresh_downloads(self):
-        for target, load in self._loaders():
-            with self.subTest(target=target), patch(target) as model_cls:
-                load("org/model", allow_download=True, refresh=True)
-                model_cls.assert_called_once_with("org/model", local_files_only=False)
+            for allow in (False, True):
+                with (
+                    self.subTest(target=target, allow=allow),
+                    self._online_hub()[0],
+                    self._pinned(),
+                    patch(target) as model_cls,
+                ):
+                    load("org/model", allow_external_calls=allow, refresh=False)
+                    model_cls.assert_called_once_with("/store/model", local_files_only=True)
 
     def _online_hub(self):
         import os
@@ -431,8 +463,8 @@ class OfflineModelLoadTests(unittest.TestCase):
         for target, load in self._loaders():
             with self.subTest(target=target):
                 stack, hub_constants = self._online_hub()
-                with stack, patch(target):
-                    load("org/model", allow_download=False, refresh=False)
+                with stack, self._pinned(), patch(target):
+                    load("org/model", allow_external_calls=False, refresh=False)
                     self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
                     self.assertEqual(os.environ.get("HF_HUB_DISABLE_TELEMETRY"), "1")
                     self.assertTrue(hub_constants.is_offline_mode())
@@ -444,8 +476,8 @@ class OfflineModelLoadTests(unittest.TestCase):
         for target, load in self._loaders():
             with self.subTest(target=target):
                 stack, hub_constants = self._online_hub()
-                with stack, patch(target):
-                    load("org/model", allow_download=True, refresh=False)
+                with stack, self._pinned(), patch(target):
+                    load("org/model", allow_external_calls=True, refresh=False)
                     self.assertNotIn("HF_HUB_OFFLINE", os.environ)
                     self.assertFalse(hub_constants.is_offline_mode())
 
@@ -458,12 +490,12 @@ class OfflineModelLoadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             settings = replace(_settings(Path(tmp)), reranker_model="org/rerank")
         for build, target in (
-            (LocalEmbeddings, "grain.embeddings.SentenceTransformer"),
-            (LocalReranker, "grain.rerank.CrossEncoder"),
+            (LocalEmbeddings, "sentence_transformers.SentenceTransformer"),
+            (LocalReranker, "sentence_transformers.CrossEncoder"),
         ):
             with self.subTest(build=build.__name__):
                 stack, hub_constants = self._online_hub()
-                with stack, patch(target):
+                with stack, self._pinned(), patch(target):
                     build(settings)
                     self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
                     self.assertTrue(hub_constants.is_offline_mode())

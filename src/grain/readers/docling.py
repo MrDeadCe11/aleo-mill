@@ -18,6 +18,7 @@ from grain.spans import normalize_source
 
 class DoclingReader(OptionalPdfReader):
     id = "docling"
+    component = "docling"
 
     def __init__(self) -> None:
         self._converter: Any = None
@@ -25,6 +26,20 @@ class DoclingReader(OptionalPdfReader):
 
     def available(self) -> bool:
         return module_available("docling")
+
+    def models_path(self) -> Path:
+        """`DOCLING_ARTIFACTS_PATH` may relocate the pinned files, not replace them."""
+        from mill.models import check_library, get_component
+        from mill.models.store import verify_folder
+
+        component = get_component(self.component)
+        check_library(component)
+        override = reader_setting("DOCLING_ARTIFACTS_PATH").strip()
+        if not override:
+            return super().models_path()
+        root = Path(override).expanduser().absolute()
+        verify_folder(root, component.manifest)
+        return root
 
     def unload(self) -> None:
         self._converter = None
@@ -42,18 +57,17 @@ class DoclingReader(OptionalPdfReader):
             PdfFormatOption,
         )
 
-        artifacts = reader_setting("DOCLING_ARTIFACTS_PATH").strip()
-        key = (artifacts, True)
+        key = (reader_setting("DOCLING_ARTIFACTS_PATH").strip(), True)
         if self._converter is not None and self._converter_key == key:
             return self._converter
+        artifacts = self.models_path()
         pipeline = PdfPipelineOptions()
         pipeline.do_ocr = True
         try:
             pipeline.ocr_options = TesseractCliOcrOptions(lang=["eng"])
         except Exception:
             pipeline.ocr_options = TesseractCliOcrOptions()
-        if artifacts:
-            pipeline.artifacts_path = artifacts
+        pipeline.artifacts_path = artifacts
         self._converter = DocumentConverter(
             format_options={
                 InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from dataclasses import replace
@@ -40,8 +40,9 @@ from grain.readers.builtin.ocr import (
     tesseract_file as _tesseract_file,
 )
 from grain.readers.builtin.pypdf import page_image_count as _page_image_count
-from grain.readers.optional import OPTIONAL_PDF_READERS, release_memory
+from grain.readers.optional import OPTIONAL_PDF_READERS, OptionalPdfReader, offline, release_memory
 from mill.config import env_value, parse_pdf_reader_fallback, parse_reader_ids
+from mill.models import ModelError
 
 PDF_READER_PREFERENCE = (
     "docling",
@@ -147,7 +148,19 @@ def allow_for_reader(reader: DocumentReader, allow: set[str] | None) -> set[str]
     return allow
 
 
-def reader_state(reader: DocumentReader, *, disabled: set[str], allow: set[str] | None) -> str:
+def _blocked_offline(reader: DocumentReader, allow_external_calls: bool | None) -> bool:
+    return bool(getattr(reader, "unpinned_downloads", False)) and (
+        offline() if allow_external_calls is None else not allow_external_calls
+    )
+
+
+def reader_state(
+    reader: DocumentReader,
+    *,
+    disabled: set[str],
+    allow: set[str] | None,
+    allow_external_calls: bool | None = None,
+) -> str:
     if not reader.available():
         return "unavailable"
     if reader.id in disabled:
@@ -155,6 +168,8 @@ def reader_state(reader: DocumentReader, *, disabled: set[str], allow: set[str] 
     scoped = allow_for_reader(reader, allow)
     if scoped is not None and reader.id not in scoped:
         return "disabled"
+    if _blocked_offline(reader, allow_external_calls):
+        return "unavailable_offline"
     return "active"
 
 
@@ -179,6 +194,7 @@ def enabled_readers_for_path(
     *,
     readers_raw: str | None = None,
     disable_raw: str | None = None,
+    allow_external_calls: bool | None = None,
 ) -> tuple[DocumentReader, ...]:
     ext = Path(path).suffix.lower()
     allow, disabled = configured_allow_disable(readers_raw, disable_raw)
@@ -187,7 +203,9 @@ def enabled_readers_for_path(
     for reader in list_readers():
         if ext not in reader.extensions:
             continue
-        state = reader_state(reader, disabled=set(disabled), allow=allow_set)
+        state = reader_state(
+            reader, disabled=set(disabled), allow=allow_set, allow_external_calls=allow_external_calls
+        )
         if state != "active":
             continue
         matched.append(reader)
@@ -195,6 +213,55 @@ def enabled_readers_for_path(
         order = {name: i for i, name in enumerate(PDF_READER_PREFERENCE)}
         matched.sort(key=lambda r: order.get(r.id, 100))
     return tuple(matched)
+
+
+def _check_requested_readers(
+    allow: tuple[str, ...] | None,
+    disabled: frozenset[str],
+    overrides: set[str],
+    allow_external_calls: bool | None,
+    *,
+    has_active: bool,
+) -> None:
+    """Don't silently replace an explicitly requested reader with the fallback."""
+    for reader_id in sorted((set(allow or ()) - disabled) | overrides):
+        reader = _READERS.get(reader_id)
+        if not isinstance(reader, OptionalPdfReader):
+            continue
+        if _blocked_offline(reader, allow_external_calls):
+            if reader_id in overrides or not has_active:
+                raise ModelError(f"{reader_id} is unavailable with ALLOW_EXTERNAL_CALLS=false")
+            continue
+        if not reader.library_installed():
+            raise ModelError(
+                f"{reader_id} was explicitly selected but its Python package is missing. "
+                f"Install the '{reader_id}' extra or remove the selection."
+            )
+        if reader.component and not reader.available():
+            reader.models_path()
+
+
+def require_reader_models(
+    readers_raw: str,
+    disable_raw: str,
+    *,
+    named: Iterable[str] = (),
+    allow_external_calls: bool | None = None,
+) -> None:
+    """Verify active PDF models and any additional fallback or review dependencies."""
+    allow, disabled = configured_allow_disable(readers_raw, disable_raw)
+    enabled = enabled_readers_for_path(
+        "any.pdf", readers_raw=readers_raw, disable_raw=disable_raw,
+        allow_external_calls=allow_external_calls,
+    )
+    overrides = {name.strip().lower() for name in named if name}
+    _check_requested_readers(
+        allow, disabled, overrides, allow_external_calls, has_active=bool(enabled)
+    )
+    for reader_id in sorted({reader.id for reader in enabled} | overrides):
+        reader = _READERS.get(reader_id)
+        if isinstance(reader, OptionalPdfReader) and reader.component:
+            reader.models_path()
 
 
 def reader_for_path(path: Path | str) -> DocumentReader:
@@ -259,9 +326,12 @@ def read_mill_document(
     """
     path = Path(path)
     enabled = list(
-        enabled_readers_for_path(path, readers_raw=readers_raw, disable_raw=disable_raw)
+        enabled_readers_for_path(
+            path, readers_raw=readers_raw, disable_raw=disable_raw,
+            allow_external_calls=allow_external_calls,
+        )
     )
-    _allow, disabled = configured_allow_disable(readers_raw, disable_raw)
+    allow, disabled = configured_allow_disable(readers_raw, disable_raw)
     if fallback is None:
         fallback_id = parse_pdf_reader_fallback(env_value("PDF_READER_FALLBACK"))
     else:
@@ -286,6 +356,13 @@ def read_mill_document(
         and fallback_id not in disabled
         and fallback_id not in {r.id for r in enabled}
     )
+    if path.suffix.lower() == ".pdf":
+        overrides = {prefer_id, *page_pref_map.values()}
+        if can_fallback:
+            overrides.add(fallback_id)
+        _check_requested_readers(
+            allow, disabled, overrides, allow_external_calls, has_active=bool(enabled)
+        )
     if not enabled and prefer_reader is None and not can_fallback:
         raise RuntimeError(f"no available reader for {path}")
 
@@ -471,6 +548,7 @@ __all__ = [
     "reader_for_path",
     "reader_state",
     "register_reader",
+    "require_reader_models",
     "unload_readers",
     "unregister_reader",
     "_ocr_page",
