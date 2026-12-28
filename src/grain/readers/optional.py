@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import gc
 import importlib.util
-import os
 from pathlib import Path
 import sys
 
@@ -44,10 +43,9 @@ def offline() -> bool:
 
 def enforce_offline_env() -> None:
     """Fail closed on hub downloads when external calls are disabled."""
-    if not offline():
-        return
-    os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    from grain.procenv import apply_offline_env
+
+    apply_offline_env(not offline())
 
 
 class OptionalPdfReader:
@@ -56,6 +54,9 @@ class OptionalPdfReader:
     id: str
     extensions = frozenset({".pdf"})
     locator_type = "page"
+    # Third-party code launches its own subprocesses (Docling runs Tesseract) without
+    # an explicit environment, so it always runs in the allowlisted reader worker.
+    isolated = True
 
     def available(self) -> bool:
         raise NotImplementedError

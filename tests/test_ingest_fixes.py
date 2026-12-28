@@ -505,6 +505,41 @@ class IngestFixTests(unittest.TestCase):
             self.assertNotEqual(pid, os.getpid())
             self.assertNotIn(pid, [child.pid for child in multiprocessing.active_children()])
 
+    def test_ingest_passes_allow_external_calls_to_reader(self):
+        reader = _SlowPdf()
+        register_reader(reader)
+        self.addCleanup(unregister_reader, reader.id)
+        calls: list[tuple[float, object]] = []
+
+        def fake(stub, path, timeout_s, *, allow_external_calls=None):
+            calls.append((timeout_s, allow_external_calls))
+            return MillDocument(
+                source=str(path),
+                reader_id=stub.id,
+                locator_type="page",
+                items=(MillItem(kind="paragraph", text="Lockout procedure.", locator=1),),
+            )
+
+        for allow in (False, True):
+            with self.subTest(allow=allow), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                settings = _settings(
+                    root,
+                    readers=(reader.id,),
+                    pdf_reader_fallback="",
+                    reader_timeout_s=5,
+                    allow_external_calls=allow,
+                )
+                settings.raw_docs_dir.mkdir(parents=True)
+                settings.lance_dir.mkdir(parents=True)
+                (settings.raw_docs_dir / "doc.pdf").write_bytes(b"%PDF-1.4\n")
+                calls.clear()
+                with patch("grain.readers.timed.read_with_timeout", side_effect=fake):
+                    Ingestor(
+                        settings, embeddings=_FakeEmbeddings(), store=open_store(settings)
+                    ).run()
+                self.assertEqual(calls, [(5, allow)])
+
 
 if __name__ == "__main__":
     unittest.main()

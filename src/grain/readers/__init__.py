@@ -238,8 +238,12 @@ def read_mill_document(
     on_reader: Callable[[str], None] | None = None,
     keep_loaded: bool = False,
     timeout_s: float = 0,
+    allow_external_calls: bool | None = None,
 ) -> MillDocument:
     """Read through DocumentReader modules.
+
+    `allow_external_calls` is the caller's `ALLOW_EXTERNAL_CALLS` setting; None uses
+    the shell and `.env` value. When off, every reader runs with Hugging Face offline.
 
     PDFs: run enabled modules in preference order and stop at the first
     non-empty success. When a human `prefer` override is supplied, run it first
@@ -310,20 +314,19 @@ def read_mill_document(
                 _LOADED_READER_ID = None
         if on_reader is not None:
             on_reader(reader.id)
-        try:
-            if timeout_s > 0:
-                from grain.readers.timed import read_with_timeout
+        from grain.readers.timed import read_with_timeout, runs_in_worker
 
-                doc = read_with_timeout(reader, path, timeout_s)
-            else:
-                doc = reader.read(path)
+        try:
+            doc = read_with_timeout(
+                reader, path, timeout_s, allow_external_calls=allow_external_calls
+            )
         except Exception as exc:
             errors.append(f"{reader.id}: {exc}")
             print(f"reader {reader.id} failed {path.name}: {exc}")
             _unload_reader(reader)
             return None
         docs_by_reader[reader.id] = doc
-        if keep_loaded and timeout_s <= 0:
+        if keep_loaded and not runs_in_worker(reader, timeout_s):
             _LOADED_READER_ID = reader.id
         else:
             _unload_reader(reader)

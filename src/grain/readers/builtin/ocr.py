@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from grain.procenv import child_env
+
 
 def tesseract_available() -> bool:
     return shutil.which("tesseract") is not None
@@ -22,6 +24,7 @@ def tesseract_file(path: Path) -> str:
         check=True,
         capture_output=True,
         text=True,
+        env=child_env(),
     )
     return result.stdout
 
@@ -45,6 +48,7 @@ def ocr_pdf_page(path: Path, page_number: int) -> str:
             ],
             check=True,
             capture_output=True,
+            env=child_env(),
         )
         images = sorted(Path(tmp).glob("page*.png"))
         if not images:

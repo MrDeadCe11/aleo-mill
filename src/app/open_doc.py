@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 from grain.hygiene import resolve_under_root
+from grain.procenv import child_env
 
 
 def corpus_doc_path(path: str | Path, raw_docs_dir: Path) -> Path:
@@ -62,6 +63,7 @@ def open_corpus_doc(
     resolved = corpus_doc_path(path, raw_docs_dir)
     subprocess.Popen(
         open_command(resolved, page),
+        env=child_env("desktop"),
         start_new_session=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

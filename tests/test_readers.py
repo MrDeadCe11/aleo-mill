@@ -77,6 +77,29 @@ class ReaderSettingTests(unittest.TestCase):
         self.assertEqual(disabled, frozenset({"marker"}))
 
 
+class OcrEnvTests(unittest.TestCase):
+    def test_ocr_tools_run_without_parent_secrets(self):
+        from grain.readers.builtin import ocr
+
+        shell = {"OPENAI_API_KEY": "sk-synthetic", "HF_TOKEN": "hf_synthetic"}
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "page.png"
+            image.write_bytes(b"png")
+            with (
+                patch.dict(os.environ, shell),
+                patch.object(ocr.subprocess, "run") as run,
+            ):
+                run.return_value.stdout = "text"
+                self.assertEqual(ocr.tesseract_file(image), "text")
+                ocr.ocr_pdf_page(Path(tmp) / "doc.pdf", 1)
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            env = call.kwargs["env"]
+            self.assertNotIn("OPENAI_API_KEY", env)
+            self.assertNotIn("HF_TOKEN", env)
+            self.assertIn("PATH", env)
+
+
 class ReaderTests(unittest.TestCase):
     def test_text_and_markdown(self):
         with tempfile.TemporaryDirectory() as tmp:

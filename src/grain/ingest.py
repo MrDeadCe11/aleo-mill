@@ -1171,6 +1171,7 @@ class Ingestor:
                             on_reader=_on_reader,
                             keep_loaded=True,
                             timeout_s=self.settings.reader_timeout_s,
+                            allow_external_calls=self.settings.allow_external_calls,
                         )
                     pages = mill_document_to_pages(doc)
                     reader_id = doc.reader_id

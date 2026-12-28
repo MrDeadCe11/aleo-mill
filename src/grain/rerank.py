@@ -2,20 +2,11 @@
 
 from __future__ import annotations
 
-import os
-
 from sentence_transformers import CrossEncoder
 
+from grain.embeddings import cache_miss, refresh_refused
+from grain.procenv import apply_offline_env
 from mill.config import Settings
-
-
-def _hub_offline(offline: bool) -> None:
-    if offline:
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        os.environ["TRANSFORMERS_OFFLINE"] = "1"
-        return
-    os.environ.pop("HF_HUB_OFFLINE", None)
-    os.environ.pop("TRANSFORMERS_OFFLINE", None)
 
 
 def load_reranker_model(
@@ -24,22 +15,21 @@ def load_reranker_model(
     allow_download: bool,
     refresh: bool,
 ) -> CrossEncoder:
-    """Load `name` from the local HF cache. Download only on miss or refresh."""
+    """Load `name` from the local HF cache. Download only on miss or refresh.
+
+    With `allow_download` off, nothing is downloaded: Hugging Face is forced offline,
+    and refresh and a cache miss both raise.
+    """
+    apply_offline_env(allow_download)
+    if refresh and not allow_download:
+        raise refresh_refused(name)
     if not refresh:
-        _hub_offline(True)
         try:
             return CrossEncoder(name, local_files_only=True)
         except OSError:
             if not allow_download:
-                raise RuntimeError(
-                    f"{name} is not in the local Hugging Face cache. "
-                    "Set ALLOW_EXTERNAL_CALLS=true and load it once, "
-                    "or set EMBEDDING_REFRESH=true to download it now."
-                ) from None
-    _hub_offline(False)
-    model = CrossEncoder(name, local_files_only=False)
-    _hub_offline(True)
-    return model
+                raise cache_miss(name) from None
+    return CrossEncoder(name, local_files_only=False)
 
 
 class LocalReranker:

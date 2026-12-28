@@ -52,6 +52,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `grain/store.py` | `SpanStore` protocol + `LanceStore` (vectors, FTS, files manifest, meta stamp, needles) |
 | `grain/needles/` | Layer-1 extractors, Layer-2 discover, HITL overrides, apply, query matcher |
 | `grain/rerank.py` | Local CrossEncoder reranker |
+| `grain/procenv.py` | Allowlisted child-process environments (`tool`, `worker`, `desktop` profiles); one-way Hugging Face offline and telemetry switch |
 | `grain/retrieve.py` | Hybrid retrieval: vector + FTS + needle lookup |
 | `mill/config.py` | Offline, non-exporting `.env` loader, `CONFIG_SPECS` registry, `save_env_values`, LLM endpoint policy and HTTP clients, optional `probe_chat` |
 | `mill/stamp.py` | `index_stamp_for` (re-embed gate) vs `stamp_for` (Run exhaust) |

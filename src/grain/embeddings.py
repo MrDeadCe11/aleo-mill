@@ -5,40 +5,43 @@ check (docs/PLAN.md step 3): `uv run python -m grain.embeddings`.
 """
 from __future__ import annotations
 
-import os
-
 import numpy as np
 from sentence_transformers import SentenceTransformer
 
+from grain.procenv import apply_offline_env
 from mill.config import Settings, load_settings
 
 
-def _hub_offline(offline: bool) -> None:
-    if offline:
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        os.environ["TRANSFORMERS_OFFLINE"] = "1"
-        return
-    os.environ.pop("HF_HUB_OFFLINE", None)
-    os.environ.pop("TRANSFORMERS_OFFLINE", None)
+def refresh_refused(name: str) -> RuntimeError:
+    return RuntimeError(
+        f"EMBEDDING_REFRESH=true would download {name}, but ALLOW_EXTERNAL_CALLS=false. "
+        "Allow external calls or turn refresh off."
+    )
+
+
+def cache_miss(name: str) -> RuntimeError:
+    return RuntimeError(
+        f"{name} is not in the local Hugging Face cache and ALLOW_EXTERNAL_CALLS=false. "
+        "Set ALLOW_EXTERNAL_CALLS=true and load it once to download it."
+    )
 
 
 def load_embedding_model(name: str, *, allow_download: bool, refresh: bool) -> SentenceTransformer:
-    """Load `name` from the Hugging Face cache. Download only on a miss, or when `refresh` is set."""
+    """Load `name` from the Hugging Face cache. Download only on a miss, or when `refresh` is set.
+
+    With `allow_download` off, nothing is downloaded: Hugging Face is forced offline,
+    and refresh and a cache miss both raise.
+    """
+    apply_offline_env(allow_download)
+    if refresh and not allow_download:
+        raise refresh_refused(name)
     if not refresh:
-        _hub_offline(True)
         try:
             return SentenceTransformer(name, local_files_only=True)
         except OSError:
             if not allow_download:
-                raise RuntimeError(
-                    f"{name} is not in the local Hugging Face cache. "
-                    "Set ALLOW_EXTERNAL_CALLS=true and load it once, "
-                    "or set EMBEDDING_REFRESH=true to download it now."
-                ) from None
-    _hub_offline(False)
-    model = SentenceTransformer(name, local_files_only=False)
-    _hub_offline(True)
-    return model
+                raise cache_miss(name) from None
+    return SentenceTransformer(name, local_files_only=False)
 
 
 class LocalEmbeddings:

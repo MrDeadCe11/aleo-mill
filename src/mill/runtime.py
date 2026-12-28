@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from openai import OpenAI
 
 from grain.embeddings import LocalEmbeddings
+from grain.procenv import apply_offline_env
 from grain.needles import (
     NeedleOverrides,
     apply_needles,
@@ -82,6 +83,7 @@ class Mill:
 
         self._settings = settings
         activate(settings.language_packs, settings.context_packs)
+        apply_offline_env(settings.allow_external_calls)
         self._embeddings: LocalEmbeddings | None = None
         self._reranker: LocalReranker | None = None
         self._store: SpanStore | None = None
@@ -117,6 +119,7 @@ class Mill:
                 self._chat_config = None
         self._settings = incoming
         activate(incoming.language_packs, incoming.context_packs)
+        apply_offline_env(incoming.allow_external_calls)
         self._profile_resolved = False
 
     @property

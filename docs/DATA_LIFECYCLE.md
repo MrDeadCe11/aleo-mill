@@ -173,17 +173,24 @@ All four tables are opened by `LanceStore` in `src/grain/store.py`. Permissions 
 
 ### Reader scratch directories
 
-- **`mill-reader-*`** in `TMPDIR` (`src/grain/readers/timed.py`), only when `READER_TIMEOUT_S > 0`. The spawned reader worker points its own `TMPDIR` there, so library scratch lands inside. Holds `result.json` with the **full extracted document**. Mode `0700`. Removed on success, error and timeout (the worker group is killed first); left behind if the parent process is killed.
+- **`mill-reader-*`** in `TMPDIR` (`src/grain/readers/timed.py`), for every optional-reader read and for any read when `READER_TIMEOUT_S > 0`. The reader worker is a fresh interpreter started with `TMPDIR` pointing there, so library scratch lands inside. Holds `request.pickle` (reader and source path), `boot.json` (parent `sys.path` and, when the request references `__main__`, that script's path), and `result.json` with the **full extracted document**. Mode `0700`. Removed on success, error and timeout (the worker's process group is killed first in every case); left behind if the parent process is killed.
 - **Built-in OCR** (`src/grain/readers/builtin/ocr.py`): a `TemporaryDirectory` (`0700` on POSIX) of 200-dpi page PNGs from `pdftoppm`. Content. Removed on exit, left behind on kill.
 - **MinerU** legacy path: `mill-mineru-*` `TemporaryDirectory` (`0700` on POSIX) for `magic_pdf` output. Whether MinerU writes elsewhere (for example `MINERU_IMAGE_DIR`) is library behavior.
-- **Docling, Marker, Unstructured, pymupdf4llm:** Mill passes no scratch directory; their files go to the inherited `TMPDIR`.
+- **Docling, Marker, Unstructured, pymupdf4llm:** Mill passes no scratch directory; their files go to the worker's `TMPDIR`, the `mill-reader-*` directory above.
 - Phase 2 moves reader scratch to an owner-only corpus `tmp/`.
+
+### Child processes
+
+- The reader worker, `tesseract`/`pdftoppm`, and the document viewer start with an allowlisted environment (`src/grain/procenv.py`). Every profile gets the process basics, locale and `XDG_*`. `tesseract`/`pdftoppm` add `TESSDATA_PREFIX`, `OMP_*` and `LD_LIBRARY_PATH`. The reader worker adds Python paths, model cache paths, the TLS trust store, GPU/thread knobs and reader settings, and always sets `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` so a token saved under `HF_HOME` is never sent. The viewer adds only the display and session-bus variables, none of Mill's Python, library or model paths. API keys, tokens, cloud credentials and proxy variables stay in the parent.
+- Optional readers (Docling, Marker, MinerU, Unstructured, pymupdf4llm) always run in the reader worker, with or without a deadline, because they launch their own subprocesses (Docling runs Tesseract) without an explicit environment. Each read loads the reader's models afresh in a new worker. Built-in readers run in-process unless `READER_TIMEOUT_S > 0`.
+- The reader worker gets the caller's effective `ALLOW_EXTERNAL_CALLS` (including session overrides) in both directions; when off, it also gets the Hugging Face offline flags. Mill, the model loaders and in-process reads switch the running process offline and turn Hugging Face telemetry off.
+- After every read, successful or not, the worker's process group is killed before the worker is reaped, so anything a reader launched and left running is stopped.
 
 ### Third-party model caches
 
-- **Hugging Face** (`~/.cache/huggingface` by default; `HF_HOME`, `HF_HUB_CACHE`): embedding model (`src/grain/embeddings.py`) and reranker (`src/grain/rerank.py`). Mill sets no cache path. Downloads happen with `EMBEDDING_REFRESH=true`, or on a cache miss while `ALLOW_EXTERNAL_CALLS=true`, which is the default. The download path removes `HF_HUB_OFFLINE`/`TRANSFORMERS_OFFLINE` even if the user set them, then sets both after loading. Phase 1B enforces offline loading.
-- **Docling:** loads from `DOCLING_ARTIFACTS_PATH` when set, otherwise through its own Hugging Face lookups.
-- **Marker, MinerU:** their own model caches and downloaders; whether they honor the offline flags is not visible from Mill's code. `src/grain/readers/optional.py` sets the HF offline flags only when `ALLOW_EXTERNAL_CALLS` is off in the environment.
+- **Hugging Face** (`~/.cache/huggingface` by default; `HF_HOME`, `HF_HUB_CACHE`): embedding model (`src/grain/embeddings.py`) and reranker (`src/grain/rerank.py`). Mill sets no cache path. Downloads happen only while `ALLOW_EXTERNAL_CALLS=true`, which is the default: with `EMBEDDING_REFRESH=true`, or on a cache miss. With `ALLOW_EXTERNAL_CALLS=false`, refresh and a cache miss raise before any download call, and Mill forces `HF_HUB_OFFLINE`, `HF_DATASETS_OFFLINE`, `TRANSFORMERS_OFFLINE` and `HF_HUB_DISABLE_TELEMETRY` for the rest of the process, including an already-imported `huggingface_hub`. Mill never clears offline flags the user set.
+- **Docling:** loads from `DOCLING_ARTIFACTS_PATH` when set, otherwise through its own Hugging Face lookups, which the offline flags block when external calls are off.
+- **Marker, MinerU:** their own model caches and downloaders; whether they honor the Hugging Face offline flags is library behavior. Their worker gets the flags when `ALLOW_EXTERNAL_CALLS` is off.
 - **Tesseract:** system package; no downloads.
 - **Sensitivity:** Public weights. Never pruned by Mill; unaffected by document removal or archive clear.
 

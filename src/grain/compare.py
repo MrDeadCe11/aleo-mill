@@ -27,7 +27,7 @@ from grain.readers import (
     reader_state,
 )
 from grain.readers.codec import document_from_dict, document_to_dict
-from grain.readers.timed import ReaderTimeout, read_with_timeout
+from grain.readers.timed import ReaderTimeout, read_with_timeout, runs_in_worker
 from grain.spans import normalize_source
 from grain.structure import atomic_write_text, source_digest, structure_root as _structure_root
 from mill.config import Settings
@@ -992,7 +992,7 @@ def compare_readers(
                         runs.append(run)
                         rows.append(_metrics_row(source, run))
                         continue
-                    if timeout_s <= 0 and active_reader is not reader:
+                    if not runs_in_worker(reader, timeout_s) and active_reader is not reader:
                         cleanup.close()
                         cleanup.callback(_unload, reader)
                         active_reader = reader
@@ -1007,7 +1007,12 @@ def compare_readers(
                     started = time.perf_counter()
                     run = ReaderRun(reader_id=reader.id, state="active")
                     try:
-                        doc = read_with_timeout(reader, path, timeout_s)
+                        doc = read_with_timeout(
+                            reader,
+                            path,
+                            timeout_s,
+                            allow_external_calls=settings.allow_external_calls,
+                        )
                         run.doc = doc
                         dest = sidecar_path(settings, reader.id, source)
                         _write_shadow_sidecar(

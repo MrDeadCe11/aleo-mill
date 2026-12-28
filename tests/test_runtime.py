@@ -376,5 +376,119 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(mill.settings, incoming)
 
 
+class OfflineModelLoadTests(unittest.TestCase):
+    """With external calls off, model loads never reach a download."""
+
+    def _loaders(self):
+        from grain.embeddings import load_embedding_model
+        from grain.rerank import load_reranker_model
+
+        return (
+            ("grain.embeddings.SentenceTransformer", load_embedding_model),
+            ("grain.rerank.CrossEncoder", load_reranker_model),
+        )
+
+    def test_refresh_refused_without_download_call(self):
+        for target, load in self._loaders():
+            with self.subTest(target=target), patch(target) as model_cls:
+                with self.assertRaisesRegex(RuntimeError, "ALLOW_EXTERNAL_CALLS=false"):
+                    load("org/model", allow_download=False, refresh=True)
+                model_cls.assert_not_called()
+
+    def test_cache_miss_offline_only_tries_local_files(self):
+        for target, load in self._loaders():
+            with self.subTest(target=target), patch(target, side_effect=OSError("miss")) as model_cls:
+                with self.assertRaisesRegex(RuntimeError, "not in the local Hugging Face cache"):
+                    load("org/model", allow_download=False, refresh=False)
+                model_cls.assert_called_once_with("org/model", local_files_only=True)
+
+    def test_allowed_refresh_downloads(self):
+        for target, load in self._loaders():
+            with self.subTest(target=target), patch(target) as model_cls:
+                load("org/model", allow_download=True, refresh=True)
+                model_cls.assert_called_once_with("org/model", local_files_only=False)
+
+    def _online_hub(self):
+        import os
+        from contextlib import ExitStack
+
+        import huggingface_hub.constants as hub_constants
+
+        cleared = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.endswith("_OFFLINE") and k != "HF_HUB_DISABLE_TELEMETRY"
+        }
+        stack = ExitStack()
+        stack.enter_context(patch.dict(os.environ, cleared, clear=True))
+        stack.enter_context(patch.object(hub_constants, "HF_HUB_OFFLINE", False))
+        stack.enter_context(patch.object(hub_constants, "HF_HUB_DISABLE_TELEMETRY", False))
+        return stack, hub_constants
+
+    def test_loaders_force_offline_and_telemetry_off_when_downloads_disallowed(self):
+        import os
+
+        for target, load in self._loaders():
+            with self.subTest(target=target):
+                stack, hub_constants = self._online_hub()
+                with stack, patch(target):
+                    load("org/model", allow_download=False, refresh=False)
+                    self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
+                    self.assertEqual(os.environ.get("HF_HUB_DISABLE_TELEMETRY"), "1")
+                    self.assertTrue(hub_constants.is_offline_mode())
+                    self.assertTrue(hub_constants.HF_HUB_DISABLE_TELEMETRY)
+
+    def test_loaders_leave_hub_online_when_downloads_allowed(self):
+        import os
+
+        for target, load in self._loaders():
+            with self.subTest(target=target):
+                stack, hub_constants = self._online_hub()
+                with stack, patch(target):
+                    load("org/model", allow_download=True, refresh=False)
+                    self.assertNotIn("HF_HUB_OFFLINE", os.environ)
+                    self.assertFalse(hub_constants.is_offline_mode())
+
+    def test_local_models_force_offline_env_when_calls_disabled(self):
+        import os
+
+        from grain.embeddings import LocalEmbeddings
+        from grain.rerank import LocalReranker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(_settings(Path(tmp)), reranker_model="org/rerank")
+        for build, target in (
+            (LocalEmbeddings, "grain.embeddings.SentenceTransformer"),
+            (LocalReranker, "grain.rerank.CrossEncoder"),
+        ):
+            with self.subTest(build=build.__name__):
+                stack, hub_constants = self._online_hub()
+                with stack, patch(target):
+                    build(settings)
+                    self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
+                    self.assertTrue(hub_constants.is_offline_mode())
+                    self.assertTrue(hub_constants.HF_HUB_DISABLE_TELEMETRY)
+
+    def test_mill_forces_offline_on_construct_and_apply_settings(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            offline = _settings(Path(tmp))
+            online = replace(offline, allow_external_calls=True)
+            stack, hub_constants = self._online_hub()
+            with stack:
+                Mill(offline)
+                self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
+                self.assertTrue(hub_constants.is_offline_mode())
+            stack, hub_constants = self._online_hub()
+            with stack:
+                mill = Mill(online)
+                self.assertNotIn("HF_HUB_OFFLINE", os.environ)
+                self.assertFalse(hub_constants.is_offline_mode())
+                mill.apply_settings(offline)
+                self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
+                self.assertTrue(hub_constants.is_offline_mode())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -141,6 +141,31 @@ class ComparePhase2Tests(unittest.TestCase):
         self.assertEqual(result.rows[0]["timeout_s"], 8)
         self.assertIn("timeout", flagged_rows(result.rows)[0]["reasons"])
 
+    def test_compare_passes_allow_external_calls_to_reader(self):
+        reader = _StubPdf("cmp-offline", "Shared procedure.")
+        register_reader(reader)
+        self.addCleanup(unregister_reader, reader.id)
+        calls: list[tuple[float, object]] = []
+
+        def fake(stub, path, timeout_s, *, allow_external_calls=None):
+            calls.append((timeout_s, allow_external_calls))
+            return stub.read(path)
+
+        for allow in (False, True):
+            with self.subTest(allow=allow), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                settings = replace(
+                    _settings(root), reader_timeout_s=5, allow_external_calls=allow
+                )
+                settings.raw_docs_dir.mkdir()
+                (settings.raw_docs_dir / "test.pdf").write_bytes(b"%PDF-1.4 stub")
+                calls.clear()
+                with patch("grain.compare.read_with_timeout", side_effect=fake):
+                    compare_readers(
+                        settings, readers_raw=reader.id, report_path=root / "diff.jsonl"
+                    )
+                self.assertEqual(calls, [(5, allow)])
+
     def test_disagreeing_stubs_flag_file_and_page(self):
         left = _StubPdf("cmp-a", "Alpha text " * 40, kind="heading")
         right = _StubPdf("cmp-b", "Beta", kind="paragraph")

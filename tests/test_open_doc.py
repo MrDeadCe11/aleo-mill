@@ -68,6 +68,31 @@ class OpenDocTests(unittest.TestCase):
             argv = popen.call_args.args[0]
             self.assertEqual(argv[-1], str(doc.resolve()))
 
+    def test_viewer_gets_display_env_without_secrets(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "raw"
+            root.mkdir()
+            doc = root / "note.txt"
+            doc.write_text("lockout", encoding="utf-8")
+            shell = {
+                "OPENAI_API_KEY": "sk-synthetic",
+                "HF_TOKEN": "hf_synthetic",
+                "DISPLAY": ":0",
+                "WAYLAND_DISPLAY": "wayland-1",
+            }
+            with (
+                patch.dict(os.environ, shell),
+                patch("app.open_doc.subprocess.Popen") as popen,
+            ):
+                open_corpus_doc(doc, root)
+        env = popen.call_args.kwargs["env"]
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("HF_TOKEN", env)
+        self.assertEqual(env["DISPLAY"], ":0")
+        self.assertEqual(env["WAYLAND_DISPLAY"], "wayland-1")
+
     def test_osc8_wraps_label(self) -> None:
         linked = osc8_link("osha.pdf p.2", "file:///tmp/osha.pdf#page=2")
         self.assertIn("osha.pdf p.2", linked)
