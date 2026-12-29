@@ -41,9 +41,11 @@ from grain.store.spans import (
     lance_rows_for_ids,
     lance_rows_where,
     lance_select_columns,
+    lance_source_keys,
     lance_vector_rows,
     span_schema,
 )
+from grain.store.needles import sqlite_needle_source_keys
 from grain.store.sqlite import (
     STATE_USER_VERSION,
     SchemaError,
@@ -514,6 +516,17 @@ def _root_available(path: Path) -> Path:
     return resolved
 
 
+def root_identity(path: Path) -> tuple[int, int] | None:
+    """Return `(st_dev, st_ino)` for a live root, or None when it cannot be statted."""
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return None
+    if not Path(path).is_dir():
+        return None
+    return int(stat.st_dev), int(stat.st_ino)
+
+
 def _read_roots(con: sqlite3.Connection) -> dict[str, Path]:
     rows = con.execute("SELECT root_id, path FROM corpus_roots").fetchall()
     roots: dict[str, Path] = {}
@@ -590,6 +603,7 @@ def _verify_binding(
     *,
     allow_drift: bool = False,
     staging: Path | None = None,
+    require_roots: bool = True,
 ) -> dict[str, Path]:
     version = user_version(con)
     if version != STATE_USER_VERSION:
@@ -614,8 +628,19 @@ def _verify_binding(
     for root_id, stored in roots.items():
         if root_id not in configured:
             raise CorpusError("indexed corpus root is not configured")
-        stored_resolved = _root_available(stored)
-        configured_resolved = _root_available(configured[root_id])
+        stored_path = Path(stored)
+        configured_path = Path(configured[root_id])
+        if require_roots:
+            stored_resolved = _root_available(stored_path)
+            configured_resolved = _root_available(configured_path)
+            if stored_resolved != configured_resolved:
+                raise CorpusError("corpus root does not match")
+            continue
+        try:
+            stored_resolved = stored_path.resolve(strict=False)
+            configured_resolved = configured_path.resolve(strict=False)
+        except OSError as exc:
+            raise CorpusError("corpus root does not match") from exc
         if stored_resolved != configured_resolved:
             raise CorpusError("corpus root does not match")
     dim_i = int(dim)
@@ -787,7 +812,9 @@ def open_store_for_write(settings: Settings, *, rebuild: bool = False) -> Corpus
     return open_corpus_store(settings, rebuild=rebuild)
 
 
-def open_corpus_store(settings: Settings, *, rebuild: bool = False) -> CorpusStore:
+def open_corpus_store(
+    settings: Settings, *, rebuild: bool = False, require_roots: bool = True
+) -> CorpusStore:
     corpus_id = resolve_corpus_id(settings)
     try:
         con = open_state_db_existing(
@@ -797,8 +824,12 @@ def open_corpus_store(settings: Settings, *, rebuild: bool = False) -> CorpusSto
     except (SchemaError, sqlite3.Error) as exc:
         raise CorpusError("corpus schema version is unsupported") from exc
     try:
-        roots = _verify_binding(settings, corpus_id, con, allow_drift=rebuild)
-        return CorpusStore(settings, corpus_id, con, roots)
+        roots = _verify_binding(
+            settings, corpus_id, con, allow_drift=rebuild, require_roots=require_roots
+        )
+        return CorpusStore(
+            settings, corpus_id, con, roots, require_roots=require_roots
+        )
     except Exception:
         con.close()
         raise
@@ -845,6 +876,7 @@ class CorpusStore:
         corpus_id: str,
         con: sqlite3.Connection,
         roots: dict[str, Path],
+        require_roots: bool = True,
     ) -> None:
         self.settings = settings
         self.corpus_id = corpus_id
@@ -852,6 +884,12 @@ class CorpusStore:
         self.table_name = "spans"
         self._con = con
         self._roots = roots
+        self._require_roots = require_roots
+        self._root_identities = {
+            root_id: identity
+            for root_id, path in roots.items()
+            if (identity := root_identity(path)) is not None
+        }
         self._staging: Path | None = None
         self._allow_drift = False
         self._lock = threading.RLock()
@@ -881,6 +919,7 @@ class CorpusStore:
         roots = _verify_binding(
             settings, self.corpus_id, self._con,
             allow_drift=allow_drift, staging=self._staging,
+            require_roots=self._require_roots,
         )
         revision = self._read_revision()
         path = self._staging or _published_path(settings, self.corpus_id, self._con)
@@ -899,6 +938,11 @@ class CorpusStore:
             allow_drift=self._staging is not None and self._allow_drift,
         )
 
+    def _ensure_writable(self) -> None:
+        if not self._require_roots:
+            raise CorpusError("corpus handle is read-only")
+        self._revalidate()
+
     def close(self) -> None:
         self._con.close()
         self._table = self._db = None
@@ -909,6 +953,8 @@ class CorpusStore:
         with self._lock:
             original = self.settings
             live = spans_lance_dir(settings.lance_dir, self.corpus_id)
+            if not self._require_roots:
+                raise CorpusError("corpus handle is read-only")
             self._con.execute("BEGIN IMMEDIATE")
             try:
                 self._bind(settings, allow_drift=rebuild)
@@ -1088,12 +1134,12 @@ class CorpusStore:
         if len(chunks) != len(vectors):
             raise ValueError("expected one vector per span")
         if not chunks:
-            self._revalidate()
+            self._ensure_writable()
             return 0
         if self._staging is None:
             with self.ingest_session(self.settings, rebuild=False):
                 return self.upsert(chunks, vectors)
-        self._revalidate()
+        self._ensure_writable()
         widths = {len(vector) for vector in vectors}
         if len(widths) != 1 or 0 in widths:
             raise ValueError("span vectors must have one common positive dimension")
@@ -1154,7 +1200,7 @@ class CorpusStore:
         if self._staging is None:
             with self.ingest_session(self.settings, rebuild=False):
                 return self.refresh_span_metadata(chunks)
-        self._revalidate()
+        self._ensure_writable()
         tbl = self._open_table()
         if tbl is None or not chunks:
             return set()
@@ -1202,7 +1248,7 @@ class CorpusStore:
             with self.ingest_session(self.settings, rebuild=False):
                 self.delete_ids(ids)
             return
-        self._revalidate()
+        self._ensure_writable()
         tbl = self._open_table()
         unique = list(dict.fromkeys(str(cid) for cid in ids))
         if tbl is not None and unique:
@@ -1365,7 +1411,7 @@ class CorpusStore:
         return self._manifest_from_row(row)
 
     def upsert_manifest(self, entry: FileManifest) -> None:
-        self._revalidate()
+        self._ensure_writable()
         key = self._key_for(entry.source)
         duplicate_of = ""
         if entry.duplicate_of:
@@ -1402,7 +1448,7 @@ class CorpusStore:
         self._bump_revision()
 
     def set_parse_cache_key(self, source: str, cache_key: str) -> None:
-        self._revalidate()
+        self._ensure_writable()
         key = self._key_for(source)
         self._con.execute(
             "UPDATE documents SET parse_cache_key = ? WHERE source_key = ?",
@@ -1420,7 +1466,7 @@ class CorpusStore:
         return str(row[0] or "") if row is not None else ""
 
     def delete_manifest(self, source: str) -> None:
-        self._revalidate()
+        self._ensure_writable()
         key = self._key_for(source)
         self._con.execute("DELETE FROM documents WHERE source_key = ?", (key,))
         self._bump_revision()
@@ -1442,6 +1488,91 @@ class CorpusStore:
             return None
         return self._manifest_from_row(row)
 
+    def manifests_for_sha256(self, sha256: str) -> list[FileManifest]:
+        """Indexed lookup of every document row sharing this content hash."""
+        self._revalidate()
+        if not sha256:
+            return []
+        rows = self._con.execute(
+            self._DOCUMENT_SELECT + " WHERE sha256 = ?",
+            (sha256,),
+        ).fetchall()
+        return [self._manifest_from_row(row) for row in rows]
+
+    def document_row(self, source_key: str) -> dict[str, Any] | None:
+        """Point lookup of one documents row by `source_key`."""
+        self._revalidate()
+        row = self._con.execute(
+            "SELECT source_key, sha256, status, parse_cache_key, reader, duplicate_of "
+            "FROM documents WHERE source_key = ?",
+            (source_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "source_key": str(row[0]),
+            "sha256": str(row[1] or ""),
+            "status": str(row[2] or ""),
+            "parse_cache_key": str(row[3] or ""),
+            "reader": str(row[4] or ""),
+            "duplicate_of": str(row[5] or ""),
+        }
+
+    def list_document_index(self) -> list[dict[str, Any]]:
+        """Enumerate documents without resolving host paths."""
+        self._revalidate()
+        rows = self._con.execute(
+            "SELECT source_key, sha256, status, parse_cache_key, chunk_count FROM documents"
+        ).fetchall()
+        return [
+            {
+                "source_key": str(source_key),
+                "sha256": str(sha256 or ""),
+                "status": str(status or ""),
+                "parse_cache_key": str(parse_cache_key or ""),
+                "chunk_count": int(chunk_count or 0),
+            }
+            for source_key, sha256, status, parse_cache_key, chunk_count in rows
+        ]
+
+    def document_rows_for_sha256(self, sha256: str) -> list[dict[str, Any]]:
+        """Indexed document rows for one hash, without resolving host paths."""
+        self._revalidate()
+        if not sha256:
+            return []
+        rows = self._con.execute(
+            "SELECT source_key, sha256, status, parse_cache_key, duplicate_of, reader "
+            "FROM documents WHERE sha256 = ?",
+            (sha256,),
+        ).fetchall()
+        return [
+            {
+                "source_key": str(source_key),
+                "sha256": str(digest or ""),
+                "status": str(status or ""),
+                "parse_cache_key": str(parse_cache_key or ""),
+                "duplicate_of": str(duplicate_of or ""),
+                "reader": str(reader or ""),
+            }
+            for source_key, digest, status, parse_cache_key, duplicate_of, reader in rows
+        ]
+
+    def list_span_source_keys(self) -> set[str]:
+        """Independently enumerate Lance span `source_key` values."""
+        self._revalidate()
+        tbl = self._open_table()
+        if tbl is None or tbl.count_rows() == 0:
+            return set()
+        return lance_source_keys(tbl)
+
+    def list_needle_source_keys(self) -> set[str]:
+        """Independently enumerate needle `source_key` values."""
+        self._revalidate()
+        return sqlite_needle_source_keys(self._con)
+
+    def recorded_root_identity(self, root_id: str) -> tuple[int, int] | None:
+        return self._root_identities.get(root_id)
+
     def read_stamp(self) -> str | None:
         # Ingest may inspect the old stamp to diagnose settings drift.
         self._bind(self.settings, allow_drift=True)
@@ -1454,7 +1585,7 @@ class CorpusStore:
         return value or None
 
     def write_stamp(self, stamp: str) -> None:
-        self._revalidate()
+        self._ensure_writable()
         self._con.execute(
             "UPDATE corpus_meta SET stamp = ?, embedding_model = ? WHERE one = 1",
             (str(stamp), str(self.settings.embedding_model)),
@@ -1462,7 +1593,7 @@ class CorpusStore:
         self._bump_revision()
 
     def upsert_needles(self, needles: Sequence[Needle]) -> int:
-        self._revalidate()
+        self._ensure_writable()
         if not needles:
             return 0
         written = 0
@@ -1500,13 +1631,13 @@ class CorpusStore:
         self._revalidate()
 
     def delete_needles_for_source(self, source: str) -> None:
-        self._revalidate()
+        self._ensure_writable()
         key = self._key_for(source)
         self._con.execute("DELETE FROM needles WHERE source_key = ?", (key,))
         self._bump_revision()
 
     def delete_needles_for_ids(self, span_ids: Sequence[str]) -> None:
-        self._revalidate()
+        self._ensure_writable()
         if not span_ids:
             return
         unique = list(dict.fromkeys(str(cid) for cid in span_ids))
@@ -1560,7 +1691,7 @@ class CorpusStore:
         return hits
 
     def clear_needles(self) -> None:
-        self._revalidate()
+        self._ensure_writable()
         self._con.execute("DELETE FROM needles")
         self._bump_revision()
 
@@ -1571,7 +1702,7 @@ class CorpusStore:
             with self.ingest_session(self.settings, rebuild=False):
                 self.delete_source(source)
             return
-        self._revalidate()
+        self._ensure_writable()
         key = self._key_for(source)
         host = self._host_path(key)
         tbl = self._open_table()
@@ -1654,7 +1785,7 @@ class CorpusStore:
             with self.ingest_session(self.settings, rebuild=False):
                 pass
             return
-        self._revalidate()
+        self._ensure_writable()
         tbl = self._open_table()
         version = 0
         if tbl is not None and tbl.count_rows() > 0:

@@ -20,6 +20,12 @@ _NEEDLE_COLUMNS = [
 ]
 
 
+def sqlite_needle_source_keys(con) -> set[str]:
+    """Independently enumerate needle `source_key` values from `state.db`."""
+    rows = con.execute("SELECT DISTINCT source_key FROM needles").fetchall()
+    return {str(row[0]) for row in rows if row and row[0]}
+
+
 class NeedlesMixin:
     def upsert_needles(self, needles: Sequence[Needle]) -> int:
         if not needles:

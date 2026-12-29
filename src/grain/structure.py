@@ -166,6 +166,54 @@ def _file_sha256(path: Path) -> str | None:
         return None
 
 
+def list_parse_cache_blobs(settings: Settings) -> tuple[str, ...]:
+    """Enumerate parse-cache file stems without creating or rewriting the cache."""
+    root = _bound_parse_dir(settings)
+    if root is None or not root.is_dir() or root.is_symlink():
+        return ()
+    found: list[str] = []
+    for path in root.iterdir():
+        if path.is_symlink() or not path.is_file():
+            continue
+        if _CACHE_NAME_RE.match(path.name):
+            found.append(path.stem)
+    return tuple(sorted(found))
+
+
+def reusable_parse_cache_key(
+    settings: Settings,
+    sha256: str,
+    stored_key: str,
+    *,
+    source: str | Path | None = None,
+    reader_id: str = "",
+) -> str:
+    """Return `stored_key` only when hash, reader, config, and cache file still match."""
+    key = str(stored_key or "").strip()
+    digest = str(sha256 or "").strip().lower()
+    if not key or not digest:
+        return ""
+    parts = _cache_name_parts(Path(f"{key}.json"))
+    if parts is None:
+        return ""
+    sha, rid, cfg = parts
+    if sha != digest:
+        return ""
+    wanted_reader = str(reader_id or "").strip().lower()
+    if wanted_reader and rid != wanted_reader:
+        return ""
+    prefers = _source_page_prefers(settings, source) if source is not None else None
+    if cfg != parse_cfg_hash(settings, rid, prefers):
+        return ""
+    root = _bound_parse_dir(settings)
+    if root is None:
+        return ""
+    path = root / f"{key}.json"
+    if path.is_symlink() or not path.is_file():
+        return ""
+    return key
+
+
 def _bound_parse_dir(settings: Settings) -> Path | None:
     try:
         corpus_id = resolve_corpus_id(settings)

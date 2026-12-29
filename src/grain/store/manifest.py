@@ -190,6 +190,21 @@ class ManifestMixin:
             return None
         return FileManifest.from_row(rows[0])
 
+    def manifests_for_sha256(self, sha256: str) -> list[FileManifest]:
+        """All manifest rows with this content hash. Legacy files table lookup."""
+        if not sha256:
+            return []
+        tbl = self._open_files()
+        if tbl is None:
+            return []
+        rows = (
+            tbl.search()
+            .where(f"sha256 = {_sql_quote(sha256)}")
+            .select(_manifest_select(tbl))
+            .to_list()
+        )
+        return [FileManifest.from_row(row) for row in rows if row.get("source")]
+
     def read_stamp(self) -> str | None:
         tbl = self._open_meta()
         if tbl is None:

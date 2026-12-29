@@ -519,6 +519,23 @@ class LanceStoreTests(unittest.TestCase):
             hits = store.needle_search(["bay 4"], limit=5)
             self.assertEqual([hit["id"] for hit in hits], ["s1"])
 
+    def test_corpus_store_sha256_point_lookup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir(parents=True)
+            path = settings.raw_docs_dir / "a.txt"
+            path.write_text("Lockout tagout before servicing.", encoding="utf-8")
+            store = open_store_for_write(settings)
+            from grain.ingest import Ingestor
+
+            Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run()
+            entry = store.get_manifest(str(path.resolve()))
+            self.assertIsNotNone(entry)
+            rows = store.manifests_for_sha256(entry.sha256)
+            self.assertEqual([row.source for row in rows], [str(path.resolve())])
+            self.assertEqual(store.document_row("default:a.txt")["sha256"], entry.sha256)
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

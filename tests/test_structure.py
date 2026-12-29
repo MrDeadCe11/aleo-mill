@@ -512,6 +512,56 @@ class StructureSidecarTests(unittest.TestCase):
             self.assertFalse(settings.raw_docs_dir.exists())
             self.assertFalse((Path(settings.lance_dir) / "corpora").exists())
 
+    def test_list_parse_cache_blobs_does_not_create_cache(self) -> None:
+        from grain.structure import list_parse_cache_blobs
+        from grain.store.corpus import parse_cache_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir(parents=True)
+            store = open_store_for_write(settings)
+            cache = parse_cache_dir(settings.lance_dir, store.corpus_id)
+            self.assertFalse(cache.exists())
+            self.assertEqual(list_parse_cache_blobs(settings), ())
+            self.assertFalse(cache.exists())
+            store.close()
+
+    def test_reusable_parse_cache_key_requires_current_page_prefers(self) -> None:
+        from grain.readers.review import ReaderReview, save_review, set_page_review
+        from grain.structure import reusable_parse_cache_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir(parents=True)
+            path = settings.raw_docs_dir / "note.txt"
+            path.write_text("Lockout tagout energy isolation.", encoding="utf-8")
+            store = open_store_for_write(settings)
+            Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run()
+            stored = store.parse_cache_key_for(str(path.resolve()))
+            sha256 = store.get_manifest(str(path.resolve())).sha256
+            self.assertEqual(
+                reusable_parse_cache_key(
+                    settings, sha256, stored, source=path, reader_id="text"
+                ),
+                stored,
+            )
+            review = ReaderReview()
+            set_page_review(
+                review,
+                "note.txt",
+                1,
+                prefer="text",
+                raw_docs_dir=settings.raw_docs_dir,
+            )
+            save_review(review, settings)
+            self.assertEqual(
+                reusable_parse_cache_key(
+                    settings, sha256, stored, source=path, reader_id="text"
+                ),
+                "",
+            )
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

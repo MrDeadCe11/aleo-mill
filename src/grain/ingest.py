@@ -947,8 +947,14 @@ class Ingestor:
             )
         else:
             self._require_matching_stamp()
-        manifest = {entry.source: entry for entry in self.store.list_manifest()}
-        if not self.paths:
+        if self.paths:
+            manifest = {}
+            for path in files:
+                entry = self.store.get_manifest(str(path))
+                if entry is not None:
+                    manifest[str(path)] = entry
+        else:
+            manifest = {entry.source: entry for entry in self.store.list_manifest()}
             # Use the complete, successful scan. A missing canonical cannot
             # suppress its surviving duplicates during this ingest.
             live = {str(path) for path in files}
@@ -1005,9 +1011,10 @@ class Ingestor:
         max_bytes = int(self.settings.ingest_max_file_bytes or 0)
         canonicals: dict[str, str] = {}
         outside_batch: dict[str, list[str]] = {}
-        if self.paths:
-            selected = {str(path) for path in files}
-            for entry in manifest.values():
+        selected = {str(path) for path in files} if self.paths else set()
+        lookup_sha = getattr(self.store, "manifests_for_sha256", None)
+        if self.paths and not callable(lookup_sha):
+            for entry in self.store.list_manifest():
                 if (
                     entry.source not in selected
                     and entry.status == MANIFEST_STATUS_OK
@@ -1018,7 +1025,20 @@ class Ingestor:
         def external_canonical(sha256: str) -> str | None:
             # A targeted ingest leaves other sources alone, but only treats an
             # out-of-batch row as canonical if its on-disk source still matches.
-            for source in outside_batch.pop(sha256, []):
+            sources: list[str]
+            if self.paths and callable(lookup_sha):
+                sources = [
+                    entry.source
+                    for entry in lookup_sha(sha256)
+                    if (
+                        entry.source not in selected
+                        and entry.status == MANIFEST_STATUS_OK
+                        and entry.stamp == self._stamp
+                    )
+                ]
+            else:
+                sources = outside_batch.pop(sha256, [])
+            for source in sources:
                 try:
                     path = _accept_corpus_path(Path(source), root)
                     if path is None or str(path) != source:

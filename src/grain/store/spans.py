@@ -79,6 +79,19 @@ def _row_to_hit(
     return hit
 
 
+def lance_source_keys(tbl: lancedb.table.Table) -> set[str]:
+    """Independently enumerate `source_key` values from the Lance spans table."""
+    if "source_key" not in set(tbl.schema.names):
+        return set()
+    keys: set[str] = set()
+    for batch in tbl.search().select(["source_key"]).to_batches():
+        for value in batch.column("source_key").to_pylist():
+            key = str(value or "")
+            if key:
+                keys.add(key)
+    return keys
+
+
 def lance_select_columns(tbl: lancedb.table.Table, identity: str) -> list[str]:
     names = set(tbl.schema.names)
     cols = [

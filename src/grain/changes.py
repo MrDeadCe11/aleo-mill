@@ -1,0 +1,586 @@
+"""Incremental ChangeBatch contract and read-only reconciliation planner.
+
+An empty batch is a no-op and never scans the corpus root. Targeted plans use
+SQLite point lookups. Reconciliation enumerates Lance spans, SQLite documents
+and needles, and parse-cache blobs independently, and does not mutate storage.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from grain.hygiene import is_hidden_or_lockfile, resolve_under_root
+from grain.ingest import file_fingerprint
+from grain.readers import SUPPORTED_EXTENSIONS
+from grain.readers.review import file_review_for, load_review
+from grain.store.corpus import (
+    DEFAULT_ROOT_ID,
+    CorpusError,
+    CorpusStore,
+    make_source_key,
+    open_corpus_store,
+    parse_source_key,
+    resolve_corpus_id,
+    root_identity,
+)
+from grain.store.manifest import (
+    MANIFEST_STATUS_DUPLICATE,
+    MANIFEST_STATUS_OK,
+)
+from grain.structure import list_parse_cache_blobs, reusable_parse_cache_key
+from mill.config import Settings
+
+CHANGE_ADD = "add"
+CHANGE_EDIT = "edit"
+CHANGE_REMOVE = "remove"
+CHANGE_RENAME = "rename"
+CHANGE_KINDS = frozenset({CHANGE_ADD, CHANGE_EDIT, CHANGE_REMOVE, CHANGE_RENAME})
+
+_STAGING_PREFIXES = (".ingest-", ".previous-", ".tmp", ".import-")
+_LIVE_CACHE_STATUSES = frozenset({MANIFEST_STATUS_OK, MANIFEST_STATUS_DUPLICATE})
+
+
+class ChangeError(CorpusError):
+    """Rejected ChangeBatch or unverified reconciliation input."""
+
+
+@dataclass(frozen=True)
+class ChangeOp:
+    kind: str
+    source_key: str
+    new_key: str = ""
+
+
+@dataclass(frozen=True)
+class ChangeBatch:
+    corpus_id: str
+    root_id: str
+    ops: tuple[ChangeOp, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "ops", tuple(self.ops))
+
+
+@dataclass(frozen=True)
+class PlannedChange:
+    kind: str
+    source_key: str
+    new_key: str = ""
+    sha256: str = ""
+    parse_cache_key: str = ""
+    duplicate_of: str = ""
+    promote: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ChangePlan:
+    corpus_id: str
+    root_id: str
+    ops: tuple[PlannedChange, ...]
+    scanned_root: bool = False
+
+
+@dataclass(frozen=True)
+class ReconciliationPlan:
+    corpus_id: str
+    root_id: str
+    scanned: tuple[str, ...] = ()
+    missing_documents: tuple[str, ...] = ()
+    extra_files: tuple[str, ...] = ()
+    orphan_spans: tuple[str, ...] = ()
+    orphan_needles: tuple[str, ...] = ()
+    orphan_parse_cache: tuple[str, ...] = ()
+    span_mismatches: tuple[str, ...] = ()
+    needle_mismatches: tuple[str, ...] = ()
+    prune: tuple[str, ...] = ()
+    prune_suppressed: bool = False
+    uncertainty: str = ""
+    empty_root: bool = False
+    unrelated_roots: tuple[str, ...] = field(default_factory=tuple)
+
+
+def _as_batch(batch: ChangeBatch) -> ChangeBatch:
+    if not isinstance(batch, ChangeBatch):
+        raise ChangeError("change batch is invalid")
+    corpus_id = str(batch.corpus_id or "").strip().lower()
+    root_id = str(batch.root_id or "").strip()
+    if not corpus_id or not root_id:
+        raise ChangeError("change batch is invalid")
+    ops: list[ChangeOp] = []
+    for raw in batch.ops:
+        if not isinstance(raw, ChangeOp):
+            raise ChangeError("change op is invalid")
+        kind = str(raw.kind or "").strip()
+        if kind not in CHANGE_KINDS:
+            raise ChangeError("change op is invalid")
+        new_key = str(raw.new_key or "")
+        if kind != CHANGE_RENAME and new_key:
+            raise ChangeError("change op is invalid")
+        if kind == CHANGE_RENAME and not new_key:
+            raise ChangeError("rename target is missing")
+        ops.append(
+            ChangeOp(
+                kind=kind,
+                source_key=str(raw.source_key or ""),
+                new_key=new_key,
+            )
+        )
+    return ChangeBatch(corpus_id=corpus_id, root_id=root_id, ops=tuple(ops))
+
+
+def _reject_private_path(path: Path, settings: Settings) -> None:
+    lance_dir = Path(settings.lance_dir)
+    try:
+        lance_resolved = lance_dir.resolve(strict=False)
+        resolved = path.resolve(strict=False)
+        resolved.relative_to(lance_resolved)
+    except (OSError, ValueError):
+        return
+    raise ChangeError("private corpus state is not a change target")
+
+
+def _reject_staging(rel: str) -> None:
+    for part in Path(rel).parts:
+        if part.startswith(_STAGING_PREFIXES) or part in {".", ".."}:
+            raise ChangeError("staging path is not a change target")
+
+
+def _reject_hidden_or_unsupported(path: Path, *, root: Path, rel: str) -> None:
+    if any(part.startswith(".") for part in Path(rel).parts):
+        raise ChangeError("hidden corpus path is not a change target")
+    if is_hidden_or_lockfile(path, root=root):
+        raise ChangeError("hidden corpus path is not a change target")
+    if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        raise ChangeError("unsupported corpus file")
+    _reject_staging(rel)
+
+
+def _validate_source_key(
+    source_key: str,
+    *,
+    batch: ChangeBatch,
+    roots: dict[str, Path],
+    settings: Settings,
+    expect_file: bool,
+) -> str:
+    try:
+        root_id, rel = parse_source_key(source_key)
+        canonical = make_source_key(root_id, rel)
+    except CorpusError as exc:
+        raise ChangeError("source key is invalid") from exc
+    if root_id != batch.root_id:
+        raise ChangeError("source key is outside the batch root")
+    if batch.root_id not in roots:
+        raise ChangeError("corpus root is not bound")
+    root = Path(roots[batch.root_id])
+    try:
+        root_resolved = root.resolve(strict=True)
+    except OSError as exc:
+        raise ChangeError("corpus root is unavailable") from exc
+    unresolved = root_resolved.joinpath(*Path(rel).parts)
+    _reject_hidden_or_unsupported(unresolved, root=root_resolved, rel=rel)
+    contained = resolve_under_root(unresolved, root_resolved)
+    if contained is None:
+        raise ChangeError("symlink escapes the corpus root")
+    host = contained
+    try:
+        resolved_rel = host.relative_to(root_resolved).as_posix()
+    except ValueError as exc:
+        raise ChangeError("path is outside the corpus root") from exc
+    _reject_hidden_or_unsupported(host, root=root_resolved, rel=resolved_rel)
+    _reject_private_path(host, settings)
+    if expect_file:
+        if not host.is_file():
+            raise ChangeError("change target is not a regular corpus file")
+    return canonical
+
+
+def _target_reader_id(settings: Settings, host: Path) -> str:
+    review = file_review_for(
+        load_review(settings), host, raw_docs_dir=settings.raw_docs_dir
+    )
+    if review is None:
+        return ""
+    return str(review.prefer or "").strip().lower()
+
+
+def _reuse_cache_key(
+    settings: Settings,
+    store: CorpusStore,
+    sha256: str,
+    host: Path,
+) -> str:
+    reader_id = _target_reader_id(settings, host)
+    for item in store.document_rows_for_sha256(sha256):
+        reused = reusable_parse_cache_key(
+            settings,
+            sha256,
+            str(item.get("parse_cache_key") or ""),
+            source=host,
+            reader_id=reader_id,
+        )
+        if reused:
+            return reused
+    return ""
+
+
+def _promote_duplicates(store: CorpusStore, sha256: str, *, exclude: set[str]) -> tuple[str, ...]:
+    if not sha256:
+        return ()
+    return tuple(
+        sorted(
+            item["source_key"]
+            for item in store.document_rows_for_sha256(sha256)
+            if item["source_key"] not in exclude and item["status"] == MANIFEST_STATUS_DUPLICATE
+        )
+    )
+
+
+def _open_bound_store(
+    settings: Settings, batch: ChangeBatch, store: CorpusStore | None
+) -> tuple[CorpusStore, bool]:
+    bound_id = resolve_corpus_id(settings)
+    if batch.corpus_id != bound_id:
+        raise ChangeError("corpus binding is stale")
+    if store is not None:
+        if store.corpus_id != batch.corpus_id:
+            raise ChangeError("corpus handle is stale")
+        store._revalidate()
+        return store, False
+    opened = open_corpus_store(settings)
+    if opened.corpus_id != batch.corpus_id:
+        opened.close()
+        raise ChangeError("corpus binding is stale")
+    return opened, True
+
+
+def plan_changes(
+    settings: Settings,
+    batch: ChangeBatch,
+    *,
+    store: CorpusStore | None = None,
+) -> ChangePlan:
+    """Validate a ChangeBatch and plan indexed lookups. Empty batches do not scan."""
+    batch = _as_batch(batch)
+    bound_id = resolve_corpus_id(settings)
+    if batch.corpus_id != bound_id:
+        raise ChangeError("corpus binding is stale")
+    opened, close = _open_bound_store(settings, batch, store)
+    try:
+        if batch.root_id not in opened._roots:
+            raise ChangeError("corpus root is not bound")
+        if not batch.ops:
+            return ChangePlan(
+                corpus_id=batch.corpus_id,
+                root_id=batch.root_id,
+                ops=(),
+                scanned_root=False,
+            )
+        planned: list[PlannedChange] = []
+        for op in batch.ops:
+            planned.append(_plan_op(settings, opened, batch, op))
+        return ChangePlan(
+            corpus_id=batch.corpus_id,
+            root_id=batch.root_id,
+            ops=tuple(planned),
+            scanned_root=False,
+        )
+    finally:
+        if close:
+            opened.close()
+
+
+def _plan_op(
+    settings: Settings,
+    store: CorpusStore,
+    batch: ChangeBatch,
+    op: ChangeOp,
+) -> PlannedChange:
+    expect_file = op.kind in {CHANGE_ADD, CHANGE_EDIT}
+    source_key = _validate_source_key(
+        op.source_key,
+        batch=batch,
+        roots=store._roots,
+        settings=settings,
+        expect_file=expect_file,
+    )
+    new_key = ""
+    if op.kind == CHANGE_RENAME:
+        if not op.new_key:
+            raise ChangeError("rename target is missing")
+        new_key = _validate_source_key(
+            op.new_key,
+            batch=batch,
+            roots=store._roots,
+            settings=settings,
+            expect_file=True,
+        )
+        if new_key == source_key:
+            raise ChangeError("rename target is unchanged")
+
+    row = store.document_row(source_key)
+    sha256 = ""
+    parse_cache_key = ""
+    duplicate_of = ""
+    promote: tuple[str, ...] = ()
+    lookup_key = new_key or source_key
+    exclude = {source_key}
+    if new_key:
+        exclude.add(new_key)
+    root = Path(store._roots[batch.root_id]).resolve()
+    if op.kind != CHANGE_REMOVE:
+        host = (root / parse_source_key(lookup_key)[1]).resolve()
+        try:
+            sha256, _, _ = file_fingerprint(host)
+        except OSError as exc:
+            raise ChangeError("change target is unreadable") from exc
+        parse_cache_key = _reuse_cache_key(settings, store, sha256, host)
+        siblings = store.document_rows_for_sha256(sha256)
+        canonical = next(
+            (
+                item["source_key"]
+                for item in siblings
+                if item["status"] == MANIFEST_STATUS_OK and item["source_key"] not in exclude
+            ),
+            "",
+        )
+        if canonical:
+            duplicate_of = canonical
+        if (
+            row is not None
+            and str(row.get("status") or "") == MANIFEST_STATUS_OK
+            and str(row.get("sha256") or "")
+            and str(row.get("sha256") or "") != sha256
+        ):
+            promote = _promote_duplicates(
+                store, str(row.get("sha256") or ""), exclude=exclude
+            )
+    elif row is not None:
+        sha256 = str(row.get("sha256") or "")
+        if sha256 and str(row.get("status") or "") == MANIFEST_STATUS_OK:
+            promote = _promote_duplicates(store, sha256, exclude=exclude)
+
+    return PlannedChange(
+        kind=op.kind,
+        source_key=source_key,
+        new_key=new_key,
+        sha256=sha256,
+        parse_cache_key=parse_cache_key,
+        duplicate_of=duplicate_of,
+        promote=promote,
+    )
+
+
+def _scan_root(root: Path) -> tuple[list[str], str]:
+    """Return `(relative posix paths, uncertainty)` for a verified root scan."""
+    try:
+        if not root.exists():
+            return [], "missing_mount"
+        if root.is_symlink() and not root.exists():
+            return [], "missing_mount"
+        if not root.is_dir():
+            return [], "missing_mount"
+        root_resolved = root.resolve(strict=True)
+    except PermissionError:
+        return [], "permission_error"
+    except OSError:
+        return [], "missing_mount"
+
+    identity = root_identity(root_resolved)
+    if identity is None:
+        return [], "missing_mount"
+
+    found: list[str] = []
+
+    def on_error(exc: OSError) -> None:
+        raise exc
+
+    try:
+        for directory, subdirs, names in root_resolved.walk(on_error=on_error):
+            kept: list[str] = []
+            for name in subdirs:
+                child = directory / name
+                if name.startswith(".") or name.startswith(_STAGING_PREFIXES):
+                    continue
+                if child.is_symlink() and resolve_under_root(child, root_resolved) is None:
+                    continue
+                kept.append(name)
+            subdirs[:] = kept
+            for name in names:
+                path = directory / name
+                if is_hidden_or_lockfile(path, root=root_resolved):
+                    continue
+                if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                    continue
+                if path.is_symlink():
+                    contained = resolve_under_root(path, root_resolved)
+                    if contained is None or not contained.is_file():
+                        continue
+                    path = contained
+                elif not path.is_file():
+                    continue
+                elif resolve_under_root(path, root_resolved) is None:
+                    continue
+                rel = path.resolve().relative_to(root_resolved).as_posix()
+                found.append(rel)
+    except PermissionError:
+        return [], "permission_error"
+    except OSError:
+        return [], "partial_scan"
+
+    after = root_identity(root_resolved)
+    if after != identity:
+        return [], "changed_identity"
+    return sorted(set(found)), ""
+
+
+def plan_reconciliation(
+    settings: Settings,
+    *,
+    root_id: str = DEFAULT_ROOT_ID,
+    store: CorpusStore | None = None,
+) -> ReconciliationPlan:
+    """Read-only full-root diff against spans, documents, needles, and parse cache."""
+    corpus_id = resolve_corpus_id(settings)
+    if store is not None and store.corpus_id != corpus_id:
+        raise ChangeError("corpus handle is stale")
+    recorded = store.recorded_root_identity(root_id) if store is not None else None
+    inspect = open_corpus_store(settings, require_roots=False)
+    try:
+        if inspect.corpus_id != corpus_id:
+            raise ChangeError("corpus binding is stale")
+        if root_id not in inspect._roots:
+            raise ChangeError("corpus root is not bound")
+        root = Path(inspect._roots[root_id])
+        current_identity = root_identity(root)
+        uncertainty = ""
+        rels: list[str] = []
+        if recorded is not None and current_identity is not None and current_identity != recorded:
+            uncertainty = "changed_identity"
+        elif recorded is not None and current_identity is None:
+            uncertainty = "missing_mount"
+        else:
+            rels, uncertainty = _scan_root(root)
+
+        documents = inspect.list_document_index()
+        span_keys = inspect.list_span_source_keys()
+        needle_keys = inspect.list_needle_source_keys()
+        cache_blobs = list_parse_cache_blobs(settings)
+
+        prefix = f"{root_id}:"
+        scanned = tuple(f"{root_id}:{rel}" for rel in rels)
+        scanned_set = set(scanned)
+        root_docs = {
+            row["source_key"]: row
+            for row in documents
+            if str(row["source_key"]).startswith(prefix)
+        }
+        unrelated_ids = {
+            parse_source_key(key)[0]
+            for key in (
+                *(row["source_key"] for row in documents),
+                *span_keys,
+                *needle_keys,
+            )
+            if key and not str(key).startswith(prefix)
+        }
+        unrelated = tuple(sorted(unrelated_ids))
+        live_docs = {
+            key: row
+            for key, row in root_docs.items()
+            if row["status"] in _LIVE_CACHE_STATUSES
+            and (uncertainty or key in scanned_set)
+        }
+        live_hashes = {row["sha256"] for row in live_docs.values() if row["sha256"]}
+        other_hashes = {
+            row["sha256"]
+            for row in documents
+            if row["sha256"]
+            and not str(row["source_key"]).startswith(prefix)
+            and row["status"] in _LIVE_CACHE_STATUSES
+        }
+        referenced_cache = {
+            row["parse_cache_key"]
+            for row in live_docs.values()
+            if row["parse_cache_key"]
+        }
+
+        ok_docs = {
+            key: row
+            for key, row in root_docs.items()
+            if row["status"] == MANIFEST_STATUS_OK
+        }
+        prune_suppressed = bool(uncertainty)
+        if prune_suppressed:
+            missing_documents = ()
+            extra_files = ()
+        else:
+            missing_documents = tuple(sorted(scanned_set - set(root_docs)))
+            extra_files = tuple(sorted(set(root_docs) - scanned_set))
+        orphan_spans = tuple(
+            sorted(
+                key
+                for key in span_keys
+                if key.startswith(prefix)
+                and (key not in root_docs or root_docs[key]["status"] != MANIFEST_STATUS_OK)
+            )
+        )
+        span_mismatches = tuple(
+            sorted(
+                key
+                for key, row in ok_docs.items()
+                if int(row.get("chunk_count") or 0) > 0 and key not in span_keys
+            )
+        )
+        orphan_needles = tuple(
+            sorted(
+                key
+                for key in needle_keys
+                if key.startswith(prefix)
+                and (key not in root_docs or root_docs[key]["status"] != MANIFEST_STATUS_OK)
+            )
+        )
+        needle_mismatches = tuple(
+            sorted(
+                key
+                for key in needle_keys
+                if key.startswith(prefix) and key in ok_docs and key not in span_keys
+            )
+        )
+        orphan_parse_cache = tuple(
+            sorted(
+                blob
+                for blob in cache_blobs
+                if blob.split("-", 1)[0] not in live_hashes
+                and blob.split("-", 1)[0] not in other_hashes
+                and blob not in referenced_cache
+            )
+        )
+
+        empty_root = not uncertainty and not scanned
+        prune = () if prune_suppressed else extra_files
+        return ReconciliationPlan(
+            corpus_id=corpus_id,
+            root_id=root_id,
+            scanned=scanned,
+            missing_documents=missing_documents,
+            extra_files=extra_files,
+            orphan_spans=orphan_spans,
+            orphan_needles=orphan_needles,
+            orphan_parse_cache=orphan_parse_cache,
+            span_mismatches=span_mismatches,
+            needle_mismatches=needle_mismatches,
+            prune=prune,
+            prune_suppressed=prune_suppressed,
+            uncertainty=uncertainty,
+            empty_root=empty_root,
+            unrelated_roots=unrelated,
+        )
+    finally:
+        inspect.close()
+
+
+def apply_change_batch(settings: Settings, batch: ChangeBatch) -> ChangePlan:
+    """2G seam: plan only. Empty batches return without scanning or writing."""
+    return plan_changes(settings, batch)

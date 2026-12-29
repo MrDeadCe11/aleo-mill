@@ -48,6 +48,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `grain/expand.py` | Query-time `resolve(..., expand=True)` section context, heading-bounded |
 | `grain/bbox.py` | On-demand `resolve()` page-local boxes from the active structure sidecar |
 | `grain/ingest.py` | Digester: walk corpus → **reader interface** → structure-aware chunk (window fallback) → manifest → batched embed → Layer-1 needles |
+| `grain/changes.py` | `ChangeBatch` validation and read-only reconciliation plans; empty batches do not scan; no storage writes |
 | `grain/embeddings.py` | Local SentenceTransformer embedder, loaded by path from the verified model store |
 | `grain/store.py` | `SpanStore` protocol + `LanceStore` (vectors, FTS, files manifest, meta stamp, needles) |
 | `grain/needles/` | Layer-1 extractors, Layer-2 discover, HITL overrides, apply, query matcher |
