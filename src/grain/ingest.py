@@ -34,6 +34,7 @@ from grain.readers import (
 from grain.readers.base import MillDocument, MillItem
 from grain.readers.codec import document_from_dict
 from grain.spans import normalize_source, span_id
+from grain.store.corpus import CorpusStore, StampMismatchError, corpus_stamp, source_key_for_path
 from grain.structure import (
     delete_sidecars_for_source,
     drop_orphan_active_sidecars,
@@ -50,6 +51,7 @@ from grain.store import (
     FileManifest,
     SpanStore,
     open_store,
+    open_store_for_write,
 )
 from mill.config import Settings, parse_pdf_reader_fallback
 from mill.progress import ProgressFn, notify
@@ -63,10 +65,6 @@ def _activate_packs(settings) -> None:
         getattr(settings, "language_packs", ("en",)),
         getattr(settings, "context_packs", ("base",)),
     )
-
-
-class StampMismatchError(RuntimeError):
-    """Index stamp does not match current settings; ingest requires `--rebuild`."""
 
 
 def _accept_corpus_path(path: Path, raw_docs_dir: Path) -> Path | None:
@@ -198,6 +196,8 @@ def corpus_coverage_for(
 ) -> CorpusCoverage:
     """Corpus coverage using `settings.store_backend` (or a warmed `store`)."""
     active = store if store is not None else open_store(settings)
+    if isinstance(active, CorpusStore):
+        active.rebind(settings)
     return corpus_coverage(settings.raw_docs_dir, store=active)
 
 
@@ -557,11 +557,15 @@ class Ingestor:
         self.embeddings = (
             embeddings if embeddings is not None else LocalEmbeddings(settings)
         )
-        self.store: SpanStore = (
-            store if store is not None else open_store(settings)
-        )
+        self._store = store
         self._stamp = json.dumps(index_stamp_for(settings), sort_keys=True, default=str)
         self._needle_policy = None
+
+    @property
+    def store(self) -> SpanStore:
+        if self._store is None:
+            self._store = open_store_for_write(self.settings)
+        return self._store
 
     def chunk_page(
         self,
@@ -610,6 +614,7 @@ class Ingestor:
                 print(f"  {line}")
             return None
         source = normalize_source(page["path"])
+        source_key = source_key_for_path(source, self.settings.raw_docs_dir)
         rows: list[dict] = []
         for ordinal, text in enumerate(texts):
             if packed_headings is not None:
@@ -628,7 +633,7 @@ class Ingestor:
                     "chunk": text,
                     "role": infer_role(text),
                     "headings": crumb,
-                    "id": span_id(source, page_number, ordinal, text),
+                    "id": span_id(source_key, page_number, ordinal, text),
                 }
             )
         return rows
@@ -770,21 +775,9 @@ class Ingestor:
         return True
 
     def _prepare_pdf_readers(self, files: list[Path], review) -> None:
-        """Stamp index-wide dependencies, then check the readers this batch needs."""
+        """Check the readers this batch needs before replacing any content."""
         from grain.readers.review import file_review_for
 
-        # Include overrides outside a targeted batch so all ingests agree on the stamp.
-        review_readers = frozenset(
-            name
-            for entry in review.files.values()
-            if not entry.skip_index
-            for name in (entry.prefer, *(page.prefer for page in entry.pages.values()))
-            if name
-        )
-        self._stamp = json.dumps(
-            index_stamp_for(self.settings, review_readers=review_readers),
-            sort_keys=True, default=str,
-        )
         pdfs = [path for path in files if path.suffix.lower() == ".pdf"]
         if not pdfs:
             return
@@ -920,14 +913,25 @@ class Ingestor:
         on_status: Callable[[str], None] | None = None,
         on_progress: ProgressFn | None = None,
     ) -> int:
+        files = corpus_files(self.settings.raw_docs_dir, self.paths, strict=True)
+        if self._store is None:
+            self._store = open_store_for_write(self.settings, rebuild=rebuild)
+        if isinstance(self.store, CorpusStore):
+            with self.store.ingest_session(self.settings, rebuild=rebuild):
+                return self._index_files(files, rebuild, on_status, on_progress)
+        written = self._index_files(files, rebuild, on_status, on_progress)
+        self.store.finalize_ingest()
+        return written
+
+    def _index_files(self, files, rebuild, on_status, on_progress) -> int:
         from grain.readers.review import load_review, review_path
 
-        files = corpus_files(self.settings.raw_docs_dir, self.paths, strict=True)
-        drop_stale_write_temps(structure_root(self.settings))
         self._needle_policy = None
         review = load_review(review_path(self.settings))
+        self._stamp = json.dumps(corpus_stamp(self.settings, review), sort_keys=True)
         if self.reader is read_document:
             self._prepare_pdf_readers(files, review)
+        drop_stale_write_temps(structure_root(self.settings))
         if rebuild:
             self.store.rebuild()
             self._run_rebuild_bakeoff(
@@ -975,7 +979,6 @@ class Ingestor:
             drop_orphan_active_sidecars(self.settings, files)
             drop_stale_write_temps(structure_root(self.settings), max_age_s=0)
         self.store.write_stamp(self._stamp)
-        self.store.finalize_ingest()
         return written
 
     def _run_files(

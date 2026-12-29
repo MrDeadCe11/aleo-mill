@@ -270,6 +270,26 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(mill.settings.top_k, 7)
             self.assertTrue(mill.chat_ready)
 
+    def test_apply_settings_drops_corpus_caches_on_identity_change(self):
+        from grain.needles import NeedleOverrides
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(_settings(Path(tmp)))
+            mill._embeddings = MagicMock()
+            mill._store = MagicMock()
+            mill._needle_phrases = ["cached"]
+            mill._needle_overrides = NeedleOverrides()
+            mill.apply_settings(replace(mill.settings, top_k=9))
+            self.assertIsNotNone(mill._embeddings)
+            self.assertEqual(mill._needle_phrases, ["cached"])
+            mill.apply_settings(
+                replace(mill.settings, raw_docs_dir=Path(tmp) / "other-raw")
+            )
+            self.assertIsNone(mill._store)
+            self.assertIsNone(mill._embeddings)
+            self.assertIsNone(mill._needle_phrases)
+            self.assertIsNone(mill._needle_overrides)
+
     def _ok_probe(self, resolved: Settings) -> ChatProbe:
         return ChatProbe(
             ok=True,

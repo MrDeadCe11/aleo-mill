@@ -448,7 +448,7 @@ class BenchLifecycleTests(unittest.TestCase):
         self.assertEqual(query["query_embeds"], 2 * len(bench.QUERIES))
         self.assertTrue(any(query["results"].values()))
         for phase in first["phases"]:
-            self.assertIn("corpus", phase["tables"])
+            self.assertIn("spans", phase["tables"])
             self.assertGreater(phase["disk"]["apparent_bytes"], 0)
             self.assertGreater(phase["worker_rss"]["current_bytes"], 0)
         self.assertGreater(first["parent_rss"]["end_bytes"], 0)

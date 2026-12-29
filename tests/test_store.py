@@ -13,8 +13,9 @@ from grain.store import (
     MANIFEST_STATUS_FAILED,
     MANIFEST_STATUS_OK,
     FileManifest,
+    CorpusStore,
     LanceStore,
-    open_store,
+    open_store_for_write,
 )
 from mill.config import Settings
 from mill.runtime import Mill
@@ -220,8 +221,8 @@ class LanceStoreTests(unittest.TestCase):
             )
 
             emb = _FakeEmbeddings()
-            store = open_store(settings)
-            self.assertIsInstance(store, LanceStore)
+            store = open_store_for_write(settings)
+            self.assertIsInstance(store, CorpusStore)
 
             ingestor = Ingestor(settings, embeddings=emb, store=store)
             written = ingestor.run()
@@ -266,7 +267,7 @@ class LanceStoreTests(unittest.TestCase):
             bad.write_text("unreachable", encoding="utf-8")
 
             emb = _FakeEmbeddings()
-            store = open_store(settings)
+            store = open_store_for_write(settings)
 
             def reader(path: Path) -> list[dict]:
                 if path.name == "bad.txt":
@@ -308,13 +309,20 @@ class LanceStoreTests(unittest.TestCase):
             self.assertEqual(calls, ["bad.txt"])
 
             # Stamp mismatch refuses without --rebuild (avoids restamping stale vectors).
+            from dataclasses import replace
+
             from grain.ingest import StampMismatchError
 
             calls.clear()
-            prior_stamp = ingestor._stamp
-            ingestor._stamp = '{"embedding_model":"other"}'
+            prior_stamp = store.read_stamp()
+            drifted = Ingestor(
+                replace(settings, chunk_size=settings.chunk_size + 1),
+                embeddings=emb,
+                store=store,
+                reader=counting_reader,
+            )
             with self.assertRaises(StampMismatchError):
-                ingestor.run()
+                drifted.run()
             self.assertEqual(calls, [])
             self.assertEqual(store.read_stamp(), prior_stamp)
 

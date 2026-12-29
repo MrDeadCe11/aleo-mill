@@ -25,7 +25,7 @@ from grain.store import (
     MANIFEST_STATUS_DUPLICATE,
     MANIFEST_STATUS_FAILED,
     MANIFEST_STATUS_OK,
-    open_store,
+    open_store_for_write,
 )
 from grain.structure import active_sidecar_path, structure_root
 from mill.config import Settings
@@ -106,7 +106,7 @@ class IngestFixTests(unittest.TestCase):
             (settings.raw_docs_dir / "a.txt").write_text(
                 "Pump P-104B requires LOTO.", encoding="utf-8"
             )
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             emb_a = _FakeEmbeddings([1.0, 0.0, 0.0, 0.0])
             Ingestor(settings, embeddings=emb_a, store=store).run()
             prior_stamp = store.read_stamp()
@@ -138,7 +138,7 @@ class IngestFixTests(unittest.TestCase):
             (settings.raw_docs_dir / "a.txt").write_text(
                 "Pump P-104B requires LOTO.", encoding="utf-8"
             )
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             emb = _FakeEmbeddings()
             Ingestor(settings, embeddings=emb, store=store).run()
             prior = store.read_stamp()
@@ -156,7 +156,7 @@ class IngestFixTests(unittest.TestCase):
             settings.raw_docs_dir.mkdir(parents=True)
             path = settings.raw_docs_dir / "doc.txt"
             path.write_text("OSHA 1910.147 lockout.", encoding="utf-8")
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             emb = _FakeEmbeddings()
 
             def ok_reader(p: Path) -> list[dict]:
@@ -205,7 +205,7 @@ class IngestFixTests(unittest.TestCase):
                     f"Unrelated filler text number {name}.",
                     encoding="utf-8",
                 )
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             emb = _FakeEmbeddings()
             # Point overrides at an empty temp file so repo config/needles.yaml is ignored.
             empty_ov = root / "needles.yaml"
@@ -279,7 +279,7 @@ class IngestFixTests(unittest.TestCase):
             b = settings.raw_docs_dir / "b.txt"
             a.write_text("Original clause: torque flange to 45 Nm.", encoding="utf-8")
             b.write_text("Original clause: torque flange to 45 Nm.", encoding="utf-8")
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             emb = _FakeEmbeddings()
             Ingestor(settings, embeddings=emb, store=store).run()
 
@@ -310,7 +310,7 @@ class IngestFixTests(unittest.TestCase):
                 original = "Original clause: torque flange to 45 Nm."
                 old.write_text(original, encoding="utf-8")
                 earlier.write_text(original, encoding="utf-8")
-                store = open_store(settings)
+                store = open_store_for_write(settings)
                 emb = _FakeEmbeddings()
                 Ingestor(settings, paths=[old], embeddings=emb, store=store).run()
                 full = Ingestor(settings, embeddings=emb, store=store)
@@ -346,7 +346,7 @@ class IngestFixTests(unittest.TestCase):
             for path in (old, copy):
                 path.write_text("Original clause: torque flange to 45 Nm.", encoding="utf-8")
             unrelated.write_text("A different indexed manual.", encoding="utf-8")
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             emb = _FakeEmbeddings()
             Ingestor(settings, paths=[old, unrelated], embeddings=emb, store=store).run()
             targeted = Ingestor(settings, paths=[copy], embeddings=emb, store=store)
@@ -367,7 +367,7 @@ class IngestFixTests(unittest.TestCase):
             root.mkdir()
             manual = root / "manual.txt"
             manual.write_text("An indexed manual with an important clause.", encoding="utf-8")
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             ingest = Ingestor(settings, embeddings=_FakeEmbeddings(), store=store)
             ingest.run()
 
@@ -380,7 +380,11 @@ class IngestFixTests(unittest.TestCase):
             root.rename(root.with_name("unmounted"))
             with self.assertRaises(FileNotFoundError):
                 ingest.run()
-            self.assertTrue(store.ids_for_source(str(manual)))
+            from grain.store import CorpusError
+
+            with self.assertRaises(CorpusError):
+                store.ids_for_source(str(manual))
+            self.assertGreater(store._open_table().count_rows(), 0)
             self.assertTrue(active_sidecar_path(settings, manual).exists())
 
     def test_empty_full_corpus_removes_spans_needles_manifest_and_sidecars(self):
@@ -390,7 +394,7 @@ class IngestFixTests(unittest.TestCase):
             root.mkdir()
             manual = root / "manual.txt"
             manual.write_text("Energy control is governed by OSHA 1910.147.", encoding="utf-8")
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             ingest = Ingestor(settings, embeddings=_FakeEmbeddings(), store=store)
             ingest.run()
             self.assertTrue(store.needle_search(["1910.147"]))
@@ -405,10 +409,18 @@ class IngestFixTests(unittest.TestCase):
             self.assertEqual(store.needle_search(["1910.147"]), [])
             self.assertEqual(corpus_coverage(root, store=store).extra, [])
             self.assertEqual(list(structure_root(settings).rglob("*.json")), [])
-            for table in (store._open_table(), store._open_needles(), store._open_files()):
-                self.assertEqual(table.count_rows(), 0)
-                self.assertEqual(len(table.list_versions()), 1)
-                self.assertEqual(list(table.list_indices()), [])
+            table = store._open_table()
+            self.assertIsNotNone(table)
+            assert table is not None
+            self.assertEqual(table.count_rows(), 0)
+            self.assertEqual(len(table.list_versions()), 1)
+            self.assertEqual(list(table.list_indices()), [])
+            self.assertEqual(
+                store._con.execute("SELECT count(*) FROM documents").fetchone()[0], 0
+            )
+            self.assertEqual(
+                store._con.execute("SELECT count(*) FROM needles").fetchone()[0], 0
+            )
 
     def test_zero_row_span_table_prunes_data_and_rebuilds_fts_on_next_ingest(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -418,10 +430,10 @@ class IngestFixTests(unittest.TestCase):
             manual = root / "manual.txt"
             text = "This manual covers torque and pressure."
             manual.write_text(text, encoding="utf-8")
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             ingest = Ingestor(settings, embeddings=_FakeEmbeddings(), store=store)
             ingest.run()
-            table_dir = settings.lance_dir / f"{store.table_name}.lance"
+            table_dir = store.path / f"{store.table_name}.lance"
             self.assertTrue(list((table_dir / "data").glob("*.lance")))
             self.assertTrue(store.lexical_search("torque", k=1))
 
@@ -452,7 +464,7 @@ class IngestFixTests(unittest.TestCase):
             (settings.raw_docs_dir / "manual.txt").write_text(
                 "\n\n".join(paras), encoding="utf-8"
             )
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             emb = _FakeEmbeddings()
             Ingestor(settings, embeddings=emb, store=store).run()
             self.assertGreaterEqual(store.count(), 4)
@@ -494,7 +506,7 @@ class IngestFixTests(unittest.TestCase):
             settings.lance_dir.mkdir(parents=True)
             pdf = settings.raw_docs_dir / "slow.pdf"
             pdf.write_bytes(b"%PDF-1.4\n")
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run()
             entry = store.get_manifest(str(pdf.resolve()))
             self.assertIsNotNone(entry)
@@ -536,7 +548,7 @@ class IngestFixTests(unittest.TestCase):
                 calls.clear()
                 with patch("grain.readers.timed.read_with_timeout", side_effect=fake):
                     Ingestor(
-                        settings, embeddings=_FakeEmbeddings(), store=open_store(settings)
+                        settings, embeddings=_FakeEmbeddings(), store=open_store_for_write(settings)
                     ).run()
                 self.assertEqual(calls, [(5, allow)])
 

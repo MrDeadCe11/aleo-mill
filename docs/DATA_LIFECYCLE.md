@@ -2,7 +2,7 @@
 
 Every file Mill or a library it calls can leave on disk: where it lives, what it holds, how long it stays, and what removing a document or clearing the audit archive does to it. Derived from code at checkpoint 0B, without inspecting live files. Later checkpoints must keep this inventory accurate.
 
-`ROOT` is the checkout (`src/mill/config.py`). Defaults: `RAW_DOCS_DIR` = `ROOT/data/raw`, `LANCE_DIR` = `ROOT/data/processed/lance`, collection `corpus`. `store_dir` is the same directory as `LANCE_DIR`.
+`ROOT` is the checkout (`src/mill/config.py`). Defaults: `RAW_DOCS_DIR` = `ROOT/data/raw`, `LANCE_DIR` = `ROOT/data/processed/lance`, collection `corpus`. `store_dir` is the same directory as `LANCE_DIR`. New corpora live under `LANCE_DIR/corpora/<corpus_id>/`. `CORPUS_ID` selects a corpus; otherwise `corpora/registry.json` maps the collection name.
 
 ## Sensitivity levels
 
@@ -25,9 +25,12 @@ Every file Mill or a library it calls can leave on disk: where it lives, what it
 | Artifact | Sensitivity | Document removal (full ingest) | Archive clear |
 | --- | --- | --- | --- |
 | Lance spans table and FTS index | Content | Logical deletion; physical cleanup is best effort | Not touched |
-| `__files` manifest | Metadata | Row deleted | Not touched |
-| `__meta` stamp | Public | Not per document | Not touched |
-| `__needles` table | Content | Rows deleted | Not touched |
+| `corpora/registry.json` | Metadata | Not per document | Not touched |
+| `corpora/<id>/state.db` documents, stamp, roots | Metadata | Row deleted | Not touched |
+| `corpora/<id>/state.db` needles | Content | Rows deleted | Not touched |
+| Legacy `__files` manifest | Metadata | Row deleted | Not touched |
+| Legacy `__meta` stamp | Public | Not per document | Not touched |
+| Legacy `__needles` table | Content | Rows deleted | Not touched |
 | Active structure sidecars | Content | Deleted | Not touched |
 | Reader shadow sidecars | Content | Deleted | Not touched |
 | Atomic-write temps | Content | Not tied to documents | Not touched |
@@ -44,9 +47,41 @@ Every file Mill or a library it calls can leave on disk: where it lives, what it
 | Test model store | Public | Not applicable | Not touched |
 | Isolation sandbox | Synthetic | Not applicable | Not touched |
 
-## Index (LanceDB under `LANCE_DIR`)
+## Index (new corpora under `LANCE_DIR/corpora/<id>/`)
 
-All four tables are opened by `LanceStore` in `src/grain/store.py`. Permissions are LanceDB defaults.
+`open_store` binds a corpus through `registry.json` or `CORPUS_ID`, opens an existing `state.db` without creating or migrating it, and reads only the Lance `spans` table. Documents, needles, roots and the stamp live in SQLite. Span rows store `source_key` (`default:<posix_rel_path>`), not a host path. Host paths are resolved through `corpus_roots` at OS boundaries. Unbound legacy four-table Lance indexes, unknown schema versions, missing or incomplete stamps, missing span tables, unpublished Lance versions and remapped roots fail closed with a non-sensitive diagnostic. Rejected queries are not written to the run log. Ingest copies the published Lance directory to a private staging tree, writes there, fsyncs the staged files and directories, then replaces the live Lance directory and records `spans_lance_version` in the same SQLite commit. A failed fsync or publication leaves the previous revision readable. A missing `registry.json` with leftover corpus directories fails closed.
+
+Direct `LanceStore(path, collection)` still opens the legacy four-table layout used by older tests. Production ingest and query do not.
+
+**Versions and cleanup.** Deleting a row removes it from the current logical view. Older versions, fragments and index files can still contain its data. `finalize_ingest` attempts cleanup on the spans table; the spans table also gets an optimization attempt every 200 span writes. `_optimize_table` requests zero-age cleanup with `delete_unverified=True`, retries without that option, then tries compaction alone. It suppresses errors at every step. Even a successful ingest does not guarantee physical removal. `rebuild()` drops the spans table and clears SQLite document and needle rows, not a secure erase. One retained version in the synthetic baseline is an observation, not a retention guarantee.
+
+### Spans table (`spans`)
+
+- **Contents:** span id, chunk text, `source_key`, page, ordinal, role, heading text, float32 vector.
+- **Sensitivity:** Content.
+- **Retention:** until the source changes, is removed or the index is rebuilt.
+- **Document removal:** `delete_source` deletes the current rows. Old copies may persist as described above.
+- **FTS index:** inverted index of chunk text inside the table directory. Rebuilt with `replace=True` at every finalize. `lexical_search` builds it lazily at query time if missing (`_ensure_fts`); that query-time version is not compacted until the next ingest.
+
+### `state.db` documents and stamp
+
+- **Contents:** `source_key`, sha256, mtime, size, chunk count, document date, status, duplicate-of `source_key`, stamp, error text, reader, fallback reader, review tags. `corpus_meta` holds corpus id, collection, embedding model and dimension, index version and the JSON stamp. `corpus_roots` maps `default` to the host raw-docs path.
+- **Sensitivity:** Metadata. Stamp fields are public settings.
+- **Retention:** updated during ingest.
+- **Document removal:** document row deleted by `delete_source`; needles cascade.
+
+### `state.db` needles
+
+- **Contents:** needle id, normalized key, raw surface string from the document, kind, span id, `source_key`, alias flag, confidence.
+- **Sensitivity:** Content.
+- **Retention:** replaced per source during ingest; `needles apply` clears and recreates the rows.
+- **Document removal:** deleted by `delete_source` and by orphan-span cleanup.
+
+## Legacy index (LanceDB under `LANCE_DIR`)
+
+Unbound four-table indexes are refused until a later adoption checkpoint. Direct `LanceStore` still opens them.
+
+All four tables are opened by `LanceStore` in `src/grain/store/`. Permissions are LanceDB defaults.
 
 **Versions and cleanup.** Deleting a row removes it from the current logical view. Older versions, fragments and index files can still contain its data. `finalize_ingest` attempts cleanup across the tables; the spans table also gets an optimization attempt every 200 span writes. `_optimize_table` requests zero-age cleanup with `delete_unverified=True`, retries without that option, then tries compaction alone. It suppresses errors at every step. Even a successful ingest does not guarantee physical removal. `rebuild()` drops all four tables, not a secure erase. One retained version in the synthetic baseline is an observation, not a retention guarantee.
 

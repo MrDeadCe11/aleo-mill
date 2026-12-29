@@ -12,7 +12,7 @@ from grain.needles import (
     load_overrides,
     overrides_path,
 )
-from grain.store import SpanStore, open_store
+from grain.store import CorpusStore, SpanStore, open_store
 from mill.config import Settings
 
 
@@ -34,8 +34,10 @@ def retrieve(
     Pass warmed `embeddings` / `store` / needle overrides from a Mill runtime
     to avoid reloading models, reopening indexes, or re-parsing YAML per call.
     """
-    emb = embeddings if embeddings is not None else LocalEmbeddings(settings)
     active = store if store is not None else open_store(settings)
+    if isinstance(active, CorpusStore):
+        active.rebind(settings)
+    emb = embeddings if embeddings is not None else LocalEmbeddings(settings)
 
     n_results = k if k is not None else settings.top_k
     qvec = emb.embed_query(question)

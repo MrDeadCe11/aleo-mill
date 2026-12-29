@@ -18,8 +18,8 @@ class SpanIdTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "doc.pdf"
             path.write_bytes(b"%PDF")
-            a = span_id(path, 8, 0, "universal precautions")
-            b = span_id(path, 8, 0, "universal precautions")
+            a = span_id("default:doc.pdf", 8, 0, "universal precautions")
+            b = span_id("default:doc.pdf", 8, 0, "universal precautions")
             self.assertEqual(a, b)
             self.assertEqual(len(a), 16)
 
@@ -27,25 +27,47 @@ class SpanIdTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "doc.pdf"
             path.write_bytes(b"%PDF")
-            a = span_id(path, 8, 0, "same text")
-            b = span_id(path, 17, 0, "same text")
+            a = span_id("default:doc.pdf", 8, 0, "same text")
+            b = span_id("default:doc.pdf", 17, 0, "same text")
             self.assertNotEqual(a, b)
 
     def test_ordinal_disambiguates(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "doc.pdf"
             path.write_bytes(b"%PDF")
-            a = span_id(path, 8, 0, "same text")
-            b = span_id(path, 8, 1, "same text")
+            a = span_id("default:doc.pdf", 8, 0, "same text")
+            b = span_id("default:doc.pdf", 8, 1, "same text")
             self.assertNotEqual(a, b)
 
     def test_text_change_new_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "doc.pdf"
             path.write_bytes(b"%PDF")
-            a = span_id(path, 8, 0, "old")
-            b = span_id(path, 8, 0, "new")
+            a = span_id("default:doc.pdf", 8, 0, "old")
+            b = span_id("default:doc.pdf", 8, 0, "new")
             self.assertNotEqual(a, b)
+
+    def test_span_id_uses_source_key_not_host_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = Path(tmp) / "a" / "doc.pdf"
+            second = Path(tmp) / "b" / "doc.pdf"
+            first.parent.mkdir()
+            second.parent.mkdir()
+            first.write_bytes(b"%PDF")
+            second.write_bytes(b"%PDF")
+            key = "default:docs/doc.pdf"
+            self.assertEqual(
+                span_id(key, 1, 0, "body"),
+                span_id(key, 1, 0, "body"),
+            )
+            self.assertNotEqual(
+                span_id(key, 1, 0, "body"),
+                span_id(str(first.resolve()), 1, 0, "body"),
+            )
+            self.assertEqual(
+                span_id(key, 1, 0, "body"),
+                span_id("default:docs/doc.pdf", 1, 0, "body"),
+            )
 
     def test_normalize_source_absolute(self):
         with tempfile.TemporaryDirectory() as tmp:

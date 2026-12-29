@@ -10,21 +10,20 @@ from lancedb.index import FTS
 
 from grain.store.table import _IN_BATCH_SIZE, _sql_quote
 
-_SELECT_COLUMNS = ["id", "text", "source", "page", "ordinal", "role", "headings"]
-
-
-def span_schema(dim: int):
+def span_schema(dim: int, *, identity: str = "source"):
     """Explicit Lance `spans` schema. `dim` is the embedding width, not inferred later."""
     import pyarrow as pa
 
     width = int(dim)
     if width <= 0:
         raise ValueError(f"span vector dimension must be positive, got {dim!r}")
+    if identity not in {"source", "source_key"}:
+        raise ValueError(f"unsupported span identity column {identity!r}")
     return pa.schema(
         [
             pa.field("id", pa.string()),
             pa.field("text", pa.string()),
-            pa.field("source", pa.string()),
+            pa.field(identity, pa.string()),
             pa.field("page", pa.int64()),
             pa.field("ordinal", pa.int64()),
             pa.field("role", pa.string()),
@@ -80,11 +79,132 @@ def _row_to_hit(
     return hit
 
 
+def lance_select_columns(tbl: lancedb.table.Table, identity: str) -> list[str]:
+    names = set(tbl.schema.names)
+    cols = [
+        c
+        for c in ("id", "text", identity, "page", "ordinal", "role", "headings")
+        if c in names
+    ]
+    return cols or ["id", "text", identity, "page", "ordinal"]
+
+
+def lance_existing_ids(tbl: lancedb.table.Table, ids: Sequence[str]) -> set[str]:
+    found: set[str] = set()
+    unique = list(dict.fromkeys(str(cid) for cid in ids))
+    for start in range(0, len(unique), _IN_BATCH_SIZE):
+        batch = unique[start : start + _IN_BATCH_SIZE]
+        quoted = ", ".join(_sql_quote(cid) for cid in batch)
+        rows = tbl.search().where(f"id IN ({quoted})").select(["id"]).to_list()
+        found.update(str(r["id"]) for r in rows)
+    return found
+
+
+def lance_ids_where(tbl: lancedb.table.Table, column: str, value: str) -> list[str]:
+    rows = (
+        tbl.search()
+        .where(f"{column} = {_sql_quote(value)}")
+        .select(["id"])
+        .to_list()
+    )
+    return [str(r["id"]) for r in rows]
+
+
+def lance_rows_where(
+    tbl: lancedb.table.Table,
+    column: str,
+    value: str,
+    select: Sequence[str],
+) -> list[dict[str, Any]]:
+    return (
+        tbl.search()
+        .where(f"{column} = {_sql_quote(value)}")
+        .select(list(select))
+        .to_list()
+    )
+
+
+def lance_vector_rows(
+    tbl: lancedb.table.Table,
+    qvec: list[float],
+    *,
+    k: int,
+    select: Sequence[str],
+) -> list[dict[str, Any]]:
+    return (
+        tbl.search(qvec)
+        .metric("cosine")
+        .select([*select, "_distance"])
+        .limit(k)
+        .to_list()
+    )
+
+
+def lance_fts_rows(
+    tbl: lancedb.table.Table,
+    query: str,
+    *,
+    k: int,
+    select: Sequence[str],
+) -> list[dict[str, Any]]:
+    return (
+        tbl.search(query, query_type="fts")
+        .select([*select, "_score"])
+        .limit(k)
+        .to_list()
+    )
+
+
+def lance_exact_rows(
+    tbl: lancedb.table.Table,
+    token: str,
+    *,
+    limit: int,
+    select: Sequence[str],
+) -> list[dict[str, Any]]:
+    return (
+        tbl.search()
+        .where(f"strpos(text, {_sql_quote(token)}) > 0")
+        .select(list(select))
+        .limit(limit)
+        .to_list()
+    )
+
+
+def lance_rows_for_ids(
+    tbl: lancedb.table.Table,
+    ids: Sequence[str],
+    select: Sequence[str],
+) -> dict[str, dict[str, Any]]:
+    by_id: dict[str, dict[str, Any]] = {}
+    wanted = list(dict.fromkeys(str(cid) for cid in ids))
+    for start in range(0, len(wanted), _IN_BATCH_SIZE):
+        batch = wanted[start : start + _IN_BATCH_SIZE]
+        quoted = ", ".join(_sql_quote(cid) for cid in batch)
+        rows = (
+            tbl.search()
+            .where(f"id IN ({quoted})")
+            .select(list(select))
+            .to_list()
+        )
+        for row in rows:
+            cid = str(row.get("id") or "")
+            if cid and row.get("text"):
+                by_id[cid] = row
+    return by_id
+
+
+def lance_delete_ids(tbl: lancedb.table.Table, ids: Sequence[str]) -> None:
+    unique = list(dict.fromkeys(str(cid) for cid in ids))
+    for start in range(0, len(unique), _IN_BATCH_SIZE):
+        batch = unique[start : start + _IN_BATCH_SIZE]
+        quoted = ", ".join(_sql_quote(cid) for cid in batch)
+        tbl.delete(f"id IN ({quoted})")
+
+
 class SpansMixin:
     def _span_select(self, tbl: lancedb.table.Table) -> list[str]:
-        names = set(tbl.schema.names)
-        cols = [c for c in _SELECT_COLUMNS if c in names]
-        return cols or ["id", "text", "source", "page", "ordinal"]
+        return lance_select_columns(tbl, "source")
 
     def count(self) -> int:
         tbl = self._open_table()
@@ -96,26 +216,13 @@ class SpansMixin:
         tbl = self._open_table()
         if tbl is None or not ids:
             return set()
-        found: set[str] = set()
-        unique = list(dict.fromkeys(str(cid) for cid in ids))
-        for start in range(0, len(unique), _IN_BATCH_SIZE):
-            batch = unique[start : start + _IN_BATCH_SIZE]
-            quoted = ", ".join(_sql_quote(cid) for cid in batch)
-            rows = tbl.search().where(f"id IN ({quoted})").select(["id"]).to_list()
-            found.update(str(r["id"]) for r in rows)
-        return found
+        return lance_existing_ids(tbl, ids)
 
     def ids_for_source(self, source: str) -> list[str]:
         tbl = self._open_table()
         if tbl is None:
             return []
-        rows = (
-            tbl.search()
-            .where(f"source = {_sql_quote(source)}")
-            .select(["id"])
-            .to_list()
-        )
-        return [str(r["id"]) for r in rows]
+        return lance_ids_where(tbl, "source", source)
 
     def spans_for_source(self, source: str) -> list[dict[str, Any]]:
         """Full spans for one source, ordered by page then ordinal."""
@@ -135,12 +242,7 @@ class SpansMixin:
         select_cols = self._span_select(tbl)
         seen: set[str] = set()
         for key in keys:
-            found = (
-                tbl.search()
-                .where(f"source = {_sql_quote(key)}")
-                .select(select_cols)
-                .to_list()
-            )
+            found = lance_rows_where(tbl, "source", key, select_cols)
             for row in found:
                 cid = str(row.get("id") or "")
                 if not cid or cid in seen or not row.get("text"):
@@ -306,12 +408,8 @@ class SpansMixin:
         if tbl is None or not ids:
             self.delete_needles_for_ids(ids)
             return
-        unique = list(dict.fromkeys(str(cid) for cid in ids))
-        for start in range(0, len(unique), _IN_BATCH_SIZE):
-            batch = unique[start : start + _IN_BATCH_SIZE]
-            quoted = ", ".join(_sql_quote(cid) for cid in batch)
-            tbl.delete(f"id IN ({quoted})")
-        self.delete_needles_for_ids(unique)
+        lance_delete_ids(tbl, ids)
+        self.delete_needles_for_ids(ids)
 
     def _ensure_fts(self, tbl: lancedb.table.Table) -> None:
         if self._fts_ready:
@@ -345,13 +443,7 @@ class SpansMixin:
         tbl = self._open_table()
         if tbl is None or k <= 0 or tbl.count_rows() == 0:
             return []
-        rows = (
-            tbl.search(qvec)
-            .metric("cosine")
-            .select([*self._span_select(tbl), "_distance"])
-            .limit(k)
-            .to_list()
-        )
+        rows = lance_vector_rows(tbl, qvec, k=k, select=self._span_select(tbl))
         hits: list[dict[str, Any]] = []
         for row in rows:
             text = row.get("text") or ""
@@ -370,12 +462,7 @@ class SpansMixin:
             return []
         self._ensure_fts(tbl)
         try:
-            rows = (
-                tbl.search(query, query_type="fts")
-                .select([*self._span_select(tbl), "_score"])
-                .limit(k)
-                .to_list()
-            )
+            rows = lance_fts_rows(tbl, query, k=k, select=self._span_select(tbl))
         except Exception:
             return []
         hits: list[dict[str, Any]] = []
@@ -396,12 +483,8 @@ class SpansMixin:
         tbl = self._open_table()
         if tbl is None or not token or limit <= 0 or tbl.count_rows() == 0:
             return []
-        rows = (
-            tbl.search()
-            .where(f"strpos(text, {_sql_quote(token)}) > 0")
-            .select(self._span_select(tbl))
-            .limit(limit)
-            .to_list()
+        rows = lance_exact_rows(
+            tbl, token, limit=limit, select=self._span_select(tbl)
         )
         return [_row_to_hit(row, distance=None) for row in rows if row.get("text")]
 
@@ -410,19 +493,7 @@ class SpansMixin:
         if tbl is None or not ids:
             return []
         wanted = list(dict.fromkeys(str(cid) for cid in ids))
-        by_id: dict[str, dict[str, Any]] = {}
-        select_cols = self._span_select(tbl)
-        for start in range(0, len(wanted), _IN_BATCH_SIZE):
-            batch = wanted[start : start + _IN_BATCH_SIZE]
-            quoted = ", ".join(_sql_quote(cid) for cid in batch)
-            rows = (
-                tbl.search()
-                .where(f"id IN ({quoted})")
-                .select(select_cols)
-                .to_list()
-            )
-            for row in rows:
-                cid = str(row.get("id") or "")
-                if cid and row.get("text"):
-                    by_id[cid] = _row_to_hit(row, distance=None)
-        return [by_id[cid] for cid in wanted if cid in by_id]
+        rows = lance_rows_for_ids(tbl, wanted, self._span_select(tbl))
+        return [
+            _row_to_hit(rows[cid], distance=None) for cid in wanted if cid in rows
+        ]

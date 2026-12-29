@@ -303,6 +303,14 @@ def ingest_cmd(
     Incremental ingest reuses current shadows and applies review prefers.
     """
     bar = _progress()
+    from grain.store import init_corpus
+
+    try:
+        init_corpus(load_settings())
+    except Exception as exc:
+        bar.close()
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
     mill, report = open_mill(
         warmup=True,
         chat=False,

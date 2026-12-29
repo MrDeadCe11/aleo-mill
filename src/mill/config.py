@@ -93,6 +93,7 @@ class Settings:
     llm_stages: tuple[str, ...] = ()  # opt-in: "rewrite", "assess"
     store_backend: str = DEFAULT_STORE_BACKEND  # registered in grain.store.open_store
     lance_dir: Path = ROOT / "data" / "processed" / "lance"
+    corpus_id: str = ""
     ingest_batch_size: int = DEFAULT_INGEST_BATCH_SIZE
     retrieve_max_per_source: int = DEFAULT_RETRIEVE_MAX_PER_SOURCE  # 0 disables cap
     ingest_max_file_bytes: int = 0  # 0 = no cap; else fail oversized files explicitly
@@ -498,6 +499,8 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
     _spec("COLLECTION_NAME", "collection_name", "paths", "Collection", "str", "corpus",
           requires_rebuild=True, gui_section="paths", reload_runtime=True,
           validate_fn=_validate_nonempty),
+    _spec("CORPUS_ID", "corpus_id", "paths", "Corpus id", "str", "",
+          gui_section="paths", reload_runtime=True),
     _spec("TOP_K", "top_k", "retrieval", "TOP_K (recall pool)", "int", str(DEFAULT_TOP_K),
           gui_section="query_scoring", reset_tuning=True,
           validate_fn=lambda v: _validate_int(v, minimum=1)),

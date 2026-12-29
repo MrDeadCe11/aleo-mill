@@ -13,15 +13,20 @@ from grain.store.manifest import (
     MANIFEST_STATUS_SKIPPED,
     FileManifest,
 )
-from grain.store.store import LanceStore, SpanStore, open_store
+from grain.store.corpus import CorpusError, CorpusStore, init_corpus
+from grain.store.store import LanceStore, SpanStore, open_store, open_store_for_write
 
 __all__ = [
     "MANIFEST_STATUS_DUPLICATE",
     "MANIFEST_STATUS_FAILED",
     "MANIFEST_STATUS_OK",
     "MANIFEST_STATUS_SKIPPED",
+    "CorpusError",
+    "CorpusStore",
     "FileManifest",
     "LanceStore",
     "SpanStore",
+    "init_corpus",
     "open_store",
+    "open_store_for_write",
 ]

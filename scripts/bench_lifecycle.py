@@ -246,7 +246,11 @@ def corpus_state(store, tables: dict[str, dict[str, Any]]) -> dict[str, Any]:
     return {
         "spans": len(spans),
         "manifest": len(store.list_manifest()),
-        "needles": tables.get(f"{store.table_name}__needles", {}).get("rows", 0),
+        "needles": (
+            int(store._con.execute("SELECT count(*) FROM needles").fetchone()[0])
+            if hasattr(store, "_con")
+            else tables.get(f"{store.table_name}__needles", {}).get("rows", 0)
+        ),
         "digest": digest.hexdigest(),
     }
 
@@ -341,7 +345,7 @@ def run_workload(root: Path, documents: int, cycles: int) -> dict[str, Any]:
         raise ValueError(f"need more than {EDIT_DOCUMENT} documents and at least one cycle")
     started = time.perf_counter()
     from grain.ingest import Ingestor
-    from grain.store import open_store
+    from grain.store import open_store_for_write
     from mill.runtime import Mill
 
     import_s = time.perf_counter() - started
@@ -359,11 +363,11 @@ def run_workload(root: Path, documents: int, cycles: int) -> dict[str, Any]:
         peak_reset = _reset_peak()
         before = emb.snapshot()
         t0 = time.perf_counter()
-        store = open_store(settings)
+        store = open_store_for_write(settings)
         written = Ingestor(settings, embeddings=emb, store=store).run()
         wall = time.perf_counter() - t0
         after = emb.snapshot()
-        tables = table_stats(settings.lance_dir)
+        tables = table_stats(store.path)
         phases.append(
             {
                 "name": name,
@@ -402,7 +406,7 @@ def run_workload(root: Path, documents: int, cycles: int) -> dict[str, Any]:
     wall = time.perf_counter() - t0
     walls = [row["wall_s"] for row in cycle_rows]
     rss = [row["rss_bytes"] for row in cycle_rows if row["rss_bytes"] is not None]
-    tables = table_stats(settings.lance_dir)
+    tables = table_stats(mill.store.path)
     phases.append(
         {
             "name": "query_reload",

@@ -15,9 +15,9 @@ def normalize_source(source: str | Path) -> str:
     return str(Path(source).resolve())
 
 
-def span_id(source: str | Path, page: int, ordinal: int, text: str) -> str:
-    """sha256(source, page, ordinal, text) truncated to 16 hex chars (8 bytes)."""
-    payload = f"{normalize_source(source)}\n{int(page)}\n{int(ordinal)}\n{text}"
+def span_id(source_key: str, page: int, ordinal: int, text: str) -> str:
+    """sha256(source_key, page, ordinal, text) truncated to 16 hex chars (8 bytes)."""
+    payload = f"{source_key}\n{int(page)}\n{int(ordinal)}\n{text}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 

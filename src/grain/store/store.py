@@ -193,7 +193,18 @@ class LanceStore(SpansMixin, ManifestMixin, NeedlesMixin, TableMixin):
 
 
 def open_store(settings: Settings) -> SpanStore:
-    """Construct the active SpanStore for `settings.store_backend`."""
+    """Open a bound corpus. Missing, legacy, or incompatible indexes fail closed."""
     if settings.store_backend == "lance":
-        return LanceStore(settings.lance_dir, settings.collection_name)
+        from grain.store.corpus import open_corpus_store
+
+        return open_corpus_store(settings)
+    raise ValueError(f"Unsupported store_backend={settings.store_backend!r}")
+
+
+def open_store_for_write(settings: Settings, *, rebuild: bool = False) -> SpanStore:
+    """Initialize an empty corpus when needed, then open it for writes."""
+    if settings.store_backend == "lance":
+        from grain.store.corpus import open_store_for_write as _open_write
+
+        return _open_write(settings, rebuild=rebuild)
     raise ValueError(f"Unsupported store_backend={settings.store_backend!r}")

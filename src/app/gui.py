@@ -544,8 +544,10 @@ def main() -> None:
 
         from grain.structure import ok_sidecar_coverage
 
+        if not mill.index_ready:
+            return "Index is not open. Ingest to create a corpus."
         cov = corpus_coverage_for(mill.settings, store=mill.store)
-        chunks = mill.store.count() if mill.index_ready else 0
+        chunks = mill.store.count()
         extras = []
         if cov.skipped:
             extras.append(f"{len(cov.skipped)} skip_index")
@@ -638,6 +640,10 @@ def main() -> None:
             else:
                 status_var.set("Warmup warnings: " + "; ".join(report.errors) + notice)
                 set_controls(report.embeddings_ok and report.index_ok)
+                if report.embeddings_ok:
+                    ingest_btn.configure(state="normal")
+                    rebuild_btn.configure(state="normal")
+                    browse_import_btn.configure(state="normal")
                 save_btn.configure(state="normal")
                 reset_btn.configure(state="normal")
 

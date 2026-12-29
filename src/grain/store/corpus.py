@@ -1,0 +1,1488 @@
+"""Corpus identity, `source_key` mapping, and the SQLite + Lance CorpusStore.
+
+New corpora keep only `spans` in LanceDB. Documents, needles, stamps and roots
+live in `corpora/<id>/state.db`. Host paths are resolved at OS boundaries.
+Legacy four-table Lance indexes fail closed until a later adoption checkpoint.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import tempfile
+import threading
+import uuid
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+import warnings
+
+import lancedb
+from lancedb.index import FTS
+
+from grain.needles.model import Needle
+from grain.store.manifest import (
+    MANIFEST_STATUS_DUPLICATE,
+    MANIFEST_STATUS_OK,
+    FileManifest,
+)
+from grain.store.spans import (
+    _normalize_headings,
+    lance_delete_ids,
+    lance_exact_rows,
+    lance_existing_ids,
+    lance_fts_rows,
+    lance_ids_where,
+    lance_rows_for_ids,
+    lance_rows_where,
+    lance_select_columns,
+    lance_vector_rows,
+    span_schema,
+)
+from grain.store.sqlite import (
+    STATE_USER_VERSION,
+    SchemaError,
+    open_state_db,
+    open_state_db_existing,
+    user_version,
+)
+from grain.store.table import _IN_BATCH_SIZE, _sql_quote
+from mill.config import Settings
+from mill.stamp import index_stamp_for
+from mill.version import INDEX_VERSION
+
+DEFAULT_ROOT_ID = "default"
+REGISTRY_SCHEMA_VERSION = 1
+_ROOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_CORPUS_ID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+
+
+class CorpusError(RuntimeError):
+    """Non-sensitive corpus binding or identity failure."""
+
+
+class CorpusNotInitialized(CorpusError):
+    """No bound corpus exists yet for this collection."""
+
+
+class StampMismatchError(CorpusError):
+    """A valid index was built with different settings."""
+
+
+def corpora_dir(lance_dir: Path) -> Path:
+    return Path(lance_dir) / "corpora"
+
+
+def registry_path(lance_dir: Path) -> Path:
+    return corpora_dir(lance_dir) / "registry.json"
+
+
+def corpus_dir(lance_dir: Path, corpus_id: str) -> Path:
+    _require_corpus_id(corpus_id)
+    return corpora_dir(lance_dir) / corpus_id
+
+
+def state_db_path(lance_dir: Path, corpus_id: str) -> Path:
+    return corpus_dir(lance_dir, corpus_id) / "state.db"
+
+
+def spans_lance_dir(lance_dir: Path, corpus_id: str) -> Path:
+    return corpus_dir(lance_dir, corpus_id) / "lance"
+
+
+def _require_corpus_id(corpus_id: str) -> str:
+    value = str(corpus_id or "").strip().lower()
+    if not _CORPUS_ID_RE.fullmatch(value):
+        raise CorpusError("corpus id is invalid")
+    return value
+
+
+def _require_root_id(root_id: str) -> str:
+    value = str(root_id or "").strip()
+    if not _ROOT_ID_RE.fullmatch(value):
+        raise CorpusError("root id is invalid")
+    return value
+
+
+def normalize_rel_path(rel: str) -> str:
+    """POSIX relative path with no absolute, `..`, empty, or NUL segments."""
+    text = str(rel or "")
+    if not text or "\0" in text:
+        raise CorpusError("relative path is invalid")
+    if text.startswith("/") or Path(text).is_absolute():
+        raise CorpusError("relative path is invalid")
+    parts: list[str] = []
+    for part in text.replace("\\", "/").split("/"):
+        if part in {"", "."}:
+            continue
+        if part == ".." or "\0" in part:
+            raise CorpusError("relative path is invalid")
+        parts.append(part)
+    if not parts:
+        raise CorpusError("relative path is invalid")
+    return "/".join(parts)
+
+
+def make_source_key(root_id: str, rel_path: str) -> str:
+    return f"{_require_root_id(root_id)}:{normalize_rel_path(rel_path)}"
+
+
+def parse_source_key(source_key: str) -> tuple[str, str]:
+    text = str(source_key or "")
+    if "\0" in text or ":" not in text:
+        raise CorpusError("source key is invalid")
+    root_id, rel = text.split(":", 1)
+    return _require_root_id(root_id), normalize_rel_path(rel)
+
+
+def configured_roots(settings: Settings) -> dict[str, Path]:
+    return {DEFAULT_ROOT_ID: Path(settings.raw_docs_dir)}
+
+
+def path_to_source_key(
+    path: str | Path,
+    roots: dict[str, Path],
+    *,
+    root_id: str = DEFAULT_ROOT_ID,
+) -> str:
+    """Map a host path to `source_key` through the bound corpus root."""
+    root_id = _require_root_id(root_id)
+    if root_id not in roots:
+        raise CorpusError("corpus root is not bound")
+    root = Path(roots[root_id])
+    try:
+        root_resolved = root.resolve(strict=True)
+    except OSError as exc:
+        raise CorpusError("corpus root is unavailable") from exc
+    candidate = Path(path)
+    try:
+        resolved = candidate.resolve(strict=False)
+        rel = resolved.relative_to(root_resolved)
+    except (OSError, ValueError) as exc:
+        raise CorpusError("path is outside the corpus root") from exc
+    if ".." in rel.parts:
+        raise CorpusError("path is outside the corpus root")
+    return make_source_key(root_id, rel.as_posix())
+
+
+def source_key_to_path(source_key: str, roots: dict[str, Path]) -> Path:
+    """Resolve `source_key` to a host path through the bound corpus root."""
+    root_id, rel = parse_source_key(source_key)
+    if root_id not in roots:
+        raise CorpusError("corpus root is not bound")
+    root = Path(roots[root_id])
+    try:
+        root_resolved = root.resolve(strict=True)
+    except OSError as exc:
+        raise CorpusError("corpus root is unavailable") from exc
+    candidate = (root_resolved / rel).resolve(strict=False)
+    try:
+        candidate.relative_to(root_resolved)
+    except ValueError as exc:
+        raise CorpusError("path is outside the corpus root") from exc
+    return candidate
+
+
+def source_key_for_path(path: str | Path, raw_docs_dir: Path) -> str:
+    return path_to_source_key(path, {DEFAULT_ROOT_ID: Path(raw_docs_dir)})
+
+
+def canonicalize_source_key(source_key: str, roots: dict[str, Path]) -> str:
+    """Return a normalized key whose root is bound and still contained."""
+    root_id, rel = parse_source_key(source_key)
+    canonical = make_source_key(root_id, rel)
+    source_key_to_path(canonical, roots)
+    return canonical
+
+
+def _reject_symlink(path: Path, label: str) -> None:
+    if path.is_symlink():
+        raise CorpusError(f"{label} is a symlink")
+
+
+def legacy_lance_present(lance_dir: Path, collection: str) -> bool:
+    root = Path(lance_dir)
+    if not root.is_dir():
+        return False
+    names = (
+        collection,
+        f"{collection}__files",
+        f"{collection}__meta",
+        f"{collection}__needles",
+    )
+    for name in names:
+        if (root / f"{name}.lance").exists() or (root / name).exists():
+            return True
+    return False
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _reject_symlink(path, "registry")
+    body = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".registry.", dir=path.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def load_registry(lance_dir: Path) -> dict[str, Any] | None:
+    path = registry_path(lance_dir)
+    _reject_symlink(path, "registry")
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise CorpusError("corpus registry is unreadable") from exc
+    if not isinstance(payload, dict):
+        raise CorpusError("corpus registry is invalid")
+    try:
+        version = int(payload.get("schema_version"))
+    except (TypeError, ValueError) as exc:
+        raise CorpusError("corpus registry schema is invalid") from exc
+    if version != REGISTRY_SCHEMA_VERSION:
+        raise CorpusError("corpus registry schema is unsupported")
+    collections = payload.get("collections")
+    if not isinstance(collections, dict) or not collections:
+        raise CorpusError("corpus registry is invalid")
+    cleaned: dict[str, str] = {}
+    for name, corpus_id in collections.items():
+        key = str(name or "").strip()
+        if not key:
+            raise CorpusError("corpus registry is invalid")
+        cleaned[key] = _require_corpus_id(str(corpus_id))
+    return {"schema_version": version, "collections": cleaned}
+
+
+def resolve_corpus_id(settings: Settings) -> str:
+    """Return the bound corpus id or raise a non-sensitive diagnostic."""
+    lance_dir = Path(settings.lance_dir)
+    collection = str(settings.collection_name or "").strip()
+    if not collection:
+        raise CorpusError("collection name is missing")
+    if legacy_lance_present(lance_dir, collection):
+        raise CorpusError("legacy index is unbound")
+    requested = str(getattr(settings, "corpus_id", "") or "").strip().lower()
+    registry = load_registry(lance_dir)
+    mapped = None
+    if registry is not None:
+        mapped = registry["collections"].get(collection)
+        if mapped is None and not requested:
+            raise CorpusError("collection is not registered")
+        if mapped is not None and requested and mapped != requested:
+            raise CorpusError("corpus binding is ambiguous")
+    if requested:
+        corpus_id = _require_corpus_id(requested)
+    elif mapped:
+        corpus_id = mapped
+    else:
+        raise CorpusNotInitialized("corpus is not initialized")
+    db_path = state_db_path(lance_dir, corpus_id)
+    if not db_path.is_file():
+        raise CorpusError("corpus state is missing")
+    return corpus_id
+
+
+def _root_available(path: Path) -> Path:
+    try:
+        resolved = Path(path).resolve(strict=True)
+    except OSError as exc:
+        raise CorpusError("corpus root is unavailable") from exc
+    if not resolved.is_dir():
+        raise CorpusError("corpus root is unavailable")
+    return resolved
+
+
+def _read_roots(con: sqlite3.Connection) -> dict[str, Path]:
+    rows = con.execute("SELECT root_id, path FROM corpus_roots").fetchall()
+    roots: dict[str, Path] = {}
+    for root_id, path in rows:
+        roots[str(root_id)] = Path(str(path))
+    if DEFAULT_ROOT_ID not in roots:
+        raise CorpusError("corpus root is missing")
+    return roots
+
+
+def corpus_stamp(settings: Settings, review=None) -> dict[str, Any]:
+    """Use the same file/page reader choices on open and on targeted ingest."""
+    if review is None:
+        from grain.readers.review import load_review, review_path
+
+        review = load_review(review_path(settings))
+    readers = frozenset(
+        name
+        for entry in review.files.values()
+        if not entry.skip_index
+        for name in (entry.prefer, *(page.prefer for page in entry.pages.values()))
+        if name
+    )
+    return index_stamp_for(settings, review_readers=readers)
+
+
+def _verify_stamp(
+    settings: Settings,
+    stamp: object,
+    *,
+    published: bool,
+    model: str,
+    allow_drift: bool = False,
+) -> None:
+    text = str(stamp or "").strip()
+    if not text:
+        if published:
+            raise CorpusError("index stamp is missing")
+        return
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise CorpusError("index stamp is invalid") from exc
+    expected = corpus_stamp(settings)
+    if (
+        not isinstance(parsed, dict)
+        or parsed.get("embedding_model") != model
+        or parsed.get("collection_name") != settings.collection_name
+        or parsed.get("index_version") != INDEX_VERSION
+        or parsed.get("store_backend") != settings.store_backend
+        or parsed.keys() - {"model_pins"} != expected.keys() - {"model_pins"}
+        or not isinstance(parsed.get("model_pins", {}), dict)
+    ):
+        raise CorpusError("index stamp is invalid")
+    if not allow_drift and json.dumps(parsed, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise StampMismatchError("index stamp is invalid")
+
+
+def _publication_state(con: sqlite3.Connection) -> tuple[int, int, int]:
+    docs = int(con.execute("SELECT count(*) FROM documents").fetchone()[0])
+    needles = int(con.execute("SELECT count(*) FROM needles").fetchone()[0])
+    row = con.execute(
+        "SELECT spans_lance_version FROM active_state WHERE one = 1"
+    ).fetchone()
+    if row is None:
+        raise CorpusError("corpus state is missing")
+    return docs, needles, int(row[0])
+
+
+def _verify_binding(
+    settings: Settings,
+    corpus_id: str,
+    con: sqlite3.Connection,
+    *,
+    allow_drift: bool = False,
+    staging: Path | None = None,
+) -> dict[str, Path]:
+    version = user_version(con)
+    if version != STATE_USER_VERSION:
+        raise CorpusError("corpus schema version is unsupported")
+    row = con.execute(
+        "SELECT corpus_id, collection, embedding_model, embedding_dim, index_version, stamp "
+        "FROM corpus_meta WHERE one = 1"
+    ).fetchone()
+    if row is None:
+        raise CorpusError("corpus metadata is missing")
+    stored_id, collection, model, dim, index_version, stamp = row
+    if str(stored_id) != corpus_id:
+        raise CorpusError("corpus id does not match")
+    if str(collection) != str(settings.collection_name):
+        raise CorpusError("collection does not match")
+    if str(index_version) != str(INDEX_VERSION):
+        raise CorpusError("index version does not match")
+    if not allow_drift and str(model) != str(settings.embedding_model):
+        raise StampMismatchError("embedding model does not match; re-run with --rebuild")
+    roots = _read_roots(con)
+    configured = configured_roots(settings)
+    for root_id, stored in roots.items():
+        if root_id not in configured:
+            raise CorpusError("indexed corpus root is not configured")
+        stored_resolved = _root_available(stored)
+        configured_resolved = _root_available(configured[root_id])
+        if stored_resolved != configured_resolved:
+            raise CorpusError("corpus root does not match")
+    dim_i = int(dim)
+    docs, needles, recorded = _publication_state(con)
+    if dim_i < 0 or recorded < 0:
+        raise CorpusError("corpus state is invalid")
+    published = bool(dim_i or recorded or needles or con.execute(
+        "SELECT 1 FROM documents WHERE chunk_count > 0 LIMIT 1"
+    ).fetchone())
+    lance = staging or _published_path(settings, corpus_id, con)
+    if not lance.is_dir() or lance.is_symlink():
+        raise CorpusError("span table is missing")
+    table = None
+    span_count = 0
+    lance_version = 0
+    if lance.exists():
+        db = lancedb.connect(str(lance))
+        listing = db.list_tables()
+        names = set(listing.tables if hasattr(listing, "tables") else list(listing))
+        if "spans" in names:
+            table = db.open_table("spans")
+            span_count = int(table.count_rows())
+            lance_version = int(table.version)
+            schema_dim = table.schema.field("vector").type.list_size
+            if dim_i <= 0 or int(schema_dim) != dim_i:
+                raise CorpusError("embedding dimension does not match")
+            if "source_key" not in set(table.schema.names):
+                raise CorpusError("span identity is incompatible")
+    if table is None and published:
+        raise CorpusError("span table is missing")
+    if staging is None:
+        if recorded > 0 and lance_version != recorded:
+            raise CorpusError("span table version does not match")
+        if table is not None and span_count > 0 and recorded == 0:
+            raise CorpusError("span table is unpublished")
+        _verify_stamp(
+            settings,
+            stamp,
+            published=published or bool(docs),
+            model=str(model),
+            allow_drift=allow_drift,
+        )
+    return {root_id: Path(path) for root_id, path in roots.items()}
+
+
+def _published_path(settings: Settings, corpus_id: str, con: sqlite3.Connection) -> Path:
+    """During replacement, the old SQLite revision still names the saved directory."""
+    path = spans_lance_dir(settings.lance_dir, corpus_id)
+    row = con.execute("SELECT revision FROM active_state WHERE one = 1").fetchone()
+    if row is None:
+        raise CorpusError("corpus state is missing")
+    previous = path.with_name(f".previous-{row[0]}")
+    return previous if previous.exists() else path
+
+
+def _sync_path(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_lance(path: Path) -> None:
+    """Any traversal or sync failure aborts publication."""
+    def fail(error: OSError) -> None:
+        raise error
+
+    directories = []
+    for directory, children, files in path.walk(on_error=fail):
+        directories.append(directory)
+        for name in files:
+            _sync_path(directory / name)
+    for directory in reversed(directories):
+        _sync_path(directory)
+    _sync_path(path.parent)
+
+
+def init_corpus(settings: Settings, *, rebuild: bool = False) -> str:
+    """Create an empty bound corpus. Refuses legacy indexes and existing bindings."""
+    if settings.store_backend != "lance":
+        raise CorpusError(f"unsupported store backend {settings.store_backend!r}")
+    lance_dir = Path(settings.lance_dir)
+    collection = str(settings.collection_name or "").strip()
+    if not collection:
+        raise CorpusError("collection name is missing")
+    if legacy_lance_present(lance_dir, collection):
+        raise CorpusError("legacy index is unbound")
+    _root_available(settings.raw_docs_dir)
+    requested = str(getattr(settings, "corpus_id", "") or "").strip().lower()
+    registry = load_registry(lance_dir)
+    parent = corpora_dir(lance_dir)
+    if registry is None and parent.exists() and any(parent.iterdir()):
+        if requested and state_db_path(lance_dir, _require_corpus_id(requested)).is_file():
+            return _validate_existing(settings, requested, rebuild=rebuild)
+        raise CorpusError("corpus registry is missing")
+    if registry is not None and collection in registry["collections"]:
+        existing = registry["collections"][collection]
+        if requested and requested != existing:
+            raise CorpusError("corpus binding is ambiguous")
+        return _validate_existing(settings, existing, rebuild=rebuild)
+    corpus_id = _require_corpus_id(requested) if requested else str(uuid.uuid4())
+    target = corpus_dir(lance_dir, corpus_id)
+    if target.exists():
+        raise CorpusError("corpus id is already present")
+    target.mkdir(parents=True, exist_ok=False)
+    try:
+        os.chmod(target, 0o700)
+        con = open_state_db(state_db_path(lance_dir, corpus_id))
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute(
+                "INSERT INTO corpus_meta ("
+                "one, corpus_id, collection, embedding_model, embedding_dim, "
+                "index_version, stamp) VALUES (1, ?, ?, ?, 0, ?, '')",
+                (
+                    corpus_id,
+                    collection,
+                    settings.embedding_model,
+                    str(INDEX_VERSION),
+                ),
+            )
+            con.execute(
+                "INSERT INTO corpus_roots (root_id, path) VALUES (?, ?)",
+                (DEFAULT_ROOT_ID, str(Path(settings.raw_docs_dir).resolve())),
+            )
+            con.execute(
+                "INSERT INTO active_state (one, revision, spans_gen, spans_lance_version) "
+                "VALUES (1, 0, 1, 0)"
+            )
+            con.execute("COMMIT")
+        except Exception:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
+        finally:
+            con.close()
+        spans_lance_dir(lance_dir, corpus_id).mkdir(parents=True, exist_ok=True)
+        collections = dict(registry["collections"]) if registry is not None else {}
+        collections[collection] = corpus_id
+        _atomic_write_json(
+            registry_path(lance_dir),
+            {"schema_version": REGISTRY_SCHEMA_VERSION, "collections": collections},
+        )
+    except Exception:
+        # Leave a partial directory only if the registry was not published.
+        raise
+    return corpus_id
+
+
+def _validate_existing(settings: Settings, corpus_id: str, *, rebuild: bool) -> str:
+    store = open_corpus_store(settings, rebuild=rebuild)
+    try:
+        if store.corpus_id != corpus_id:
+            raise CorpusError("corpus binding is ambiguous")
+        return corpus_id
+    finally:
+        store.close()
+
+
+def open_store_for_write(settings: Settings, *, rebuild: bool = False) -> CorpusStore:
+    """Writer entry: initialize an empty corpus when none is bound, then open."""
+    try:
+        resolve_corpus_id(settings)
+    except CorpusNotInitialized:
+        init_corpus(settings)
+    return open_corpus_store(settings, rebuild=rebuild)
+
+
+def open_corpus_store(settings: Settings, *, rebuild: bool = False) -> CorpusStore:
+    corpus_id = resolve_corpus_id(settings)
+    try:
+        con = open_state_db_existing(
+            state_db_path(settings.lance_dir, corpus_id),
+            check_same_thread=False,
+        )
+    except (SchemaError, sqlite3.Error) as exc:
+        raise CorpusError("corpus schema version is unsupported") from exc
+    try:
+        roots = _verify_binding(settings, corpus_id, con, allow_drift=rebuild)
+        return CorpusStore(settings, corpus_id, con, roots)
+    except Exception:
+        con.close()
+        raise
+
+
+def _row_to_hit(
+    row: dict[str, Any],
+    source: str,
+    *,
+    distance: float | None = None,
+    cosine: float | None = None,
+    bm25: float | None = None,
+) -> dict[str, Any]:
+    headings = _normalize_headings(row.get("headings"))
+    hit: dict[str, Any] = {
+        "id": str(row["id"]),
+        "text": str(row.get("text") or ""),
+        "headings": headings,
+        "metadata": {
+            "source": source,
+            "source_key": str(row.get("source_key") or ""),
+            "page": int(row.get("page", 0)),
+            "ordinal": int(row.get("ordinal", 0)),
+            "role": str(row.get("role") or "body"),
+            "headings": headings,
+        },
+        "distance": distance,
+    }
+    if cosine is not None:
+        hit["cosine"] = cosine
+    if bm25 is not None:
+        hit["bm25"] = bm25
+    return hit
+
+
+class CorpusStore:
+    """SpanStore for a bound corpus: Lance spans + SQLite documents/needles/meta."""
+
+    backend = "lance"
+
+    def __init__(
+        self,
+        settings: Settings,
+        corpus_id: str,
+        con: sqlite3.Connection,
+        roots: dict[str, Path],
+    ) -> None:
+        self.settings = settings
+        self.corpus_id = corpus_id
+        self.path = _published_path(settings, corpus_id, con)
+        self.table_name = "spans"
+        self._con = con
+        self._roots = roots
+        self._staging: Path | None = None
+        self._allow_drift = False
+        self._lock = threading.RLock()
+        self._db: lancedb.DBConnection | None = None
+        self._table: lancedb.table.Table | None = None
+        self._fts_ready = False
+        self._span_writes = 0
+        self._revision = self._read_revision()
+
+    def _read_revision(self) -> int:
+        row = self._con.execute(
+            "SELECT revision FROM active_state WHERE one = 1"
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def rebind(self, settings: Settings) -> None:
+        if self._staging is not None:
+            raise CorpusError("corpus ingest in progress")
+        self._bind(settings)
+
+    def _bind(self, settings: Settings, *, allow_drift: bool = False) -> None:
+        current_id = resolve_corpus_id(settings)
+        if current_id != self.corpus_id or settings.store_backend != self.backend:
+            raise CorpusError("corpus handle is stale")
+        if Path(settings.lance_dir).resolve() != Path(self.settings.lance_dir).resolve():
+            raise CorpusError("corpus handle is stale")
+        roots = _verify_binding(
+            settings, self.corpus_id, self._con,
+            allow_drift=allow_drift, staging=self._staging,
+        )
+        revision = self._read_revision()
+        path = self._staging or _published_path(settings, self.corpus_id, self._con)
+        if revision != self._revision or self.path != path:
+            self._db = None
+            self._table = None
+            self._fts_ready = False
+            self._revision = revision
+        self.settings = settings
+        self.path = path
+        self._roots = roots
+
+    def _revalidate(self) -> None:
+        self._bind(
+            self.settings,
+            allow_drift=self._staging is not None and self._allow_drift,
+        )
+
+    def close(self) -> None:
+        self._con.close()
+        self._table = self._db = None
+
+    @contextmanager
+    def ingest_session(self, settings: Settings, *, rebuild: bool) -> Iterator[None]:
+        """Keep in-progress Lance changes private until the SQLite commit."""
+        with self._lock:
+            original = self.settings
+            live = spans_lance_dir(settings.lance_dir, self.corpus_id)
+            self._con.execute("BEGIN IMMEDIATE")
+            try:
+                self._bind(settings, allow_drift=rebuild)
+                if self.path != live:
+                    raise CorpusError("interrupted publication requires recovery")
+                previous = live.with_name(f".previous-{self._revision}")
+                self._allow_drift = rebuild
+                with tempfile.TemporaryDirectory(dir=live.parent, prefix=".ingest-") as tmp:
+                    staged = Path(tmp) / "lance"
+                    if rebuild:
+                        staged.mkdir()
+                    else:
+                        if not live.is_dir() or live.is_symlink():
+                            raise CorpusError("span table is missing")
+                        shutil.copytree(live, staged, symlinks=True)
+                    self.path = self._staging = staged
+                    self._db = self._table = None
+                    self._fts_ready = False
+                    yield
+                    self.finalize_ingest()
+                    self._db = self._table = None
+                    live.rename(previous)
+                    try:
+                        _sync_path(live.parent)
+                        staged.rename(live)
+                        _sync_path(live.parent)
+                        self._con.execute("COMMIT")
+                    except BaseException:
+                        if self._con.in_transaction:
+                            if live.exists():
+                                live.rename(staged)
+                            previous.rename(live)
+                        raise
+                shutil.rmtree(previous)
+            except BaseException:
+                if self._con.in_transaction:
+                    self._con.execute("ROLLBACK")
+                    self.settings = original
+                raise
+            finally:
+                self._staging = None
+                self._allow_drift = False
+                self.path = _published_path(self.settings, self.corpus_id, self._con)
+                self._db = self._table = None
+                self._revision = self._read_revision()
+                self._fts_ready = False
+                self._span_writes = 0
+
+    def _connect(self) -> lancedb.DBConnection:
+        if self._db is None:
+            if not self.path.exists():
+                raise CorpusError("span table is missing")
+            self._db = lancedb.connect(str(self.path))
+        return self._db
+
+    def _table_names(self) -> set[str]:
+        if not self.path.exists() and self._db is None:
+            return set()
+        listing = self._connect().list_tables()
+        names = listing.tables if hasattr(listing, "tables") else list(listing)
+        return set(names)
+
+    def _open_table(self) -> lancedb.table.Table | None:
+        if self._table is not None:
+            return self._table
+        if self.table_name not in self._table_names():
+            return None
+        self._table = self._connect().open_table(self.table_name)
+        return self._table
+
+    def _span_select(self, tbl: lancedb.table.Table) -> list[str]:
+        return lance_select_columns(tbl, "source_key")
+
+    def _host_path(self, source_key: str) -> str:
+        return str(source_key_to_path(source_key, self._roots))
+
+    def _key_for(self, source: str) -> str:
+        text = str(source or "")
+        if not text:
+            raise CorpusError("source key is invalid")
+        if ":" in text and not text.startswith("/") and not Path(text).is_absolute():
+            root_id = text.split(":", 1)[0]
+            if _ROOT_ID_RE.fullmatch(root_id):
+                return canonicalize_source_key(text, self._roots)
+        return path_to_source_key(text, self._roots)
+
+    def _hits(self, rows: Sequence[dict[str, Any]], **scores: Any) -> list[dict[str, Any]]:
+        hits = []
+        for row in rows:
+            key = str(row.get("source_key") or "")
+            if not key or not row.get("text"):
+                continue
+            hits.append(_row_to_hit(row, self._host_path(key), **scores))
+        return hits
+
+    def count(self) -> int:
+        self._revalidate()
+        tbl = self._open_table()
+        if tbl is None:
+            return 0
+        return int(tbl.count_rows())
+
+    def existing_ids(self, ids: Sequence[str]) -> set[str]:
+        self._revalidate()
+        tbl = self._open_table()
+        if tbl is None or not ids:
+            return set()
+        return lance_existing_ids(tbl, ids)
+
+    def ids_for_source(self, source: str) -> list[str]:
+        self._revalidate()
+        tbl = self._open_table()
+        if tbl is None:
+            return []
+        key = self._key_for(source)
+        return lance_ids_where(tbl, "source_key", key)
+
+    def spans_for_source(self, source: str) -> list[dict[str, Any]]:
+        self._revalidate()
+        tbl = self._open_table()
+        if tbl is None or not source:
+            return []
+        key = self._key_for(source)
+        rows = lance_rows_where(tbl, "source_key", key, self._span_select(tbl))
+        hits = self._hits(rows)
+        hits.sort(
+            key=lambda hit: (
+                int((hit.get("metadata") or {}).get("page") or 0),
+                int((hit.get("metadata") or {}).get("ordinal") or 0),
+                str(hit.get("id") or ""),
+            )
+        )
+        return hits
+
+    def _note_span_write(self, tbl: lancedb.table.Table | None) -> None:
+        self._span_writes += 1
+        if self._span_writes >= 200 and tbl is not None:
+            self._optimize_table(tbl)
+            self._span_writes = 0
+            self._table = None
+
+    def iter_spans(self) -> Iterable[dict[str, Any]]:
+        with self._lock:
+            self._revalidate()
+            tbl = self._open_table()
+            if tbl is None or tbl.count_rows() == 0:
+                return
+            cols = [
+                c
+                for c in ("id", "text", "source_key", "page", "ordinal", "role", "headings")
+                if c in set(tbl.schema.names)
+            ]
+            if "id" not in cols or "text" not in cols:
+                return
+            rows: list[dict[str, Any]] = []
+            for batch in tbl.search().select(cols).to_batches():
+                for row in batch.to_pylist():
+                    key = str(row.get("source_key") or "")
+                    row["source"] = self._host_path(key) if key else ""
+                    rows.append(row)
+        yield from rows
+
+    def _ensure_document(self, source_key: str) -> None:
+        self._con.execute(
+            "INSERT OR IGNORE INTO documents "
+            "(source_key, sha256, mtime, size, status) VALUES (?, '', 0, 0, 'ok')",
+            (source_key,),
+        )
+
+    def upsert(
+        self,
+        chunks: Sequence[dict[str, Any]],
+        vectors: Sequence[list[float]],
+    ) -> int:
+        if len(chunks) != len(vectors):
+            raise ValueError("expected one vector per span")
+        if not chunks:
+            self._revalidate()
+            return 0
+        if self._staging is None:
+            with self.ingest_session(self.settings, rebuild=False):
+                return self.upsert(chunks, vectors)
+        self._revalidate()
+        widths = {len(vector) for vector in vectors}
+        if len(widths) != 1 or 0 in widths:
+            raise ValueError("span vectors must have one common positive dimension")
+        (dim,) = widths
+        tbl = self._open_table()
+        if tbl is not None and tbl.schema.field("vector").type.list_size != dim:
+            raise ValueError("span vector dimension does not match the stored schema")
+        stored_dim = int(
+            self._con.execute(
+                "SELECT embedding_dim FROM corpus_meta WHERE one = 1"
+            ).fetchone()[0]
+        )
+        if stored_dim not in {0, dim}:
+            raise ValueError("span vector dimension does not match the stored schema")
+
+        rows = []
+        for chunk, vec in zip(chunks, vectors, strict=True):
+            key = self._key_for(str(chunk["path"]))
+            self._ensure_document(key)
+            rows.append(
+                {
+                    "id": str(chunk["id"]),
+                    "text": str(chunk["chunk"]),
+                    "source_key": key,
+                    "page": int(chunk["page_number"]),
+                    "ordinal": int(chunk["ordinal"]),
+                    "role": str(chunk.get("role") or "body"),
+                    "headings": _normalize_headings(chunk.get("headings")),
+                    "vector": [float(x) for x in vec],
+                }
+            )
+        if tbl is None:
+            self._table = self._connect().create_table(
+                self.table_name, data=rows, schema=span_schema(dim, identity="source_key")
+            )
+            self._fts_ready = False
+        else:
+            (
+                tbl.merge_insert("id")
+                .when_matched_update_all()
+                .when_not_matched_insert_all()
+                .execute(rows)
+            )
+            self._fts_ready = False
+            self._note_span_write(tbl)
+        self._con.execute(
+            "UPDATE corpus_meta SET embedding_dim = ? WHERE one = 1",
+            (dim,),
+        )
+        self._bump_revision()
+        return len(rows)
+
+    def needs_heading_backfill(self) -> bool:
+        self._revalidate()
+        return False
+
+    def refresh_span_metadata(self, chunks: Sequence[dict[str, Any]]) -> set[str]:
+        if self._staging is None:
+            with self.ingest_session(self.settings, rebuild=False):
+                return self.refresh_span_metadata(chunks)
+        self._revalidate()
+        tbl = self._open_table()
+        if tbl is None or not chunks:
+            return set()
+        desired = {
+            str(chunk["id"]): (
+                str(chunk.get("role") or "body"),
+                tuple(_normalize_headings(chunk.get("headings"))),
+            )
+            for chunk in chunks
+        }
+        ids = list(desired)
+        found: set[str] = set()
+        grouped: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+        for start in range(0, len(ids), _IN_BATCH_SIZE):
+            batch = ids[start : start + _IN_BATCH_SIZE]
+            quoted = ", ".join(_sql_quote(cid) for cid in batch)
+            rows = (
+                tbl.search()
+                .where(f"id IN ({quoted})")
+                .select(["id", "role", "headings"])
+                .to_list()
+            )
+            for row in rows:
+                cid = str(row["id"])
+                found.add(cid)
+                prior = (
+                    str(row.get("role") or "body"),
+                    tuple(_normalize_headings(row.get("headings"))),
+                )
+                if prior != desired[cid]:
+                    grouped.setdefault(desired[cid], []).append(cid)
+        for (role, headings), changed in grouped.items():
+            for start in range(0, len(changed), _IN_BATCH_SIZE):
+                batch = changed[start : start + _IN_BATCH_SIZE]
+                quoted = ", ".join(_sql_quote(cid) for cid in batch)
+                tbl.update(
+                    where=f"id IN ({quoted})",
+                    values={"role": role, "headings": list(headings)},
+                )
+                self._note_span_write(tbl)
+        return found
+
+    def delete_ids(self, ids: Sequence[str]) -> None:
+        if self._staging is None:
+            with self.ingest_session(self.settings, rebuild=False):
+                self.delete_ids(ids)
+            return
+        self._revalidate()
+        tbl = self._open_table()
+        unique = list(dict.fromkeys(str(cid) for cid in ids))
+        if tbl is not None and unique:
+            lance_delete_ids(tbl, unique)
+        self.delete_needles_for_ids(unique)
+        self._bump_revision()
+
+    def vector_search(
+        self,
+        qvec: list[float],
+        *,
+        k: int,
+        min_cosine: float,
+    ) -> list[dict[str, Any]]:
+        self._revalidate()
+        tbl = self._open_table()
+        if tbl is None or k <= 0 or tbl.count_rows() == 0:
+            return []
+        rows = lance_vector_rows(tbl, qvec, k=k, select=self._span_select(tbl))
+        hits: list[dict[str, Any]] = []
+        for row in rows:
+            text = row.get("text") or ""
+            dist = row.get("_distance")
+            if not text or dist is None:
+                continue
+            cosine = 1.0 - float(dist)
+            if cosine < min_cosine:
+                continue
+            key = str(row.get("source_key") or "")
+            hits.append(
+                _row_to_hit(
+                    row,
+                    self._host_path(key),
+                    distance=float(dist),
+                    cosine=cosine,
+                )
+            )
+        return hits
+
+    def lexical_search(self, query: str, *, k: int) -> list[dict[str, Any]]:
+        self._revalidate()
+        tbl = self._open_table()
+        if tbl is None or k <= 0 or not query.strip() or tbl.count_rows() == 0:
+            return []
+        try:
+            rows = lance_fts_rows(tbl, query, k=k, select=self._span_select(tbl))
+        except Exception:
+            return []
+        hits: list[dict[str, Any]] = []
+        for row in rows:
+            if not row.get("text"):
+                continue
+            score = row.get("_score")
+            key = str(row.get("source_key") or "")
+            hits.append(
+                _row_to_hit(
+                    row,
+                    self._host_path(key),
+                    distance=None,
+                    bm25=float(score) if score is not None else 0.0,
+                )
+            )
+        return hits
+
+    def exact_search(self, token: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        self._revalidate()
+        tbl = self._open_table()
+        if tbl is None or not token or limit <= 0 or tbl.count_rows() == 0:
+            return []
+        rows = lance_exact_rows(
+            tbl, token, limit=limit, select=self._span_select(tbl)
+        )
+        return self._hits(rows)
+
+    def resolve(self, ids: Sequence[str]) -> list[dict[str, Any]]:
+        self._revalidate()
+        tbl = self._open_table()
+        if tbl is None or not ids:
+            return []
+        wanted = list(dict.fromkeys(str(cid) for cid in ids))
+        rows = lance_rows_for_ids(tbl, wanted, self._span_select(tbl))
+        hits = []
+        for cid in wanted:
+            row = rows.get(cid)
+            if row is None:
+                continue
+            key = str(row.get("source_key") or "")
+            hits.append(_row_to_hit(row, self._host_path(key)))
+        return hits
+
+    def _manifest_from_row(self, row: sqlite3.Row | tuple[Any, ...]) -> FileManifest:
+        (
+            source_key,
+            sha256,
+            mtime,
+            size,
+            chunk_count,
+            doc_date,
+            status,
+            duplicate_of,
+            stamp,
+            error,
+            reader,
+            fallback_from,
+            review_tags,
+        ) = row
+        dup = str(duplicate_of or "")
+        if dup:
+            try:
+                dup = self._host_path(dup)
+            except CorpusError:
+                pass
+        return FileManifest(
+            source=self._host_path(str(source_key)),
+            sha256=str(sha256 or ""),
+            mtime=float(mtime or 0.0),
+            size=int(size or 0),
+            chunk_count=int(chunk_count or 0),
+            doc_date=str(doc_date or ""),
+            status=str(status or MANIFEST_STATUS_OK),
+            duplicate_of=dup,
+            stamp=str(stamp or ""),
+            error=str(error or ""),
+            reader=str(reader or ""),
+            fallback_from=str(fallback_from or ""),
+            review_tags=str(review_tags or ""),
+        )
+
+    _DOCUMENT_SELECT = (
+        "SELECT source_key, sha256, mtime, size, chunk_count, doc_date, status, "
+        "duplicate_of, stamp, error, reader, fallback_from, review_tags FROM documents"
+    )
+
+    def list_sources(self) -> set[Path]:
+        self._revalidate()
+        rows = self._con.execute(
+            "SELECT source_key, status FROM documents"
+        ).fetchall()
+        if rows:
+            return {
+                Path(self._host_path(str(source_key)))
+                for source_key, status in rows
+                if str(status or "") in {MANIFEST_STATUS_OK, MANIFEST_STATUS_DUPLICATE}
+            }
+        tbl = self._open_table()
+        if tbl is None or tbl.count_rows() == 0:
+            return set()
+        keys = tbl.search().select(["source_key"]).to_arrow().column("source_key").to_pylist()
+        return {Path(self._host_path(str(key))) for key in keys if key}
+
+    def get_manifest(self, source: str) -> FileManifest | None:
+        self._revalidate()
+        key = self._key_for(source)
+        row = self._con.execute(
+            self._DOCUMENT_SELECT + " WHERE source_key = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._manifest_from_row(row)
+
+    def upsert_manifest(self, entry: FileManifest) -> None:
+        self._revalidate()
+        key = self._key_for(entry.source)
+        duplicate_of = ""
+        if entry.duplicate_of:
+            duplicate_of = self._key_for(entry.duplicate_of)
+        self._con.execute(
+            "INSERT INTO documents ("
+            "source_key, sha256, mtime, size, chunk_count, doc_date, status, "
+            "duplicate_of, stamp, error, reader, fallback_from, parse_cache_key, review_tags"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?) "
+            "ON CONFLICT(source_key) DO UPDATE SET "
+            "sha256=excluded.sha256, mtime=excluded.mtime, size=excluded.size, "
+            "chunk_count=excluded.chunk_count, doc_date=excluded.doc_date, "
+            "status=excluded.status, duplicate_of=excluded.duplicate_of, "
+            "stamp=excluded.stamp, error=excluded.error, reader=excluded.reader, "
+            "fallback_from=excluded.fallback_from, review_tags=excluded.review_tags",
+            (
+                key,
+                entry.sha256,
+                float(entry.mtime),
+                int(entry.size),
+                int(entry.chunk_count),
+                entry.doc_date,
+                entry.status,
+                duplicate_of,
+                entry.stamp,
+                entry.error,
+                entry.reader,
+                entry.fallback_from,
+                entry.review_tags,
+            ),
+        )
+        self._bump_revision()
+
+    def delete_manifest(self, source: str) -> None:
+        self._revalidate()
+        key = self._key_for(source)
+        self._con.execute("DELETE FROM documents WHERE source_key = ?", (key,))
+        self._bump_revision()
+
+    def list_manifest(self) -> list[FileManifest]:
+        self._revalidate()
+        rows = self._con.execute(self._DOCUMENT_SELECT).fetchall()
+        return [self._manifest_from_row(row) for row in rows]
+
+    def find_manifest_by_sha256(self, sha256: str) -> FileManifest | None:
+        self._revalidate()
+        if not sha256:
+            return None
+        row = self._con.execute(
+            self._DOCUMENT_SELECT + " WHERE sha256 = ? AND status = ? LIMIT 1",
+            (sha256, MANIFEST_STATUS_OK),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._manifest_from_row(row)
+
+    def read_stamp(self) -> str | None:
+        # Ingest may inspect the old stamp to diagnose settings drift.
+        self._bind(self.settings, allow_drift=True)
+        row = self._con.execute(
+            "SELECT stamp FROM corpus_meta WHERE one = 1"
+        ).fetchone()
+        if row is None:
+            return None
+        value = str(row[0] or "")
+        return value or None
+
+    def write_stamp(self, stamp: str) -> None:
+        self._revalidate()
+        self._con.execute(
+            "UPDATE corpus_meta SET stamp = ?, embedding_model = ? WHERE one = 1",
+            (str(stamp), str(self.settings.embedding_model)),
+        )
+        self._bump_revision()
+
+    def upsert_needles(self, needles: Sequence[Needle]) -> int:
+        self._revalidate()
+        if not needles:
+            return 0
+        written = 0
+        for needle in needles:
+            if not needle.key or not needle.span_id:
+                continue
+            key = self._key_for(needle.source)
+            self._ensure_document(key)
+            row_id = needle.row_id()
+            self._con.execute(
+                "INSERT INTO needles ("
+                "id, key, raw, kind, span_id, source_key, is_alt, confidence"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "key=excluded.key, raw=excluded.raw, kind=excluded.kind, "
+                "span_id=excluded.span_id, source_key=excluded.source_key, "
+                "is_alt=excluded.is_alt, confidence=excluded.confidence",
+                (
+                    row_id,
+                    needle.key,
+                    needle.raw,
+                    needle.kind,
+                    needle.span_id,
+                    key,
+                    1 if needle.is_alt else 0,
+                    float(needle.confidence),
+                ),
+            )
+            written += 1
+        if written:
+            self._bump_revision()
+        return written
+
+    def commit_needles(self) -> None:
+        self._revalidate()
+
+    def delete_needles_for_source(self, source: str) -> None:
+        self._revalidate()
+        key = self._key_for(source)
+        self._con.execute("DELETE FROM needles WHERE source_key = ?", (key,))
+        self._bump_revision()
+
+    def delete_needles_for_ids(self, span_ids: Sequence[str]) -> None:
+        self._revalidate()
+        if not span_ids:
+            return
+        unique = list(dict.fromkeys(str(cid) for cid in span_ids))
+        for start in range(0, len(unique), _IN_BATCH_SIZE):
+            batch = unique[start : start + _IN_BATCH_SIZE]
+            placeholders = ", ".join("?" for _ in batch)
+            self._con.execute(
+                f"DELETE FROM needles WHERE span_id IN ({placeholders})",
+                batch,
+            )
+
+    def needle_search(
+        self,
+        keys: Sequence[str],
+        *,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        self._revalidate()
+        if not keys or limit <= 0:
+            return []
+        unique_keys = list(dict.fromkeys(str(k) for k in keys if k))
+        if not unique_keys:
+            return []
+        span_ids: list[str] = []
+        seen: set[str] = set()
+        for start in range(0, len(unique_keys), _IN_BATCH_SIZE):
+            batch = unique_keys[start : start + _IN_BATCH_SIZE]
+            placeholders = ", ".join("?" for _ in batch)
+            rows = self._con.execute(
+                f"SELECT span_id, is_alt, key FROM needles WHERE key IN ({placeholders}) "
+                f"LIMIT ?",
+                [*batch, max(limit * 4, 50)],
+            ).fetchall()
+            rows = sorted(rows, key=lambda row: (bool(row[1]), str(row[2] or "")))
+            for span_id, _is_alt, _key in rows:
+                sid = str(span_id or "")
+                if not sid or sid in seen:
+                    continue
+                seen.add(sid)
+                span_ids.append(sid)
+                if len(span_ids) >= limit:
+                    break
+            if len(span_ids) >= limit:
+                break
+        if not span_ids:
+            return []
+        hits = self.resolve(span_ids[:limit])
+        for hit in hits:
+            hit["distance"] = None
+            hit.setdefault("needle", True)
+        return hits
+
+    def clear_needles(self) -> None:
+        self._revalidate()
+        self._con.execute("DELETE FROM needles")
+        self._bump_revision()
+
+    def delete_source(self, source: str) -> None:
+        from grain.structure import delete_sidecars_for_source
+
+        if self._staging is None:
+            with self.ingest_session(self.settings, rebuild=False):
+                self.delete_source(source)
+            return
+        self._revalidate()
+        key = self._key_for(source)
+        host = self._host_path(key)
+        tbl = self._open_table()
+        if tbl is not None:
+            tbl.delete(f"source_key = {_sql_quote(key)}")
+        self._con.execute("DELETE FROM documents WHERE source_key = ?", (key,))
+        delete_sidecars_for_source(self.settings.lance_dir, host)
+        delete_sidecars_for_source(self.settings.lance_dir, source)
+        self._bump_revision()
+
+    def rebuild(self) -> None:
+        from grain.structure import delete_structure_sidecars
+
+        if self._staging is None:
+            with self.ingest_session(self.settings, rebuild=True):
+                self.rebuild()
+            return
+        self._table = None
+        self._fts_ready = False
+        self._span_writes = 0
+        self._con.execute("DELETE FROM needles")
+        self._con.execute("DELETE FROM documents")
+        self._con.execute(
+            "UPDATE corpus_meta SET stamp = '', embedding_dim = 0, embedding_model = ? WHERE one = 1",
+            (self.settings.embedding_model,),
+        )
+        self._con.execute(
+            "UPDATE active_state SET spans_lance_version = 0 WHERE one = 1"
+        )
+        delete_structure_sidecars(self.settings.lance_dir)
+        self._bump_revision()
+
+    def _optimize_table(self, tbl: lancedb.table.Table | None) -> None:
+        if tbl is None:
+            return
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                tbl.optimize(
+                    cleanup_older_than=timedelta(0),
+                    delete_unverified=True,
+                )
+            return
+        except Exception:
+            pass
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                tbl.optimize(cleanup_older_than=timedelta(0))
+            return
+        except Exception:
+            pass
+        try:
+            tbl.compact_files()
+        except Exception:
+            pass
+
+    def _index_scalar(self, tbl: lancedb.table.Table, column: str) -> None:
+        try:
+            from lancedb.index import BTree
+
+            tbl.create_index(column, config=BTree(), replace=True)
+        except Exception:
+            pass
+
+    def finalize_ingest(self) -> None:
+        if self._staging is None:
+            with self.ingest_session(self.settings, rebuild=False):
+                pass
+            return
+        self._revalidate()
+        tbl = self._open_table()
+        version = 0
+        if tbl is not None and tbl.count_rows() > 0:
+            self._optimize_table(tbl)
+            self._table = None
+            tbl = self._open_table()
+        if tbl is not None and tbl.count_rows() > 0:
+            tbl.create_index(
+                "text",
+                config=FTS(with_position=True, lower_case=True, remove_stop_words=True),
+                replace=True,
+            )
+            self._index_scalar(tbl, "id")
+            self._index_scalar(tbl, "source_key")
+            self._fts_ready = True
+            self._optimize_table(tbl)
+        elif tbl is not None:
+            for index in tbl.list_indices():
+                tbl.drop_index(index.name)
+            self._optimize_table(tbl)
+            self._fts_ready = False
+        if tbl is not None:
+            version = int(tbl.version)
+            self._span_writes = 0
+            self._table = None
+        _fsync_lance(self.path)
+        self._con.execute(
+            "UPDATE active_state SET spans_lance_version = ? WHERE one = 1",
+            (version,),
+        )
+        self._bump_revision()
+
+    def checkout_latest(self) -> None:
+        self._revalidate()
+        if self._table is None:
+            return
+        try:
+            self._table.checkout_latest()
+        except Exception:
+            self._table = None
+
+    def _bump_revision(self) -> None:
+        self._con.execute(
+            "UPDATE active_state SET revision = revision + 1 WHERE one = 1"
+        )
+        self._revision = self._read_revision()
+
+
+def _synchronized(method):
+    def wrapped(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    wrapped.__name__ = getattr(method, "__name__", "wrapped")
+    wrapped.__doc__ = getattr(method, "__doc__", None)
+    return wrapped
+
+
+for _name, _method in list(vars(CorpusStore).items()):
+    if _name.startswith("_") or _name in {"iter_spans"} or not callable(_method):
+        continue
+    setattr(CorpusStore, _name, _synchronized(_method))
+

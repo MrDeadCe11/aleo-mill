@@ -1,8 +1,8 @@
 """SQLite WAL helpers and versioned schemas for `state.db` and `audit.db`.
 
-Production Lance stores do not open these files yet. Later checkpoints migrate
-existing corpora onto this schema. Unknown future `user_version` values fail
-closed so an older binary cannot write a newer database.
+New corpora open `state.db` through `grain.store.corpus`. Unknown future
+`user_version` values fail closed so an older binary cannot write a newer
+database.
 """
 
 from __future__ import annotations
@@ -56,7 +56,8 @@ _STATE_V1: tuple[str, ...] = (
         error TEXT NOT NULL DEFAULT '',
         reader TEXT NOT NULL DEFAULT '',
         fallback_from TEXT NOT NULL DEFAULT '',
-        parse_cache_key TEXT NOT NULL DEFAULT ''
+        parse_cache_key TEXT NOT NULL DEFAULT '',
+        review_tags TEXT NOT NULL DEFAULT ''
     ) STRICT
     """,
     "CREATE INDEX documents_sha256 ON documents (sha256)",
@@ -204,11 +205,12 @@ def _chmod_sidecars(path: Path) -> None:
             pass
 
 
-def _connect(path: Path) -> sqlite3.Connection:
+def _connect(path: Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
     con = sqlite3.connect(
         path,
         isolation_level=None,
         timeout=BUSY_TIMEOUT_MS / 1000,
+        check_same_thread=check_same_thread,
     )
     con.execute(f"PRAGMA busy_timeout={int(BUSY_TIMEOUT_MS)}")
     return con
@@ -256,11 +258,16 @@ def _enable_wal(con: sqlite3.Connection) -> None:
     con.execute("PRAGMA foreign_keys=ON")
 
 
-def connect_sqlite(path: Path, *, latest: int | None = None) -> sqlite3.Connection:
+def connect_sqlite(
+    path: Path,
+    *,
+    latest: int | None = None,
+    check_same_thread: bool = True,
+) -> sqlite3.Connection:
     """Open `path` with WAL, FULL sync, foreign keys, busy timeout, and 0600."""
     target = Path(path)
     _prepare_file(target)
-    con = _connect(target)
+    con = _connect(target, check_same_thread=check_same_thread)
     try:
         if latest is not None:
             # Reject incompatible files before changing journal mode. Release
@@ -324,8 +331,9 @@ def _open_versioned(
     migrations: tuple[tuple[int, tuple[str, ...]], ...],
     *,
     latest: int,
+    check_same_thread: bool = True,
 ) -> sqlite3.Connection:
-    con = connect_sqlite(path, latest=latest)
+    con = connect_sqlite(path, latest=latest, check_same_thread=check_same_thread)
     try:
         migrate(con, migrations, latest=latest)
     except Exception:
@@ -334,8 +342,57 @@ def _open_versioned(
     return con
 
 
-def open_state_db(path: Path) -> sqlite3.Connection:
-    return _open_versioned(path, STATE_MIGRATIONS, latest=STATE_USER_VERSION)
+def open_state_db(
+    path: Path, *, check_same_thread: bool = True
+) -> sqlite3.Connection:
+    return _open_versioned(
+        path,
+        STATE_MIGRATIONS,
+        latest=STATE_USER_VERSION,
+        check_same_thread=check_same_thread,
+    )
+
+
+def open_state_db_existing(
+    path: Path, *, check_same_thread: bool = True
+) -> sqlite3.Connection:
+    """Open an existing current-schema database without creating or migrating."""
+    target = Path(path)
+    if not target.is_file():
+        raise SchemaError("database is missing")
+    _reject_symlink(target)
+    # mode=rw is enforced at open, even if the file disappears after stat.
+    try:
+        con = sqlite3.connect(
+            f"{target.absolute().as_uri()}?mode=rw",
+            uri=True,
+            isolation_level=None,
+            timeout=BUSY_TIMEOUT_MS / 1000,
+            check_same_thread=check_same_thread,
+        )
+    except sqlite3.OperationalError as exc:
+        raise SchemaError("database is unavailable") from exc
+    try:
+        con.execute("BEGIN")
+        try:
+            current = _checked_version(con, STATE_USER_VERSION)
+            if current != STATE_USER_VERSION:
+                raise SchemaError(
+                    f"unsupported schema version {current}; this build supports "
+                    f"{STATE_USER_VERSION}"
+                )
+        finally:
+            _rollback(con)
+        row = con.execute("PRAGMA journal_mode").fetchone()
+        mode = str(row[0]).lower() if row is not None else ""
+        if mode != "wal":
+            raise SchemaError(f"journal_mode is {mode!r}, expected 'wal'")
+        con.execute("PRAGMA synchronous=FULL")
+        con.execute("PRAGMA foreign_keys=ON")
+    except Exception:
+        con.close()
+        raise
+    return con
 
 
 def open_audit_db(path: Path) -> sqlite3.Connection:

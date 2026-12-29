@@ -408,7 +408,14 @@ def run_query(
             "label": None,
         }
         saved = None
-        if write_run and not written:
+        rejected = False
+        try:
+            from grain.store.corpus import CorpusError
+
+            rejected = isinstance(exc, CorpusError)
+        except Exception:
+            rejected = False
+        if write_run and not written and not rejected:
             try:
                 append_run(error_run)
                 saved = error_run

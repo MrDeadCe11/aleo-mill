@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from grain.ingest import Ingestor
 from grain.readers.codec import document_from_dict
-from grain.store import MANIFEST_STATUS_OK, open_store
+from grain.store import MANIFEST_STATUS_OK, open_store_for_write
 from grain.structure import (
     active_sidecar_path,
     atomic_write_text,
@@ -37,7 +37,7 @@ class StructureSidecarTests(unittest.TestCase):
                 "OSHA 29 CFR 1910.147 requires lockout tagout before servicing.",
                 encoding="utf-8",
             )
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             ingestor = Ingestor(
                 settings, embeddings=_FakeEmbeddings(), store=store
             )
@@ -98,7 +98,7 @@ class StructureSidecarTests(unittest.TestCase):
                 "    notes: keep text reader\n",
                 encoding="utf-8",
             )
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run()
             payload = json.loads(
                 active_sidecar_path(settings, doc_path).read_text(encoding="utf-8")

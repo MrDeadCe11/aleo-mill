@@ -23,6 +23,7 @@ from grain.store.sqlite import (
     migrate,
     open_audit_db,
     open_state_db,
+    open_state_db_existing,
     user_version,
 )
 
@@ -135,6 +136,51 @@ class SqliteSchemaTests(unittest.TestCase):
                 self.assertEqual(row[0], "/tmp/raw")
             finally:
                 second.close()
+
+    def test_existing_opener_does_not_create_or_migrate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.db"
+            with self.assertRaises(SchemaError):
+                open_state_db_existing(missing)
+            self.assertFalse(missing.exists())
+            path = Path(tmp) / "state.db"
+            seed = sqlite3.connect(path)
+            seed.execute("PRAGMA user_version = 0")
+            seed.close()
+            with self.assertRaises(SchemaError):
+                open_state_db_existing(path)
+            check = sqlite3.connect(path)
+            try:
+                self.assertEqual(check.execute("PRAGMA user_version").fetchone()[0], 0)
+                names = {
+                    row[0]
+                    for row in check.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    )
+                }
+                self.assertEqual(names, set())
+            finally:
+                check.close()
+
+    def test_existing_opener_does_not_recreate_raced_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.db"
+            open_state_db(path).close()
+            original = Path.is_file
+
+            def vanish(this: Path) -> bool:
+                if this == path:
+                    path.unlink(missing_ok=True)
+                    for suffix in ("-wal", "-shm"):
+                        sidecar = Path(str(path) + suffix)
+                        sidecar.unlink(missing_ok=True)
+                    return True
+                return original(this)
+
+            with patch.object(Path, "is_file", vanish):
+                with self.assertRaises(SchemaError):
+                    open_state_db_existing(path)
+            self.assertFalse(path.exists())
 
     def test_future_user_version_fails_closed_without_wal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

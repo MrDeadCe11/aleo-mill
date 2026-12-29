@@ -644,7 +644,7 @@ class ReaderModelTests(_StoreCase):
 
     def _corpus(self, *, installed: tuple[str, ...] = ()):
         """A one-document index, a new PDF, and both pinned reader libraries present."""
-        from grain.store import open_store
+        from grain.store import open_store_for_write
 
         self.pins({"docling": ("reader", "org/docling", self.EMB, {}),
                    "marker": ("reader", "org/marker", self.OPT, {"optional": True})})
@@ -658,7 +658,7 @@ class ReaderModelTests(_StoreCase):
             self.stack.enter_context(
                 patch(f"grain.readers.{name}.module_available", return_value=True)
             )
-        store = open_store(settings)
+        store = open_store_for_write(settings)
         self._ingest(settings, store)
         self.assertGreater(store.count(), 0)
         synthetic_pdf(settings.raw_docs_dir / "b.pdf")
@@ -877,7 +877,7 @@ class StampTests(unittest.TestCase):
 
     def test_review_pin_change_blocks_full_and_targeted_ingest(self):
         from grain.ingest import Ingestor, StampMismatchError
-        from grain.store import open_store
+        from grain.store import open_store_for_write
 
         for decision in ("prefer: docling", "pages: {1: {prefer: docling}}"):
             with self.subTest(decision=decision), tempfile.TemporaryDirectory() as tmp:
@@ -888,7 +888,7 @@ class StampTests(unittest.TestCase):
                 text = settings.raw_docs_dir / "other.txt"
                 text.write_text("Unrelated document.")
                 (root / "readers.review.yaml").write_text(f"files:\n  manual.pdf:\n    {decision}\n")
-                store = open_store(settings)
+                store = open_store_for_write(settings)
                 emb = MagicMock()
                 emb.embed_documents.side_effect = lambda texts: [[1.0, 0.0] for _ in texts]
 

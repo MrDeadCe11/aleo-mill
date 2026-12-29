@@ -22,7 +22,7 @@ from grain.ingest import (
 )
 from grain.readers import MillDocument, MillItem, read_mill_document, register_reader, unregister_reader
 from grain.readers.review import ReaderReview, resolve_review_key
-from grain.store import LanceStore, open_store
+from grain.store import LanceStore, open_store_for_write
 from grain.structure import structure_root
 from mill.evidence import EvidenceStore, filter_score
 from tests.test_cli import _settings as _cli_settings
@@ -152,6 +152,9 @@ class ReviewFixTests(unittest.TestCase):
             settings = _cli_settings(root)
             settings.raw_docs_dir.mkdir(parents=True)
             settings.lance_dir.mkdir(parents=True)
+            from grain.store import init_corpus
+
+            init_corpus(settings)
             orphan_dir = structure_root(settings)
             orphan_dir.mkdir(parents=True)
             orphan = orphan_dir / "deadbeefdeadbeef.json"
@@ -246,7 +249,7 @@ class ReviewFixTests(unittest.TestCase):
                 "OSHA 29 CFR 1910.147 requires lockout tagout before servicing.",
                 encoding="utf-8",
             )
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             ingestor = Ingestor(
                 settings, embeddings=_FakeEmbeddings(), store=store
             )

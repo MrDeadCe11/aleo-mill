@@ -39,6 +39,35 @@ from mill.config import (
 from mill.progress import ProgressFn, StatusFn, notify
 
 
+def _store_identity(settings: Settings) -> tuple[object, ...]:
+    return (
+        str(settings.lance_dir),
+        str(settings.collection_name),
+        str(getattr(settings, "corpus_id", "") or ""),
+        str(settings.store_backend),
+        str(settings.raw_docs_dir),
+        str(settings.embedding_model),
+        int(settings.chunk_size),
+        int(settings.chunk_overlap),
+        tuple(getattr(settings, "readers", ()) or ()),
+        tuple(getattr(settings, "readers_disable", ()) or ()),
+        str(getattr(settings, "pdf_reader_fallback", "") or ""),
+        tuple(settings.language_packs),
+        tuple(settings.context_packs),
+    )
+
+
+def _rebind_store(store: SpanStore, settings: Settings) -> None:
+    rebind = getattr(store, "rebind", None)
+    if callable(rebind) and hasattr(store, "corpus_id"):
+        # MagicMock grows attributes on access; only CorpusStore exposes rebind
+        # as a real method on the class.
+        if type(store).__name__ == "CorpusStore" or type(store).__module__.endswith(
+            "corpus"
+        ):
+            rebind(settings)
+
+
 @dataclass
 class WarmupReport:
     """What `Mill.warmup` finished (and what failed)."""
@@ -100,7 +129,7 @@ class Mill:
         return self._settings
 
     def apply_settings(self, settings: Settings) -> None:
-        """Swap query-time settings without dropping warmed models or the store."""
+        """Swap query-time settings. Corpus identity changes drop the store and caches."""
         from grain.packs import activate
 
         incoming = settings
@@ -117,6 +146,11 @@ class Mill:
                 self._llm = None
                 self._chat_probed = False
                 self._chat_config = None
+        if _store_identity(incoming) != _store_identity(self._settings):
+            self._store = None
+            self._embeddings = None
+            self._needle_overrides = None
+            self._needle_phrases = None
         self._settings = incoming
         activate(incoming.language_packs, incoming.context_packs)
         apply_offline_env(incoming.allow_external_calls)
@@ -277,8 +311,10 @@ class Mill:
         return self._reranker
 
     def ensure_store(self) -> SpanStore:
-        if self._store is None:
-            self._store = open_store(self._settings)
+        if self._store is not None:
+            _rebind_store(self._store, self._settings)
+            return self._store
+        self._store = open_store(self._settings)
         return self._store
 
     def ensure_index(self) -> SpanStore:
@@ -367,7 +403,8 @@ class Mill:
         """Raw hybrid retrieval hits (vector + FTS + needles), before filter/rerank."""
         from grain.retrieve import retrieve
 
-        self.store.checkout_latest()
+        if self._store is not None:
+            self._store.checkout_latest()
         query_settings = (
             self.settings
             if min_cosine is None
@@ -405,7 +442,11 @@ class Mill:
         """Primary Mill contract: retrieve → filter → rerank → [opt-in LLM] → QueryResult."""
         from mill.pipeline import run_query
 
-        self.store.checkout_latest()
+        retrieve_impl = getattr(self.retrieve, "__func__", None)
+        if retrieve_impl is Mill.retrieve or self._store is not None:
+            self.ensure_store()
+        if self._store is not None:
+            self._store.checkout_latest()
         query_settings = apply_query_overrides(
             self.settings,
             min_cosine=min_cosine,
@@ -496,7 +537,18 @@ class Mill:
     ) -> int:
         """Index grain using warmed embeddings and store; refresh handle after rebuild."""
         from grain.ingest import ingest
+        from grain.store import open_store_for_write
 
+        store = self._store
+        if store is not None:
+            try:
+                _rebind_store(store, self._settings)
+            except Exception:
+                store = None
+                self._store = None
+        if store is None:
+            store = open_store_for_write(self._settings, rebuild=rebuild)
+        self._store = store
         written = ingest(
             self.settings,
             rebuild=rebuild,
@@ -504,7 +556,7 @@ class Mill:
             on_status=on_status,
             on_progress=on_progress,
             embeddings=self.embeddings,
-            store=self.store,
+            store=store,
         )
         if rebuild:
             self.reset_index_handle()

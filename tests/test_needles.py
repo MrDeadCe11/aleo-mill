@@ -17,7 +17,7 @@ from grain.needles import (
 )
 from grain.needles import NeedleOverrides, keys_from_query_with_overrides
 from grain.retrieve import retrieve
-from grain.store import LanceStore, open_store
+from grain.store import LanceStore, open_store_for_write
 from mill.config import Settings
 
 
@@ -169,7 +169,7 @@ class NeedleStoreTests(unittest.TestCase):
                 "OSHA regulation 1910.147 requires LOTO before servicing.",
                 encoding="utf-8",
             )
-            store = open_store(settings)
+            store = open_store_for_write(settings)
             emb = _FakeEmbeddings()
             written = Ingestor(settings, embeddings=emb, store=store).run()
             self.assertGreaterEqual(written, 1)

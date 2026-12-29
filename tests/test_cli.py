@@ -140,6 +140,9 @@ class CliTests(unittest.TestCase):
             root = Path(tmp)
             settings = _settings(root)
             (root / "raw").mkdir()
+            from grain.store import init_corpus
+
+            init_corpus(settings)
             with (
                 patch("app.cli.load_settings", return_value=settings),
                 patch(
