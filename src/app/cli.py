@@ -3,14 +3,14 @@
   aleo-mill doctor [--chat] [--discover]
   aleo-mill status [--json]
   aleo-mill ingest [--rebuild]
-  aleo-mill needles discover|apply
+  aleo-mill needles discover|apply|import|export
   aleo-mill query "…" [--k N] [--top-n N] [--full] [--llm-stages S] [--json]
   aleo-mill retrieve "…" [--k N] [--min-cosine F] [--full] [--json]
   aleo-mill resolve ID [ID…] [--json] [--expand] [--expand-budget N]
   aleo-mill config show|set|reset
   aleo-mill readers
   aleo-mill compare-readers [--readers IDS] [--timeout SEC] [--from-sidecars] [--rebuild] [--llm]
-  aleo-mill review status|list|shortlist|set|clear
+  aleo-mill review status|list|shortlist|set|clear|import|export
   aleo-mill models install|verify|list|prune|export|import
   aleo-mill gui
 """
@@ -244,7 +244,7 @@ def status_cmd(
 ) -> None:
     """Corpus coverage vs the index."""
     from grain.compare import latest_diff_report, load_diff_rows
-    from grain.readers.review import load_review, queue_stats, review_path
+    from grain.readers.review import load_review, queue_stats
 
     from grain.store import open_store
     from grain.structure import ok_sidecar_coverage
@@ -253,9 +253,8 @@ def status_cmd(
     store = open_store(settings)
     coverage = corpus_coverage_for(settings, store=store)
     _present, missing_sidecars = ok_sidecar_coverage(settings, store)
-    rev_path = review_path(settings)
-    review = load_review(rev_path)
-    latest = latest_diff_report()
+    review = load_review(settings)
+    latest = latest_diff_report(settings=settings)
     stats = (
         queue_stats(load_diff_rows(latest), review, raw_docs_dir=settings.raw_docs_dir)
         if latest is not None
@@ -271,7 +270,7 @@ def status_cmd(
             "duplicates": [str(p) for p in coverage.duplicates],
             "skipped": [str(p) for p in getattr(coverage, "skipped", ())],
             "sidecars_missing": [str(p) for p in missing_sidecars],
-            "review_file": str(rev_path),
+            "review_store": "state.db",
             "review_pending": stats.pending if stats is not None else 0,
             "review_preferred": stats.preferred_files if stats is not None else sum(1 for e in review.files.values() if e.prefer),
             "review_skipped": stats.skipped_files if stats is not None else sum(1 for e in review.files.values() if e.skip_index),
@@ -598,8 +597,7 @@ def needles_discover_cmd(
         0.2, "--max-df-fraction", help="Max doc fraction for Layer-2 (drop boilerplate)."
     ),
 ) -> None:
-    """Scan the index; write needles.discovered.yaml (does not touch needles.yaml)."""
-    from grain.needles import overrides_path
+    """Scan the index; write discovered candidates to corpus state.db."""
 
     bar = _progress()
     try:
@@ -630,13 +628,12 @@ def needles_discover_cmd(
     layer2 = sum(1 for c in candidates if c.layer == 2)
     typer.echo(f"Wrote {path}")
     typer.echo(f"candidates: {len(candidates)} (layer1={layer1}, layer2={layer2})")
-    typer.echo(f"Edit overrides at {overrides_path(mill.settings)}, then: aleo-mill needles apply")
+    typer.echo("Import overrides with: aleo-mill needles import PATH, then: aleo-mill needles apply")
 
 
 @needles_app.command("apply")
 def needles_apply_cmd() -> None:
-    """Rebuild needles table from spans + discovered + config/needles.yaml (no re-embed)."""
-    from grain.needles import overrides_path
+    """Rebuild needles table from spans + discovered + corpus overrides (no re-embed)."""
 
     bar = _progress()
     try:
@@ -664,17 +661,17 @@ def needles_apply_cmd() -> None:
         f"spans={stats['spans']} written={stats['needles_written']} "
         f"layer2_keys={stats['layer2_keys']} include_keys={stats['include_keys']}"
     )
-    typer.echo(f"overrides: {overrides_path(mill.settings)}")
+    typer.echo("overrides: state.db")
 
 
 review_app = typer.Typer(
-    help="Human verification and tagging for PDF reader diffs (config/readers.review.yaml).",
+    help="Human verification and tagging for PDF reader diffs (corpus state.db).",
     no_args_is_help=True,
 )
 app.add_typer(review_app, name="review")
 
 
-def _resolve_diff_report(report: str) -> Path:
+def _resolve_diff_report(report: str, settings=None) -> Path:
     from grain.compare import latest_diff_report
 
     if report.strip():
@@ -683,7 +680,7 @@ def _resolve_diff_report(report: str) -> Path:
             typer.echo(f"Report not found: {path}", err=True)
             raise typer.Exit(code=1)
         return path
-    latest = latest_diff_report()
+    latest = latest_diff_report(settings=settings or load_settings())
     if latest is None:
         typer.echo("No reader-diff report found. Run: aleo-mill compare-readers", err=True)
         raise typer.Exit(code=1)
@@ -696,19 +693,18 @@ def review_status_cmd(
 ) -> None:
     """Show pending/reviewed counts and active human overrides."""
     from grain.compare import load_diff_rows
-    from grain.readers.review import load_review, queue_stats, review_path
+    from grain.readers.review import load_review, queue_stats
 
     settings = load_settings()
-    rpath = review_path(settings)
-    review = load_review(rpath)
-    report_path = _resolve_diff_report(report)
+    review = load_review(settings)
+    report_path = _resolve_diff_report(report, settings)
     stats = queue_stats(
         load_diff_rows(report_path),
         review,
         raw_docs_dir=settings.raw_docs_dir,
     )
     typer.echo(f"report: {report_path}")
-    typer.echo(f"review_file: {rpath}")
+    typer.echo("review_store: state.db")
     typer.echo(
         f"flagged={stats.total_flagged} reviewed={stats.reviewed} "
         f"pending={stats.pending} (files={stats.pending_files}, pages={stats.pending_pages})"
@@ -733,14 +729,13 @@ def review_list_cmd(
         load_review,
         load_suggestions,
         review_key,
-        review_path,
         suggestion_for_row,
     )
 
     settings = load_settings()
-    review = load_review(review_path(settings))
+    review = load_review(settings)
     suggestions = load_suggestions(settings)
-    report_path = _resolve_diff_report(report)
+    report_path = _resolve_diff_report(report, settings)
     rows = flagged_rows(load_diff_rows(report_path))
 
     shown = 0
@@ -778,7 +773,7 @@ def review_shortlist_cmd(
     from grain.readers.shortlist import shortlist_readers, stamp_compare_report
 
     settings = load_settings()
-    report_path = _resolve_diff_report(report)
+    report_path = _resolve_diff_report(report, settings)
     bar = _progress()
     try:
         result = shortlist_readers(
@@ -809,18 +804,16 @@ def review_set_cmd(
     tag: list[str] = typer.Option([], "--tag", help="Tag(s): ok, bad_ocr, needs_rescan, layout_fail, skip_index, or custom."),
     notes: str = typer.Option("", "--notes", help="Free-text operator notes."),
 ) -> None:
-    """Record a human reader override in config/readers.review.yaml."""
+    """Record a human reader override in corpus state.db."""
     from grain.readers.review import (
         load_review,
-        review_path,
         save_review,
         set_file_review,
         set_page_review,
     )
 
     settings = load_settings()
-    rpath = review_path(settings)
-    review = load_review(rpath)
+    review = load_review(settings)
     if page is not None:
         key = set_page_review(
             review,
@@ -842,8 +835,8 @@ def review_set_cmd(
             raw_docs_dir=settings.raw_docs_dir,
         )
         scope = key
-    save_review(review, rpath)
-    typer.echo(f"Saved {scope} -> {rpath}")
+    save_review(review, settings)
+    typer.echo(f"Saved {scope} -> state.db")
 
 
 @review_app.command("clear")
@@ -851,18 +844,71 @@ def review_clear_cmd(
     source: str = typer.Argument(..., help="Source file path, relative key, or filename."),
     page: int | None = typer.Option(None, "--page", help="Optional 1-based page number."),
 ) -> None:
-    """Remove a human reader override from config/readers.review.yaml."""
-    from grain.readers.review import clear_review, load_review, review_path, save_review
+    """Remove a human reader override from corpus state.db."""
+    from grain.readers.review import clear_review, load_review, save_review
 
     settings = load_settings()
-    rpath = review_path(settings)
-    review = load_review(rpath)
+    review = load_review(settings)
     changed = clear_review(review, source, page=page, raw_docs_dir=settings.raw_docs_dir)
     if changed:
-        save_review(review, rpath)
+        save_review(review, settings)
         typer.echo(f"Cleared override for {source}" + (f" p.{page}" if page is not None else ""))
     else:
         typer.echo("No matching override found.")
+
+
+@review_app.command("export")
+def review_export_cmd(
+    path: Path = typer.Argument(..., help="YAML path to write."),
+) -> None:
+    """Export reader reviews from state.db to YAML."""
+    from grain.readers.review import load_review, save_review
+
+    settings = load_settings()
+    out = save_review(load_review(settings), path)
+    typer.echo(f"Exported review -> {out}")
+
+
+@review_app.command("import")
+def review_import_cmd(
+    path: Path = typer.Argument(..., help="YAML path to read."),
+) -> None:
+    """Import reader reviews from YAML into state.db."""
+    from grain.readers.review import load_review, save_review
+
+    settings = load_settings()
+    if not path.is_file():
+        typer.echo(f"Review YAML not found: {path}", err=True)
+        raise typer.Exit(code=1)
+    save_review(load_review(path), settings)
+    typer.echo(f"Imported review from {path}")
+
+
+@needles_app.command("export")
+def needles_export_cmd(
+    path: Path = typer.Argument(..., help="YAML path to write."),
+) -> None:
+    """Export needle overrides from state.db to YAML."""
+    from grain.needles.review import load_overrides, save_overrides_yaml
+
+    settings = load_settings()
+    out = save_overrides_yaml(load_overrides(settings), path)
+    typer.echo(f"Exported overrides -> {out}")
+
+
+@needles_app.command("import")
+def needles_import_cmd(
+    path: Path = typer.Argument(..., help="YAML path to read."),
+) -> None:
+    """Import needle overrides from YAML into state.db."""
+    from grain.needles.review import load_overrides, save_overrides_state
+
+    settings = load_settings()
+    if not path.is_file():
+        typer.echo(f"Overrides YAML not found: {path}", err=True)
+        raise typer.Exit(code=1)
+    save_overrides_state(settings, load_overrides(path))
+    typer.echo(f"Imported overrides from {path}")
 
 
 config_app = typer.Typer(

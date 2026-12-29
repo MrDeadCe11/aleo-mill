@@ -670,11 +670,8 @@ class CorpusIdentityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             settings = _settings(Path(tmp))
             _write_doc(settings)
-            review = settings.raw_docs_dir.parent / "readers.review.yaml"
-            review.write_text(
-                "files:\n  note.txt:\n    prefer: review-reader\n",
-                encoding="utf-8",
-            )
+            from grain.readers.review import ReaderReview, save_review, set_file_review
+
             real = index_stamp_for
 
             def stamped(stamp_settings, *, review_readers=frozenset()):
@@ -688,13 +685,21 @@ class CorpusIdentityTests(unittest.TestCase):
 
             with patch("grain.store.corpus.index_stamp_for", side_effect=stamped):
                 store = open_store_for_write(settings)
+                review = ReaderReview()
+                set_file_review(
+                    review,
+                    "note.txt",
+                    prefer="review-reader",
+                    raw_docs_dir=settings.raw_docs_dir,
+                )
+                save_review(review, settings)
                 written = Ingestor(
                     settings, embeddings=_FakeEmbeddings(), store=store
                 ).run()
                 self.assertGreaterEqual(written, 1)
                 opened = open_store(settings)
                 self.assertGreater(opened.count(), 0)
-                review.unlink()
+                save_review(ReaderReview(), settings)
                 with self.assertRaises(CorpusError) as missing_review:
                     open_store(settings)
                 self.assertEqual(str(missing_review.exception), "index stamp is invalid")

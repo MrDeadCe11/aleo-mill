@@ -19,7 +19,6 @@ from grain.needles import (
     discover_needles,
     load_applied_phrases,
     load_overrides,
-    overrides_path,
     write_discovered,
 )
 from grain.rerank import LocalReranker
@@ -342,7 +341,7 @@ class Mill:
 
     def needle_overrides(self) -> NeedleOverrides:
         if self._needle_overrides is None:
-            self._needle_overrides = load_overrides(overrides_path(self.settings))
+            self._needle_overrides = load_overrides(self.settings)
         return self._needle_overrides
 
     def needle_phrases(self) -> list[str]:

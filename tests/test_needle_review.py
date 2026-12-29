@@ -13,13 +13,14 @@ from grain.needles import (
     discover_needles,
     keys_from_query_with_overrides,
     load_applied_phrases,
+    load_discovered,
     load_overrides,
     needles_for_chunks,
     write_discovered,
 )
 from grain.packs import activate, active
 from grain.retrieve import retrieve
-from grain.store import LanceStore
+from grain.store import open_store_for_write
 from mill.config import Settings
 
 
@@ -62,44 +63,37 @@ def _settings(root: Path) -> Settings:
     )
 
 
-def _seed_store(store: LanceStore) -> None:
-    chunks = [
-        {
-            "id": "a1",
-            "chunk": "Work at Bay 4 near North Boiler. Follow SOP-412.",
-            "path": "/docs/a.txt",
-            "page_number": 1,
-            "ordinal": 0,
-            "role": "body",
-        },
-        {
-            "id": "b1",
-            "chunk": "Bay 4 isolation checklist. North Boiler valves listed.",
-            "path": "/docs/b.txt",
-            "page_number": 1,
-            "ordinal": 0,
-            "role": "body",
-        },
-        {
-            "id": "c1",
-            "chunk": "Equipment ID: UNIT-99A. Model: X100.",
-            "path": "/docs/c.txt",
-            "page_number": 1,
-            "ordinal": 0,
-            "role": "body",
-        },
-        {
-            "id": "toc1",
-            "chunk": "Table of Contents Bay 4 North Boiler",
-            "path": "/docs/toc.txt",
-            "page_number": 1,
-            "ordinal": 0,
-            "role": "toc",
-        },
-    ]
+def _seed_store(settings: Settings):
+    settings.raw_docs_dir.mkdir(parents=True, exist_ok=True)
+    store = open_store_for_write(settings)
+    import json
+    from grain.store.corpus import corpus_stamp
+
+    store.write_stamp(json.dumps(corpus_stamp(settings), sort_keys=True))
+    chunks = []
+    for name, text, role, span_id in (
+        ("a.txt", "Work at Bay 4 near North Boiler. Follow SOP-412.", "body", "a1"),
+        ("b.txt", "Bay 4 isolation checklist. North Boiler valves listed.", "body", "b1"),
+        ("c.txt", "Equipment ID: UNIT-99A. Model: X100.", "body", "c1"),
+        ("toc.txt", "Table of Contents Bay 4 North Boiler", "toc", "toc1"),
+    ):
+        path = settings.raw_docs_dir / name
+        path.write_text(text, encoding="utf-8")
+        chunks.append(
+            {
+                "id": span_id,
+                "chunk": text,
+                "path": str(path.resolve()),
+                "page_number": 1,
+                "ordinal": 0,
+                "role": role,
+            }
+        )
     vecs = [_unit([1.0, 0.0, 0.0, 0.0]) for _ in chunks]
     store.upsert(chunks, vecs)
     store.upsert_needles(needles_for_chunks(chunks))
+    store.finalize_ingest()
+    return store
 
 
 class NeedleReviewTests(unittest.TestCase):
@@ -140,8 +134,7 @@ class NeedleReviewTests(unittest.TestCase):
             root = Path(tmp)
             settings = _settings(root)
             activate(settings.language_packs, settings.context_packs)
-            store = LanceStore(settings.lance_dir, settings.collection_name)
-            _seed_store(store)
+            store = _seed_store(settings)
 
             candidates = discover_needles(store, min_df=2, max_df_fraction=0.9)
             layer1 = [c for c in candidates if c.layer == 1]
@@ -153,16 +146,15 @@ class NeedleReviewTests(unittest.TestCase):
             # toc-only phrase shouldn't be the only source; Bay 4 appears in body docs
             path = write_discovered(settings, candidates)
             self.assertTrue(path.is_file())
-            text = path.read_text(encoding="utf-8")
-            self.assertIn("bay 4", text)
+            loaded = load_discovered(settings)
+            self.assertTrue(any(c.key == "bay 4" for c in loaded))
 
     def test_apply_exclude_and_include_phrase(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             settings = _settings(root)
             activate(settings.language_packs, settings.context_packs)
-            store = LanceStore(settings.lance_dir, settings.collection_name)
-            _seed_store(store)
+            store = _seed_store(settings)
 
             candidates = discover_needles(store, min_df=2, max_df_fraction=0.9)
             write_discovered(settings, candidates)
@@ -180,12 +172,14 @@ class NeedleReviewTests(unittest.TestCase):
                 aliases={"lock-out": "loto", "lockout tagout": "loto"},
             )
             # Put phrase into a span so include can hit
+            extra = settings.raw_docs_dir / "d.txt"
+            extra.write_text("Perform lockout tagout before Bay 4 work.", encoding="utf-8")
             store.upsert(
                 [
                     {
                         "id": "d1",
                         "chunk": "Perform lockout tagout before Bay 4 work.",
-                        "path": "/docs/d.txt",
+                        "path": str(extra.resolve()),
                         "page_number": 1,
                         "ordinal": 0,
                         "role": "body",
@@ -228,8 +222,7 @@ class NeedleReviewTests(unittest.TestCase):
             root = Path(tmp)
             settings = _settings(root)
             activate(settings.language_packs, settings.context_packs)
-            store = LanceStore(settings.lance_dir, settings.collection_name)
-            _seed_store(store)
+            store = _seed_store(settings)
             candidates = discover_needles(store, min_df=2, max_df_fraction=0.9)
             write_discovered(settings, candidates)
             apply_needles(store, settings, overrides=NeedleOverrides())
@@ -240,6 +233,58 @@ class NeedleReviewTests(unittest.TestCase):
             self.assertTrue(
                 any("Bay 4" in (h.get("text") or "") for h in hits)
             )
+
+    def test_sibling_roots_cannot_share_needle_overrides(self) -> None:
+        from grain.needles.review import save_overrides_state
+        from grain.store.corpus import init_corpus
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            left = _settings(root / "left")
+            right = _settings(root / "right")
+            left.raw_docs_dir.mkdir(parents=True)
+            right.raw_docs_dir.mkdir(parents=True)
+            sibling = root / "needles.yaml"
+            sibling.write_text("exclude:\n  - shared\n", encoding="utf-8")
+            init_corpus(left)
+            init_corpus(right)
+            save_overrides_state(
+                left,
+                NeedleOverrides(exclude={"left-only"}),
+            )
+            self.assertIn("left-only", load_overrides(left).exclude)
+            self.assertEqual(load_overrides(right).exclude, set())
+            self.assertFalse(load_overrides(right).is_excluded("shared"))
+
+    def test_overrides_round_trip_keeps_include_aliases(self) -> None:
+        from grain.needles.review import save_overrides_state
+        from grain.store.corpus import init_corpus
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir(parents=True)
+            init_corpus(settings)
+            overrides = NeedleOverrides(
+                include=[
+                    {
+                        "raw": "lockout tagout",
+                        "key": "loto",
+                        "kind": "custom",
+                        "aliases": ["lock-out"],
+                    }
+                ],
+                exclude={"north boiler"},
+                aliases={"lock-out": "loto", "lockout tagout": "loto"},
+            )
+            save_overrides_state(settings, overrides)
+            loaded = load_overrides(settings)
+            self.assertEqual(len(loaded.include), 1)
+            self.assertEqual(loaded.include[0]["key"], "loto")
+            self.assertIn("lock-out", loaded.include[0]["aliases"])
+            self.assertEqual(loaded.aliases.get("lock-out"), "loto")
+            save_overrides_state(settings, loaded)
+            again = load_overrides(settings)
+            self.assertIn("lock-out", again.include[0]["aliases"])
 
 
 if __name__ == "__main__":

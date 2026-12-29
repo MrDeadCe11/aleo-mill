@@ -16,7 +16,7 @@ from grain.expand import expand_budget, expand_hit, expand_hits
 from grain.ingest import Ingestor
 from grain.readers import MillDocument, MillItem, register_reader, unregister_reader
 from grain.spans import to_span, to_span_ref
-from grain.store import LanceStore
+from grain.store import open_store_for_write
 from mill.runtime import Mill, WarmupReport
 from tests.test_reader_review import _StubEmbeddings, _temp_settings
 from tests.test_store import _FakeEmbeddings, _settings
@@ -202,7 +202,7 @@ class ExpandResolveTests(unittest.TestCase):
                 "OSHA 29 CFR 1910.147 requires lockout tagout before servicing.",
                 encoding="utf-8",
             )
-            store = LanceStore(settings.lance_dir, settings.collection_name)
+            store = open_store_for_write(settings)
             Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run()
             mill = Mill(settings)
             mill._store = store
@@ -226,7 +226,7 @@ class ExpandResolveTests(unittest.TestCase):
                 "Second paragraph about startup after work.",
                 encoding="utf-8",
             )
-            store = LanceStore(settings.lance_dir, settings.collection_name)
+            store = open_store_for_write(settings)
             Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run()
             mill = Mill(settings)
             mill._store = store
@@ -255,7 +255,7 @@ class ExpandResolveTests(unittest.TestCase):
                 )
                 pdf = settings.raw_docs_dir / "manual.pdf"
                 pdf.write_bytes(b"%PDF-1.4\n")
-                store = LanceStore(settings.lance_dir, settings.collection_name)
+                store = open_store_for_write(settings)
                 Ingestor(
                     settings, embeddings=_StubEmbeddings(), store=store
                 ).run(rebuild=True)

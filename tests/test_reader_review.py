@@ -188,15 +188,21 @@ class ReaderReviewTests(unittest.TestCase):
             settings = _temp_settings(Path(tmp))
             self.assertEqual(load_suggestions(settings), {})
             pdf = settings.raw_docs_dir / "a.pdf"
-            suggested_path(settings).write_text(
-                "suggestions:\n"
-                "  - source: a.pdf\n"
-                "    page: 3\n"
-                "    reader_id: mineru\n"
-                "    confidence: 0.91\n"
-                "    reason_codes: [tables_preserved]\n"
-                "    notes: cleaner table rows\n",
-                encoding="utf-8",
+            pdf.write_bytes(b"%PDF-1.4\n")
+            from grain.readers.review import save_suggestions
+
+            save_suggestions(
+                settings,
+                [
+                    {
+                        "source": str(pdf),
+                        "page": 3,
+                        "reader_id": "mineru",
+                        "confidence": 0.91,
+                        "reason_codes": ["tables_preserved"],
+                        "notes": "cleaner table rows",
+                    }
+                ],
             )
             sugs = load_suggestions(settings)
             row = {"kind": "page_flag", "source": str(pdf), "page": 3}
@@ -210,7 +216,9 @@ class ReaderReviewTests(unittest.TestCase):
     def test_load_sidecar_view_formats_full_page_items(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = _temp_settings(Path(tmp))
-            src = normalize_source(settings.raw_docs_dir / "manual.pdf")
+            pdf = settings.raw_docs_dir / "manual.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n")
+            src = normalize_source(pdf)
             doc = MillDocument(
                 source=src,
                 reader_id="docling",
@@ -221,9 +229,11 @@ class ReaderReviewTests(unittest.TestCase):
                     MillItem(kind="paragraph", text="Page two body", locator=2),
                 ),
             )
-            sc = sidecar_path(settings, "docling", src)
-            sc.parent.mkdir(parents=True, exist_ok=True)
-            sc.write_text(json.dumps(document_to_dict(doc)), encoding="utf-8")
+            from grain.ingest import file_fingerprint
+            from grain.structure import write_compare_shadow
+
+            sha256, mtime, size = file_fingerprint(pdf)
+            write_compare_shadow(settings, doc, sha256=sha256, mtime=mtime, size=size)
 
             v1 = load_sidecar_view(settings, "docling", src, page=1)
             self.assertTrue(v1.exists)
@@ -304,17 +314,13 @@ class ReaderReviewTests(unittest.TestCase):
                 )
                 pdf = settings.raw_docs_dir / "manual.pdf"
                 pdf.write_bytes(b"%PDF-1.4\n")
-                local_review = root / "readers.review.yaml"
-                local_review.write_text("files: {}\n", encoding="utf-8")
+                from grain.store import open_store_for_write
 
-                store = LanceStore(settings.lance_dir, settings.collection_name)
+                store = open_store_for_write(settings)
                 emb = _StubEmbeddings()
-                runs = root / "runs"
-                runs.mkdir()
 
                 # 1. Default rebuild bakeoff indexes test_ing_a
-                with patch("grain.compare.RUNS_DIR", runs):
-                    wrote = Ingestor(settings, embeddings=emb, store=store).run(rebuild=True)
+                wrote = Ingestor(settings, embeddings=emb, store=store).run(rebuild=True)
                 self.assertGreater(wrote, 0)
                 m1 = store.get_manifest(normalize_source(pdf))
                 self.assertIsNotNone(m1)
@@ -327,8 +333,7 @@ class ReaderReviewTests(unittest.TestCase):
                 set_file_review(
                     rev, pdf, prefer="test_ing_b", tags=["ok"], raw_docs_dir=settings.raw_docs_dir
                 )
-                save_review(rev, local_review)
-                self.assertEqual(review_path(settings), local_review)
+                save_review(rev, settings)
                 Ingestor(settings, embeddings=emb, store=store).run(rebuild=False)
                 m2 = store.get_manifest(normalize_source(pdf))
                 assert m2 is not None
@@ -344,7 +349,7 @@ class ReaderReviewTests(unittest.TestCase):
                     notes="garbled scan",
                     raw_docs_dir=settings.raw_docs_dir,
                 )
-                save_review(rev, local_review)
+                save_review(rev, settings)
                 Ingestor(settings, embeddings=emb, store=store).run(rebuild=False)
                 m3 = store.get_manifest(normalize_source(pdf))
                 assert m3 is not None
@@ -356,6 +361,42 @@ class ReaderReviewTests(unittest.TestCase):
         finally:
             _READERS.pop("test_ing_a", None)
             _READERS.pop("test_ing_b", None)
+
+    def test_sibling_roots_cannot_share_review_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            left = _temp_settings(root / "left")
+            right = _temp_settings(root / "right")
+            sibling = root / "readers.review.yaml"
+            sibling.write_text(
+                "files:\n  shared.pdf:\n    prefer: docling\n    tags: [ok]\n",
+                encoding="utf-8",
+            )
+            from grain.store import open_store_for_write
+
+            open_store_for_write(left)
+            open_store_for_write(right)
+            rev = ReaderReview()
+            set_file_review(
+                rev, "left.pdf", prefer="marker", tags=["ok"], raw_docs_dir=left.raw_docs_dir
+            )
+            save_review(rev, left)
+            self.assertEqual(load_review(right).files, {})
+            self.assertIn("left.pdf", load_review(left).files)
+            self.assertNotEqual(review_path(left), review_path(right))
+
+    def test_review_source_key_rejects_unbound_root(self) -> None:
+        from grain.store.corpus import CorpusError, review_source_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _temp_settings(Path(tmp))
+            settings.raw_docs_dir.mkdir(parents=True, exist_ok=True)
+            with self.assertRaises(CorpusError):
+                review_source_key("other:note.txt", settings)
+            self.assertEqual(
+                review_source_key("default:note.txt", settings),
+                "default:note.txt",
+            )
 
 
 if __name__ == "__main__":

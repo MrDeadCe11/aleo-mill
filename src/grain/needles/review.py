@@ -16,7 +16,14 @@ import yaml
 
 from grain.needles.extract import extract_needles
 from grain.needles.model import Needle, normalize_needle, phrase_in_text
-from mill.config import ROOT, Settings
+from grain.store.corpus import (
+    CorpusError,
+    CorpusNotInitialized,
+    bound_corpus_id,
+    open_corpus_state,
+    state_db_path,
+)
+from mill.config import Settings
 
 if TYPE_CHECKING:
     from grain.store import SpanStore
@@ -50,26 +57,30 @@ class DiscoveredCandidate:
     layer: int  # 1 or 2
 
 
+def _corpus_state_path(settings: Settings) -> Path:
+    corpus_id = bound_corpus_id(settings)
+    if corpus_id is None:
+        raise CorpusNotInitialized("corpus is not initialized")
+    return state_db_path(Path(settings.lance_dir), corpus_id)
+
+
 def discovered_path(settings: Settings) -> Path:
-    return settings.store_dir / "needles.discovered.yaml"
+    return _corpus_state_path(settings)
 
 
 def overrides_path(settings: Settings | None = None) -> Path:
-    """Active overrides file. Prefer `<raw_docs_dir>/../needles.yaml` when present."""
-    if settings is not None:
-        corpus_local = settings.raw_docs_dir.resolve().parent / "needles.yaml"
-        if corpus_local.is_file():
-            return corpus_local
-    return ROOT / "config" / "needles.yaml"
+    """Corpus `state.db` that holds needle overrides. Sibling-root YAML is not used."""
+    if settings is None:
+        raise CorpusError("needle overrides require settings")
+    return _corpus_state_path(settings)
 
 
 def phrases_path(settings: Settings) -> Path:
-    """Applied Layer-2 / include phrases used at query time."""
-    return settings.store_dir / "needles.phrases.yaml"
+    """Corpus `state.db` that holds applied Layer-2 / include phrases."""
+    return _corpus_state_path(settings)
 
 
-def load_overrides(path: Path | None = None) -> NeedleOverrides:
-    target = path or overrides_path()
+def _overrides_from_yaml(target: Path) -> NeedleOverrides:
     if not target.is_file():
         return NeedleOverrides()
     data = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
@@ -117,26 +128,136 @@ def load_overrides(path: Path | None = None) -> NeedleOverrides:
     return NeedleOverrides(include=include, exclude=exclude, aliases=aliases)
 
 
+def load_overrides_state(settings: Settings) -> NeedleOverrides:
+    if bound_corpus_id(settings) is None:
+        return NeedleOverrides()
+    include: list[dict[str, Any]] = []
+    exclude: set[str] = set()
+    aliases: dict[str, str] = {}
+    with open_corpus_state(settings) as con:
+        rows = con.execute(
+            "SELECT kind, key, raw, alias_of FROM needle_overrides ORDER BY kind, key, raw"
+        ).fetchall()
+    include_aliases: dict[str, list[str]] = {}
+    include_raw: dict[str, str] = {}
+    alias_rows: list[tuple[str, str, str]] = []
+    for kind, key, raw, alias_of in rows:
+        kind_s = str(kind)
+        key_s = normalize_needle(str(key))
+        raw_s = str(raw or "")
+        alias_s = normalize_needle(str(alias_of or ""))
+        if kind_s == "exclude":
+            exclude.add(key_s)
+        elif kind_s == "include":
+            include_raw[key_s] = raw_s or key_s
+            include_aliases.setdefault(key_s, [])
+            aliases[key_s] = key_s
+        elif kind_s == "alias" and alias_s:
+            alias_rows.append((key_s, raw_s or key_s, alias_s))
+    for key_s, raw_s, alias_s in alias_rows:
+        aliases[key_s] = alias_s
+        if alias_s in include_aliases and key_s != alias_s:
+            if raw_s not in include_aliases[alias_s]:
+                include_aliases[alias_s].append(raw_s)
+    for key_s, raw_s in include_raw.items():
+        include.append(
+            {
+                "raw": raw_s,
+                "key": key_s,
+                "kind": "custom",
+                "aliases": include_aliases.get(key_s, []),
+            }
+        )
+    return NeedleOverrides(include=include, exclude=exclude, aliases=aliases)
+
+
+def load_overrides(path: Path | Settings | None = None) -> NeedleOverrides:
+    """Load overrides from `state.db` (Settings) or an explicit YAML file (Path)."""
+    if isinstance(path, Settings):
+        return load_overrides_state(path)
+    if path is None:
+        return NeedleOverrides()
+    return _overrides_from_yaml(Path(path))
+
+
+def save_overrides_state(settings: Settings, overrides: NeedleOverrides) -> Path:
+    with open_corpus_state(settings, write=True) as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            con.execute("DELETE FROM needle_overrides")
+            alias_rows: dict[str, tuple[str, str]] = {}
+            for item in overrides.include:
+                raw = str(item.get("raw") or item.get("key") or "").strip()
+                key = normalize_needle(str(item.get("key") or raw))
+                if not key:
+                    continue
+                con.execute(
+                    "INSERT OR REPLACE INTO needle_overrides (kind, key, raw, alias_of) "
+                    "VALUES ('include', ?, ?, '')",
+                    (key, raw or key),
+                )
+                for alias in item.get("aliases") or []:
+                    alias_key = normalize_needle(str(alias))
+                    if alias_key:
+                        alias_rows[alias_key] = (str(alias), key)
+            for key in sorted(overrides.exclude):
+                norm = normalize_needle(key)
+                if norm:
+                    con.execute(
+                        "INSERT OR REPLACE INTO needle_overrides (kind, key, raw, alias_of) "
+                        "VALUES ('exclude', ?, ?, '')",
+                        (norm, key),
+                    )
+            for alias, canonical in overrides.aliases.items():
+                alias_key = normalize_needle(alias)
+                canon = normalize_needle(canonical)
+                if alias_key and canon:
+                    alias_rows[alias_key] = (alias, canon)
+            for alias_key, (raw, canon) in alias_rows.items():
+                con.execute(
+                    "INSERT OR REPLACE INTO needle_overrides (kind, key, raw, alias_of) "
+                    "VALUES ('alias', ?, ?, ?)",
+                    (alias_key, raw, canon),
+                )
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+    return overrides_path(settings)
+
+
+def save_overrides_yaml(overrides: NeedleOverrides, path: Path) -> Path:
+    payload = {
+        "include": list(overrides.include),
+        "exclude": sorted(overrides.exclude),
+        "aliases": dict(sorted(overrides.aliases.items())),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(payload, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return path
+
+
 def load_applied_phrases(settings: Settings) -> list[str]:
-    path = phrases_path(settings)
-    if not path.is_file():
+    if bound_corpus_id(settings) is None:
         return []
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    phrases = data.get("phrases") or []
-    return [str(p) for p in phrases if str(p).strip()]
+    with open_corpus_state(settings) as con:
+        rows = con.execute("SELECT key FROM needle_phrases ORDER BY key").fetchall()
+    return [str(row[0]) for row in rows if str(row[0]).strip()]
 
 
 def save_applied_phrases(settings: Settings, phrases: Sequence[str]) -> Path:
-    path = phrases_path(settings)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "phrases": sorted({normalize_needle(p) for p in phrases if normalize_needle(p)})
-    }
-    path.write_text(
-        yaml.safe_dump(payload, sort_keys=True, allow_unicode=True),
-        encoding="utf-8",
-    )
-    return path
+    cleaned = sorted({normalize_needle(p) for p in phrases if normalize_needle(p)})
+    with open_corpus_state(settings, write=True) as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            con.execute("DELETE FROM needle_phrases")
+            for key in cleaned:
+                con.execute("INSERT INTO needle_phrases (key) VALUES (?)", (key,))
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+    return phrases_path(settings)
 
 
 def _layer2_candidates(text: str) -> list[tuple[str, str, str]]:
@@ -244,49 +365,60 @@ def write_discovered(
     settings: Settings,
     candidates: Sequence[DiscoveredCandidate],
 ) -> Path:
-    path = discovered_path(settings)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "candidates": [
-            {
-                "key": c.key,
-                "kind": c.kind,
-                "layer": c.layer,
-                "df": c.df,
-                "count": c.count,
-                "samples": list(c.samples),
-            }
-            for c in candidates
-        ]
-    }
-    path.write_text(
-        yaml.safe_dump(payload, sort_keys=False, allow_unicode=True),
-        encoding="utf-8",
-    )
-    return path
+    import json
+
+    with open_corpus_state(settings, write=True) as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            con.execute("DELETE FROM needle_discovered")
+            for candidate in candidates:
+                con.execute(
+                    "INSERT INTO needle_discovered (key, kind, layer, df, count, samples) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        candidate.key,
+                        candidate.kind,
+                        int(candidate.layer),
+                        int(candidate.df),
+                        int(candidate.count),
+                        json.dumps(list(candidate.samples), ensure_ascii=False),
+                    ),
+                )
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+    return discovered_path(settings)
 
 
 def load_discovered(settings: Settings) -> list[DiscoveredCandidate]:
-    path = discovered_path(settings)
-    if not path.is_file():
+    if bound_corpus_id(settings) is None:
         return []
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    import json
+
     out: list[DiscoveredCandidate] = []
-    for item in data.get("candidates") or []:
-        if not isinstance(item, dict):
+    with open_corpus_state(settings) as con:
+        rows = con.execute(
+            "SELECT key, kind, layer, df, count, samples FROM needle_discovered"
+        ).fetchall()
+    for key, kind, layer, df, count, samples in rows:
+        norm = normalize_needle(str(key or ""))
+        if not norm:
             continue
-        key = normalize_needle(str(item.get("key") or ""))
-        if not key:
-            continue
-        samples = item.get("samples") or []
+        try:
+            parsed = json.loads(str(samples or "[]"))
+        except json.JSONDecodeError:
+            parsed = []
+        if not isinstance(parsed, list):
+            parsed = []
         out.append(
             DiscoveredCandidate(
-                key=key,
-                kind=str(item.get("kind") or "custom"),
-                df=int(item.get("df") or 0),
-                count=int(item.get("count") or 0),
-                samples=tuple(str(s) for s in samples),
-                layer=int(item.get("layer") or 2),
+                key=norm,
+                kind=str(kind or "custom"),
+                df=int(df or 0),
+                count=int(count or 0),
+                samples=tuple(str(s) for s in parsed),
+                layer=int(layer or 2),
             )
         )
     return out
@@ -333,7 +465,7 @@ def load_needle_policy(
     discovered: Sequence[DiscoveredCandidate] | None = None,
 ) -> NeedlePolicy:
     """Resolve overrides + accepted Layer-2 keys (same rules for apply and ingest)."""
-    ov = overrides if overrides is not None else load_overrides(overrides_path(settings))
+    ov = overrides if overrides is not None else load_overrides(settings)
     found = list(discovered) if discovered is not None else load_discovered(settings)
     layer2 = _accepted_layer2_keys(found, ov)
     include_keys: dict[str, dict[str, Any]] = {}
@@ -454,6 +586,8 @@ def apply_needles(
     policy = load_needle_policy(
         settings, overrides=overrides, discovered=discovered
     )
+    if overrides is not None:
+        save_overrides_state(settings, overrides)
 
     store.clear_needles()
 

@@ -219,6 +219,7 @@ class ComparePhase2Tests(unittest.TestCase):
             self.assertTrue(sidecar.is_file())
             payload = json.loads(sidecar.read_text(encoding="utf-8"))
             self.assertEqual(payload["reader_id"], "cmp-a")
+            self.assertEqual(payload["schema_version"], 1)
             self.assertTrue({"source", "reader_id", "items"} <= set(payload))
 
     def test_seed_pypdf_compare_writes_metrics(self):
@@ -512,21 +513,19 @@ class ComparePhase2Tests(unittest.TestCase):
             pdf = raw / "reuse.pdf"
             pdf.write_bytes(b"%PDF-1.4 stub")
             settings = _settings(root)
-            runs = root / "runs"
-            runs.mkdir()
-            with patch("grain.compare.RUNS_DIR", runs):
-                first = compare_readers(
-                    settings,
-                    readers_raw=".pdf:cmp-reuse-a,cmp-reuse-b",
-                    disable_raw="",
-                )
-                left.calls.clear()
-                right.calls.clear()
-                second = compare_readers(
-                    settings,
-                    readers_raw=".pdf:cmp-reuse-a,cmp-reuse-b",
-                    disable_raw="",
-                )
+            first = compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-reuse-a,cmp-reuse-b",
+                disable_raw="",
+            )
+            left.calls.clear()
+            right.calls.clear()
+            second = compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-reuse-a,cmp-reuse-b",
+                disable_raw="",
+            )
+            self.assertEqual(first.report_path.parent.name, "reports")
             self.assertEqual(left.calls, [])
             self.assertEqual(right.calls, [])
             self.assertEqual(second.report_path, first.report_path)
@@ -542,20 +541,31 @@ class ComparePhase2Tests(unittest.TestCase):
             raw.mkdir()
             (raw / "prune.pdf").write_bytes(b"%PDF-1.4 stub")
             settings = _settings(root)
-            runs = root / "runs"
-            runs.mkdir()
-            stale = runs / "20260101-000000-reader-diff.jsonl"
-            stale.write_text('{"kind":"report"}\n', encoding="utf-8")
-            with patch("grain.compare.RUNS_DIR", runs):
-                result = compare_readers(
-                    settings,
-                    readers_raw=".pdf:cmp-prune",
-                    disable_raw="",
-                    force=True,
-                )
+            first = compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-prune",
+                disable_raw="",
+                force=True,
+            )
+            stale = first.report_path.parent / "20260101-000000-reader-diff.jsonl"
+            stale.write_text('{"kind":"report","schema_version":1}\n', encoding="utf-8")
+            checkout = root / "runs"
+            checkout.mkdir()
+            leaked = checkout / "20260101-000000-reader-diff.jsonl"
+            leaked.write_text('{"kind":"report"}\n', encoding="utf-8")
+            result = compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-prune",
+                disable_raw="",
+                force=True,
+            )
             self.assertFalse(stale.is_file())
-            self.assertEqual(latest_diff_report(runs), result.report_path)
-            self.assertEqual(list(runs.glob("*-reader-diff.jsonl")), [result.report_path])
+            self.assertTrue(leaked.is_file())
+            self.assertEqual(latest_diff_report(settings=settings), result.report_path)
+            self.assertEqual(
+                list(result.report_path.parent.glob("*-reader-diff.jsonl")),
+                [result.report_path],
+            )
 
     def test_compare_reads_only_missing_or_changed_files(self):
         left = _StubPdf("cmp-miss-a", "Shared lockout procedure text " * 12)
@@ -614,6 +624,44 @@ class ComparePhase2Tests(unittest.TestCase):
             )
             self.assertEqual(left.calls, ["cmp-miss-a", "cmp-miss-a"])
             self.assertEqual(right.calls, ["cmp-miss-b", "cmp-miss-b"])
+
+    def test_unsupported_report_schema_fails_closed(self):
+        from grain.structure import ParseCacheError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad-reader-diff.jsonl"
+            path.write_text(
+                json.dumps({"kind": "report", "schema_version": 99, "files": 0}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ParseCacheError):
+                load_diff_rows(path)
+
+    def test_sibling_corpora_do_not_share_compare_reports(self):
+        reader = _StubPdf("cmp-sib", "Shared lockout procedure text " * 12)
+        register_reader(reader)
+        self.addCleanup(unregister_reader, reader.id)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            left = _settings(root / "left")
+            right = _settings(root / "right")
+            for settings in (left, right):
+                settings.raw_docs_dir.mkdir(parents=True)
+                (settings.raw_docs_dir / "sib.pdf").write_bytes(b"%PDF-1.4 stub")
+            left_result = compare_readers(
+                left, readers_raw=".pdf:cmp-sib", disable_raw="", force=True
+            )
+            right_result = compare_readers(
+                right, readers_raw=".pdf:cmp-sib", disable_raw="", force=True
+            )
+            self.assertNotEqual(
+                left_result.report_path.resolve(), right_result.report_path.resolve()
+            )
+            left_result.report_path.unlink()
+            self.assertTrue(right_result.report_path.is_file())
+            self.assertEqual(
+                latest_diff_report(settings=right), right_result.report_path
+            )
 
 
 if __name__ == "__main__":

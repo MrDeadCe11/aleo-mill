@@ -14,7 +14,7 @@ from grain.ingest import (
     split_table_chunks,
 )
 from grain.readers import MillDocument, MillItem, register_reader, unregister_reader
-from grain.store import LanceStore
+from grain.store import open_store_for_write
 from tests.test_reader_review import _StubEmbeddings, _temp_settings
 from tests.test_store import _FakeEmbeddings, _settings
 
@@ -195,7 +195,7 @@ class StructureChunkingTests(unittest.TestCase):
                 )
                 pdf = settings.raw_docs_dir / "manual.pdf"
                 pdf.write_bytes(b"%PDF-1.4\n")
-                store = LanceStore(settings.lance_dir, settings.collection_name)
+                store = open_store_for_write(settings)
                 wrote = Ingestor(
                     settings, embeddings=_StubEmbeddings(), store=store
                 ).run(rebuild=True)
@@ -248,7 +248,7 @@ class StructureChunkingTests(unittest.TestCase):
                     "Plain text note. " * 30 + "\n\n" + "Second paragraph. " * 30,
                     encoding="utf-8",
                 )
-                store = LanceStore(settings.lance_dir, settings.collection_name)
+                store = open_store_for_write(settings)
                 wrote = Ingestor(
                     settings, embeddings=_StubEmbeddings(), store=store
                 ).run(rebuild=True)
@@ -297,7 +297,7 @@ class StructureChunkingTests(unittest.TestCase):
                 target.insert_image(target.rect, pixmap=image)
                 scan.save(pdf, deflate=True)
             self.assertFalse(PdfReader(pdf).pages[0].extract_text().strip())
-            store = LanceStore(settings.lance_dir, settings.collection_name)
+            store = open_store_for_write(settings)
             wrote = Ingestor(
                 settings, embeddings=_FakeEmbeddings(), store=store
             ).run(rebuild=True)

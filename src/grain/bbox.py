@@ -138,8 +138,10 @@ def _load_page_boxes(
         _PAGE_BOX_CACHE.move_to_end(key)
         return cached
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        from grain.structure import ParseCacheError, load_cache_payload
+
+        raw = load_cache_payload(path)
+    except (OSError, json.JSONDecodeError, ParseCacheError):
         return None
     if not isinstance(raw, dict):
         return None

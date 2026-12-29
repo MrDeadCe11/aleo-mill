@@ -6,7 +6,6 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
 
 from grain.compare import document_from_bakeoff_shadows, latest_diff_report, sidecar_path
 from grain.ingest import Ingestor
@@ -19,7 +18,7 @@ from grain.readers.review import (
     set_page_review,
 )
 from grain.spans import normalize_source
-from grain.store import LanceStore
+from grain.store import open_store_for_write
 from mill.config import Settings, load_settings
 
 
@@ -101,14 +100,11 @@ class RebuildBakeoffTests(unittest.TestCase):
             settings = _settings(root, ("bake_a", "bake_b"))
             pdf = settings.raw_docs_dir / "manual.pdf"
             pdf.write_bytes(b"%PDF-1.4\n")
-            runs = root / "runs"
-            runs.mkdir()
-            store = LanceStore(settings.lance_dir, settings.collection_name)
-            with patch("grain.compare.RUNS_DIR", runs):
-                wrote = Ingestor(
-                    settings, embeddings=_StubEmbeddings(), store=store
-                ).run(rebuild=True)
-                report = latest_diff_report(runs)
+            store = open_store_for_write(settings)
+            wrote = Ingestor(
+                settings, embeddings=_StubEmbeddings(), store=store
+            ).run(rebuild=True)
+            report = latest_diff_report(settings=settings)
             self.assertGreater(wrote, 0)
             self.assertEqual(reads, ["bake_a:manual.pdf", "bake_b:manual.pdf"])
             source = normalize_source(pdf)
@@ -151,7 +147,6 @@ class RebuildBakeoffTests(unittest.TestCase):
             settings = _settings(root, ("bake_pref_a", "bake_pref_b"))
             pdf = settings.raw_docs_dir / "manual.pdf"
             pdf.write_bytes(b"%PDF-1.4\n")
-            local_review = root / "readers.review.yaml"
             rev = ReaderReview()
             set_file_review(
                 rev,
@@ -160,15 +155,12 @@ class RebuildBakeoffTests(unittest.TestCase):
                 tags=["ok"],
                 raw_docs_dir=settings.raw_docs_dir,
             )
-            save_review(rev, local_review)
-            self.assertEqual(review_path(settings), local_review)
-            runs = root / "runs"
-            runs.mkdir()
-            store = LanceStore(settings.lance_dir, settings.collection_name)
-            with patch("grain.compare.RUNS_DIR", runs):
-                Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
-                    rebuild=True
-                )
+            store = open_store_for_write(settings)
+            save_review(rev, settings)
+            self.assertEqual(review_path(settings).name, "state.db")
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=True
+            )
             self.assertEqual(
                 reads, ["bake_pref_a:manual.pdf", "bake_pref_b:manual.pdf"]
             )
@@ -201,7 +193,6 @@ class RebuildBakeoffTests(unittest.TestCase):
             settings = _settings(root, ("bake_page_a", "bake_page_b"))
             pdf = settings.raw_docs_dir / "manual.pdf"
             pdf.write_bytes(b"%PDF-1.4\n")
-            local_review = root / "readers.review.yaml"
             rev = ReaderReview()
             set_file_review(
                 rev,
@@ -213,23 +204,56 @@ class RebuildBakeoffTests(unittest.TestCase):
             set_page_review(
                 rev,
                 pdf,
+                1,
+                prefer="bake_page_b",
+                raw_docs_dir=settings.raw_docs_dir,
+            )
+            set_page_review(
+                rev,
+                pdf,
+                2,
+                prefer="bake_page_a",
+                raw_docs_dir=settings.raw_docs_dir,
+            )
+            store = open_store_for_write(settings)
+            save_review(rev, settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=True
+            )
+            texts = " ".join(str(row["text"]) for row in store.iter_spans())
+            self.assertIn("Beta page one", texts)
+            self.assertIn("Alpha page two", texts)
+            self.assertNotIn("Alpha page one", texts)
+            self.assertNotIn("Beta page two", texts)
+            set_page_review(
+                rev,
+                pdf,
                 2,
                 prefer="bake_page_b",
                 raw_docs_dir=settings.raw_docs_dir,
             )
-            save_review(rev, local_review)
-            runs = root / "runs"
-            runs.mkdir()
-            store = LanceStore(settings.lance_dir, settings.collection_name)
-            with patch("grain.compare.RUNS_DIR", runs):
-                Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
-                    rebuild=True
-                )
+            save_review(rev, settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=False
+            )
             texts = " ".join(str(row["text"]) for row in store.iter_spans())
-            self.assertIn("Alpha page one", texts)
+            self.assertIn("Beta page one", texts)
             self.assertIn("Beta page two", texts)
             self.assertNotIn("Alpha page two", texts)
-            self.assertNotIn("Beta page one", texts)
+            set_page_review(
+                rev,
+                pdf,
+                2,
+                prefer="",
+                raw_docs_dir=settings.raw_docs_dir,
+            )
+            save_review(rev, settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=False
+            )
+            texts = " ".join(str(row["text"]) for row in store.iter_spans())
+            self.assertIn("Alpha page two", texts)
+            self.assertNotIn("Beta page two", texts)
             chosen = document_from_bakeoff_shadows(
                 settings,
                 normalize_source(pdf),
@@ -260,15 +284,10 @@ class RebuildBakeoffTests(unittest.TestCase):
             settings = _settings(root, ("bake_inc_a", "bake_inc_b"))
             pdf = settings.raw_docs_dir / "manual.pdf"
             pdf.write_bytes(b"%PDF-1.4\n")
-            local_review = root / "readers.review.yaml"
-            local_review.write_text("files: {}\n", encoding="utf-8")
-            runs = root / "runs"
-            runs.mkdir()
-            store = LanceStore(settings.lance_dir, settings.collection_name)
-            with patch("grain.compare.RUNS_DIR", runs):
-                Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
-                    rebuild=True
-                )
+            store = open_store_for_write(settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=True
+            )
             texts = [str(row["text"]) for row in store.iter_spans()]
             self.assertTrue(any("Alpha incremental" in text for text in texts))
             rev = ReaderReview()
@@ -279,7 +298,7 @@ class RebuildBakeoffTests(unittest.TestCase):
                 tags=["ok"],
                 raw_docs_dir=settings.raw_docs_dir,
             )
-            save_review(rev, local_review)
+            save_review(rev, settings)
             reads.clear()
             Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
                 rebuild=False
@@ -292,17 +311,8 @@ class RebuildBakeoffTests(unittest.TestCase):
             self.assertTrue(any("Beta incremental" in text for text in texts))
             self.assertFalse(any("Alpha incremental" in text for text in texts))
             spans_tbl = store._open_table()
-            files_tbl = store._open_files()
-            needles_tbl = store._open_needles()
-            meta_tbl = store._open_meta()
             assert spans_tbl is not None
             self.assertEqual(len(spans_tbl.list_versions()), 1)
-            if files_tbl is not None:
-                self.assertEqual(len(files_tbl.list_versions()), 1)
-            if needles_tbl is not None:
-                self.assertEqual(len(needles_tbl.list_versions()), 1)
-            if meta_tbl is not None:
-                self.assertEqual(len(meta_tbl.list_versions()), 1)
 
     def test_incremental_ingest_drops_duplicate_shadows(self) -> None:
         reads: list[str] = []
@@ -322,21 +332,23 @@ class RebuildBakeoffTests(unittest.TestCase):
             payload = b"%PDF-1.4\n%same\n"
             keep.write_bytes(payload)
             dup.write_bytes(payload)
-            runs = root / "runs"
-            runs.mkdir()
-            store = LanceStore(settings.lance_dir, settings.collection_name)
-            with patch("grain.compare.RUNS_DIR", runs):
-                Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
-                    rebuild=True
-                )
+            store = open_store_for_write(settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=True
+            )
+            keep_source = normalize_source(keep)
             dup_source = normalize_source(dup)
-            leftover = sidecar_path(settings, "bake_dup_a", dup_source)
-            leftover.parent.mkdir(parents=True, exist_ok=True)
-            leftover.write_text("{}", encoding="utf-8")
+            shared = sidecar_path(settings, "bake_dup_a", keep_source)
+            self.assertEqual(shared, sidecar_path(settings, "bake_dup_a", dup_source))
+            self.assertTrue(shared.is_file())
             Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
                 rebuild=False
             )
-            self.assertFalse(leftover.is_file())
+            self.assertTrue(sidecar_path(settings, "bake_dup_a", keep_source).is_file())
+            self.assertEqual(
+                sidecar_path(settings, "bake_dup_a", keep_source),
+                sidecar_path(settings, "bake_dup_a", dup_source),
+            )
             self.assertTrue(
                 sidecar_path(settings, "bake_dup_a", normalize_source(keep)).is_file()
             )

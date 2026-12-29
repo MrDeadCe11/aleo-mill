@@ -141,13 +141,19 @@ class ResolveTests(unittest.TestCase):
                 allow_external_calls=False,
                 embedding_refresh=False,
             )
-            from grain.store import LanceStore
+            from grain.store import open_store_for_write
 
-            store = LanceStore(settings.lance_dir, settings.collection_name)
+            settings.raw_docs_dir.mkdir(parents=True)
+            source = str((settings.raw_docs_dir / "x.pdf").resolve())
+            store = open_store_for_write(settings)
+            import json
+            from grain.store.corpus import corpus_stamp
+
+            store.write_stamp(json.dumps(corpus_stamp(settings), sort_keys=True))
             store.upsert(
                 [
-                    {"id": "b", "chunk": "text-b", "path": "x.pdf", "page_number": 2, "ordinal": 0},
-                    {"id": "a", "chunk": "text-a", "path": "x.pdf", "page_number": 1, "ordinal": 0},
+                    {"id": "b", "chunk": "text-b", "path": source, "page_number": 2, "ordinal": 0},
+                    {"id": "a", "chunk": "text-a", "path": source, "page_number": 1, "ordinal": 0},
                 ],
                 [[1.0, 0.0], [0.0, 1.0]],
             )

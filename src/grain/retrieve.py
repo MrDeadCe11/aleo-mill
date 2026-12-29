@@ -10,7 +10,6 @@ from grain.needles import (
     keys_from_query_with_overrides,
     load_applied_phrases,
     load_overrides,
-    overrides_path,
 )
 from grain.store import CorpusStore, SpanStore, open_store
 from mill.config import Settings
@@ -67,7 +66,7 @@ def retrieve(
     overrides = (
         needle_overrides
         if needle_overrides is not None
-        else load_overrides(overrides_path(settings))
+        else load_overrides(settings)
     )
     needle_keys = keys_from_query_with_overrides(
         question,

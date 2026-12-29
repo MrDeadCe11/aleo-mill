@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import tempfile
 from pathlib import Path
 
 from grain.procenv import child_env
@@ -31,7 +30,9 @@ def tesseract_file(path: Path) -> str:
 
 def ocr_pdf_page(path: Path, page_number: int) -> str:
     """Rasterize one 1-based PDF page and read it with Tesseract."""
-    with tempfile.TemporaryDirectory() as tmp:
+    from grain.readers.timed import scratch_directory
+
+    with scratch_directory("mill-ocr-") as tmp:
         prefix = str(Path(tmp) / "page")
         subprocess.run(
             [

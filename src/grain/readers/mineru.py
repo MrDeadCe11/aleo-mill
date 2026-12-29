@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import tempfile
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -165,7 +164,9 @@ def _magic_pdf_payload(path: Path) -> Any:
     pdf_bytes = path.read_bytes()
     dataset = PymuDocDataset(pdf_bytes)
     infer = dataset.apply(doc_analyze, ocr=True)
-    with tempfile.TemporaryDirectory(prefix="mill-mineru-") as tmp:
+    from grain.readers.timed import scratch_directory
+
+    with scratch_directory("mill-mineru-") as tmp:
         image_dir = reader_setting("MINERU_IMAGE_DIR", tmp)
         pipe = infer.pipe_ocr_mode(FileBasedDataWriter(tmp))
         return pipe.get_content_list(image_dir)

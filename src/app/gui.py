@@ -540,7 +540,7 @@ def main() -> None:
 
     def refresh_coverage_text(mill: Mill) -> str:
         from grain.compare import latest_diff_report, load_diff_rows
-        from grain.readers.review import load_review, queue_stats, review_path
+        from grain.readers.review import load_review, queue_stats
 
         from grain.structure import ok_sidecar_coverage
 
@@ -558,9 +558,9 @@ def main() -> None:
         _present, missing_sidecars = ok_sidecar_coverage(mill.settings, mill.store)
         if missing_sidecars:
             extras.append(f"{len(missing_sidecars)} missing sidecars")
-        latest = latest_diff_report()
+        latest = latest_diff_report(settings=mill.settings)
         if latest is not None:
-            review = load_review(review_path(mill.settings))
+            review = load_review(mill.settings)
             stats = queue_stats(
                 load_diff_rows(latest),
                 review,
@@ -632,7 +632,7 @@ def main() -> None:
                 query_entry.focus_set()
                 from grain.compare import latest_diff_report
 
-                latest = latest_diff_report()
+                latest = latest_diff_report(settings=mill.settings)
                 if latest is not None:
                     show_compare_report(latest)
                 if should_ingest:
@@ -864,7 +864,7 @@ def main() -> None:
         from grain.compare import latest_diff_report, load_diff_rows
         from grain.readers.shortlist import shortlist_readers, stamp_compare_report
 
-        report_path = latest_diff_report()
+        report_path = latest_diff_report(settings=mill.settings)
         if report_path is None:
             status_var.set("No reader-diff report. Compare readers first.")
             return

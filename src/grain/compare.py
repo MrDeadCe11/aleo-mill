@@ -6,6 +6,7 @@ Does not write the live index.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -27,13 +28,28 @@ from grain.readers import (
     reader_state,
     require_reader_models,
 )
-from grain.readers.codec import document_from_dict, document_to_dict
+from grain.readers.codec import document_from_dict
 from grain.readers.timed import ReaderTimeout, read_with_timeout, runs_in_worker
 from grain.spans import normalize_source
-from grain.structure import atomic_write_text, source_digest, structure_root as _structure_root
+from grain.store.corpus import (
+    bound_corpus_id,
+    compare_cache_dir,
+    ensure_corpus_dir,
+    reports_dir,
+    resolve_corpus_id,
+)
+from grain.structure import (
+    ParseCacheError,
+    compare_cache_path,
+    load_cache_payload,
+    reader_cfg_hash,
+    structure_root as _structure_root,
+    write_compare_shadow,
+)
 from mill.config import Settings
 from mill.progress import ProgressFn, notify
-from mill.runs import RUNS_DIR
+
+REPORT_SCHEMA_VERSION = 1
 
 _LOG = logging.getLogger(__name__)
 
@@ -105,19 +121,39 @@ def structure_root(settings: Settings) -> Path:
 
 
 def sidecar_path(settings: Settings, reader_id: str, source: str) -> Path:
-    digest = source_digest(source)
-    stem = Path(source).stem[:48] or "doc"
-    return structure_root(settings) / reader_id / f"{stem}-{digest}.json"
+    path = Path(source)
+    corpus_id = bound_corpus_id(settings)
+    if path.is_file() and corpus_id is not None:
+        sha256 = file_fingerprint(path)[0]
+        return compare_cache_path(settings, sha256, reader_id, write=False)
+    root = (
+        compare_cache_dir(Path(settings.lance_dir), corpus_id)
+        if corpus_id is not None
+        else Path(settings.lance_dir) / "compare_cache"
+    )
+    wanted = normalize_source(source)
+    if root.is_dir():
+        for cache in sorted(root.glob(f"*-{reader_id}-*.json")):
+            raw = load_cache_payload(cache, kind="compare cache")
+            if normalize_source(str(raw.get("source") or "")) == wanted:
+                return cache
+    digest = file_fingerprint(path)[0] if path.is_file() else hashlib.sha256(
+        wanted.encode("utf-8")
+    ).hexdigest()
+    cfg = reader_cfg_hash(settings, reader_id)
+    return root / f"{digest}-{reader_id}-{cfg}.json"
 
 
 def _load_shadow_document(settings: Settings, reader_id: str, source: str) -> MillDocument | None:
     path = sidecar_path(settings, reader_id, source)
     if not path.is_file():
         return None
-    try:
-        return document_from_dict(json.loads(path.read_text(encoding="utf-8")))
-    except Exception:
-        return None
+    raw = load_cache_payload(path, kind="compare cache")
+    doc = document_from_dict(raw)
+    current = normalize_source(source)
+    if doc.source != current:
+        return replace(doc, source=current)
+    return doc
 
 
 def document_from_bakeoff_shadows(
@@ -200,8 +236,19 @@ def document_from_bakeoff_shadows(
     )
 
 
-def latest_diff_report(directory: Path | None = None) -> Path | None:
-    root = directory or RUNS_DIR
+def latest_diff_report(
+    directory: Path | None = None,
+    settings: Settings | None = None,
+) -> Path | None:
+    if directory is not None:
+        root = directory
+    elif settings is not None:
+        try:
+            root = reports_dir(Path(settings.lance_dir), resolve_corpus_id(settings))
+        except Exception:
+            return None
+    else:
+        return None
     if not root.is_dir():
         return None
     found = list(root.glob("*-reader-diff.jsonl"))
@@ -233,6 +280,10 @@ def load_diff_rows(path: Path) -> list[dict[str, Any]]:
             if not line.strip():
                 continue
             rows.append(json.loads(line))
+    if rows and rows[0].get("kind") == "report":
+        version = rows[0].get("schema_version")
+        if version != REPORT_SCHEMA_VERSION:
+            raise ParseCacheError("unsupported report schema version")
     return rows
 
 
@@ -591,12 +642,17 @@ def sidecar_is_current(
     if not dest.is_file():
         return False
     try:
-        raw = json.loads(dest.read_text(encoding="utf-8"))
+        raw = load_cache_payload(dest, kind="compare cache")
         document_from_dict(raw)
+    except ParseCacheError:
+        raise
     except Exception:
         return False
     digest = sha256 if sha256 is not None else file_fingerprint(path)[0]
     stored = str(raw.get("sha256") or "")
+    stored_cfg = str(raw.get("reader_cfg_hash") or "")
+    if stored_cfg and stored_cfg != reader_cfg_hash(settings, reader_id):
+        return False
     if stored:
         return stored == digest
     try:
@@ -612,16 +668,15 @@ def _write_shadow_sidecar(
     sha256: str,
     mtime: float,
     size: int,
+    settings: Settings | None = None,
 ) -> None:
-    payload = document_to_dict(doc)
-    payload["sha256"] = sha256
-    payload["mtime"] = mtime
-    payload["size"] = size
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(
-        dest,
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
+    if settings is None:
+        raise ParseCacheError("compare cache requires settings")
+    written = write_compare_shadow(
+        settings, doc, sha256=sha256, mtime=mtime, size=size
     )
+    if written != dest:
+        dest.parent.mkdir(parents=True, exist_ok=True)
 
 
 def _report_covers(
@@ -658,8 +713,13 @@ def _serve_existing_report(
     llm: bool,
     allow_external_calls: bool,
     skipped: list[dict[str, str]],
+    settings: Settings | None = None,
 ) -> CompareResult | None:
-    candidate = report_path if report_path is not None else latest_diff_report()
+    candidate = (
+        report_path
+        if report_path is not None
+        else latest_diff_report(settings=settings)
+    )
     if candidate is None or not candidate.is_file():
         return None
     rows = load_diff_rows(candidate)
@@ -693,8 +753,10 @@ def _load_sidecar_run(settings: Settings, reader_id: str, source: str) -> Reader
         run.error = f"missing sidecar: {path}"
         return run
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = load_cache_payload(path, kind="compare cache")
         run.doc = document_from_dict(raw)
+    except ParseCacheError:
+        raise
     except Exception as exc:
         run.state = "error"
         run.error = f"sidecar: {exc}"
@@ -832,6 +894,44 @@ def compare_readers(
     llm_complete: Callable[..., Any] | None = None,
     llm_probe: Callable[..., Any] | None = None,
 ) -> CompareResult:
+    from grain.readers.timed import corpus_scratch
+
+    with corpus_scratch(settings):
+        return _compare_readers(
+            settings,
+            readers_raw=readers_raw,
+            disable_raw=disable_raw,
+            paths=paths,
+            timeout_s=timeout_s,
+            report_path=report_path,
+            on_status=on_status,
+            on_progress=on_progress,
+            from_sidecars=from_sidecars,
+            force=force,
+            llm=llm,
+            llm_client=llm_client,
+            llm_complete=llm_complete,
+            llm_probe=llm_probe,
+        )
+
+
+def _compare_readers(
+    settings: Settings,
+    *,
+    readers_raw: str | None = None,
+    disable_raw: str | None = None,
+    paths: Sequence[str | Path] | None = None,
+    timeout_s: int | None = None,
+    report_path: Path | None = None,
+    on_status: Callable[[str], None] | None = None,
+    on_progress: ProgressFn | None = None,
+    from_sidecars: bool = False,
+    force: bool = False,
+    llm: bool = False,
+    llm_client: Any = None,
+    llm_complete: Callable[..., Any] | None = None,
+    llm_probe: Callable[..., Any] | None = None,
+) -> CompareResult:
     """Run enabled PDF readers sequentially and write sidecars + a diff report.
 
     Default: reuse current shadows, re-read only missing or stale reader/file
@@ -842,6 +942,7 @@ def compare_readers(
     When `llm=True`, run the opt-in local shortlist after flags are written.
     A positive timeout caps each fresh read in a separate process.
     """
+    corpus_id = resolve_corpus_id(settings)
     timeout_s = settings.reader_timeout_s if timeout_s is None else timeout_s
     readers_raw = (
         readers_raw if readers_raw is not None else ",".join(settings.readers)
@@ -897,6 +998,7 @@ def compare_readers(
                 llm=llm,
                 allow_external_calls=settings.allow_external_calls,
                 skipped=skipped,
+                settings=settings,
             )
             if served is not None:
                 served.structure_dir = structure_root(settings)
@@ -922,12 +1024,17 @@ def compare_readers(
             )
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    out = report_path or (RUNS_DIR / f"{stamp}-reader-diff.jsonl")
+    report_root = ensure_corpus_dir(reports_dir(Path(settings.lance_dir), corpus_id))
+    out = report_path or (report_root / f"{stamp}-reader-diff.jsonl")
     out.parent.mkdir(parents=True, exist_ok=True)
     structure_root(settings).mkdir(parents=True, exist_ok=True)
+    ensure_corpus_dir(
+        Path(settings.lance_dir) / "corpora" / corpus_id / "compare_cache"
+    )
 
     header = {
         "kind": "report",
+        "schema_version": REPORT_SCHEMA_VERSION,
         "ts": datetime.now(timezone.utc).isoformat(),
         "files": len(pdfs),
         "readers_raw": readers_raw,
@@ -1024,7 +1131,12 @@ def compare_readers(
                         run.doc = doc
                         dest = sidecar_path(settings, reader.id, source)
                         _write_shadow_sidecar(
-                            dest, doc, sha256=sha256, mtime=mtime, size=size
+                            dest,
+                            doc,
+                            sha256=sha256,
+                            mtime=mtime,
+                            size=size,
+                            settings=settings,
                         )
                         run.sidecar = str(dest)
                     except ReaderTimeout as exc:

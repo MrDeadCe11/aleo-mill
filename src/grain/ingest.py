@@ -701,6 +701,9 @@ class Ingestor:
             if int(meta.get("ordinal") or 0) != int(chunk["ordinal"]):
                 return False
         self._write_source_sidecar(doc, file_review)
+        setter = getattr(self.store, "set_parse_cache_key", None)
+        if callable(setter) and getattr(self, "_active_cache_key", ""):
+            setter(source, self._active_cache_key)
         return True
 
     def sync_file(self, chunks: list[dict]) -> int:
@@ -856,30 +859,32 @@ class Ingestor:
         )
 
     def _drop_sidecars(self, source: str) -> None:
-        delete_sidecars_for_source(self.settings.lance_dir, source)
+        delete_sidecars_for_source(
+            self.settings.lance_dir,
+            source,
+            corpus_id=getattr(self.store, "corpus_id", None),
+            settings=self.settings,
+            con=getattr(self.store, "_con", None),
+        )
 
     def _write_source_sidecar(
         self,
         doc: MillDocument,
         file_review,
     ) -> None:
-        prefer = file_review.prefer if file_review is not None else ""
-        tags = file_review.tags if file_review is not None else ()
-        notes = file_review.notes if file_review is not None else ""
         page_prefers = (
             {p: d.prefer for p, d in file_review.pages.items() if d.prefer}
             if file_review is not None
             else {}
         )
-        write_active_sidecar(
+        dest = write_active_sidecar(
             self.settings,
             doc,
-            review_prefer=prefer,
-            review_tags=tags,
-            review_notes=notes,
-            page_prefers=page_prefers,
+            sha256=getattr(self, "_active_sha256", "") or "",
             span_metadata_synced=True,
+            page_prefers=page_prefers,
         )
+        self._active_cache_key = dest.stem
 
     def _mark_failed(
         self,
@@ -913,21 +918,24 @@ class Ingestor:
         on_status: Callable[[str], None] | None = None,
         on_progress: ProgressFn | None = None,
     ) -> int:
+        from grain.readers.timed import corpus_scratch
+
         files = corpus_files(self.settings.raw_docs_dir, self.paths, strict=True)
         if self._store is None:
             self._store = open_store_for_write(self.settings, rebuild=rebuild)
-        if isinstance(self.store, CorpusStore):
-            with self.store.ingest_session(self.settings, rebuild=rebuild):
-                return self._index_files(files, rebuild, on_status, on_progress)
-        written = self._index_files(files, rebuild, on_status, on_progress)
-        self.store.finalize_ingest()
-        return written
+        with corpus_scratch(self.settings):
+            if isinstance(self.store, CorpusStore):
+                with self.store.ingest_session(self.settings, rebuild=rebuild):
+                    return self._index_files(files, rebuild, on_status, on_progress)
+            written = self._index_files(files, rebuild, on_status, on_progress)
+            self.store.finalize_ingest()
+            return written
 
     def _index_files(self, files, rebuild, on_status, on_progress) -> int:
-        from grain.readers.review import load_review, review_path
+        from grain.readers.review import load_review
 
         self._needle_policy = None
-        review = load_review(review_path(self.settings))
+        review = load_review(self.settings)
         self._stamp = json.dumps(corpus_stamp(self.settings, review), sort_keys=True)
         if self.reader is read_document:
             self._prepare_pdf_readers(files, review)
@@ -1094,7 +1102,9 @@ class Ingestor:
 
             existing = manifest.get(source)
             prefer_matches = (
-                not preferred_reader or (existing is not None and existing.reader == preferred_reader)
+                not preferred_reader
+                or existing is None
+                or existing.reader == preferred_reader
             )
             headings_ready = not need_heading_backfill
             unchanged = (
@@ -1103,25 +1113,31 @@ class Ingestor:
                 and existing.stamp == self._stamp
             )
             sidecar: dict = {}
-            if (
-                unchanged
+            self._active_sha256 = sha256
+            self._active_cache_key = ""
+            if prefer_matches:
+                sidecar = read_active_sidecar_payload(self.settings, source)
+                if sidecar and str(sidecar.get("sha256") or "") not in {"", sha256}:
+                    sidecar = {}
+                if (
+                    sidecar
+                    and preferred_reader
+                    and str(sidecar.get("reader_id") or "") != preferred_reader
+                ):
+                    sidecar = {}
+            already_indexed = (
+                headings_ready
+                and sidecar.get("span_metadata_synced") is True
+                and unchanged
                 and existing is not None
                 and existing.status == MANIFEST_STATUS_OK
                 and prefer_matches
-            ):
-                sidecar = read_active_sidecar_payload(self.settings, source)
-                current_prefers = {
-                    str(k): str(v).strip().lower() for k, v in page_prefers.items() if str(v).strip()
-                }
-                if (sidecar.get("page_prefers") or {}) != current_prefers:
-                    sidecar = {}
-            already_indexed = headings_ready and sidecar.get("span_metadata_synced") is True
+            )
             canonical = canonicals.get(sha256)
             if canonical is None and not already_indexed:
                 canonical = external_canonical(sha256)
             if canonical is not None and canonical != source:
                 self._clear_source_content(source)
-                self._drop_sidecars(source)
                 if (
                     unchanged
                     and existing is not None
@@ -1163,6 +1179,8 @@ class Ingestor:
                     # re-running a reader or treating it as new source text.
                     try:
                         doc = document_from_dict(sidecar)
+                        if doc.source != source:
+                            doc = replace(doc, source=source)
                     except (KeyError, TypeError, ValueError):
                         doc = None
                 if doc is not None:
@@ -1332,6 +1350,9 @@ class Ingestor:
                 fallback_from=fallback_from,
                 review_tags=review_tags,
             )
+            setter = getattr(self.store, "set_parse_cache_key", None)
+            if callable(setter) and self._active_cache_key:
+                setter(source, self._active_cache_key)
             canonicals[sha256] = source
         if total_files:
             notify(

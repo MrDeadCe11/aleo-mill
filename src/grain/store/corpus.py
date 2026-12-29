@@ -97,6 +97,100 @@ def spans_lance_dir(lance_dir: Path, corpus_id: str) -> Path:
     return corpus_dir(lance_dir, corpus_id) / "lance"
 
 
+def parse_cache_dir(lance_dir: Path, corpus_id: str) -> Path:
+    return corpus_dir(lance_dir, corpus_id) / "parse_cache"
+
+
+def compare_cache_dir(lance_dir: Path, corpus_id: str) -> Path:
+    return corpus_dir(lance_dir, corpus_id) / "compare_cache"
+
+
+def reports_dir(lance_dir: Path, corpus_id: str) -> Path:
+    return corpus_dir(lance_dir, corpus_id) / "reports"
+
+
+def corpus_tmp_dir(lance_dir: Path, corpus_id: str) -> Path:
+    return corpus_dir(lance_dir, corpus_id) / "tmp"
+
+
+def corpus_runs_dir(lance_dir: Path, corpus_id: str) -> Path:
+    return corpus_dir(lance_dir, corpus_id) / "runs"
+
+
+def ensure_corpus_dir(path: Path, *, mode: int = 0o700) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+    return path
+
+
+def bound_corpus_id(settings: Settings) -> str | None:
+    """Return the corpus id when bound, else None. Does not create a corpus."""
+    try:
+        return resolve_corpus_id(settings)
+    except CorpusNotInitialized:
+        return None
+
+
+def ensure_corpus(settings: Settings) -> str:
+    """Return the bound corpus id, initializing an empty corpus when needed."""
+    existing = bound_corpus_id(settings)
+    if existing is not None:
+        return existing
+    _root_available(settings.raw_docs_dir)
+    return init_corpus(settings)
+
+
+@contextmanager
+def open_corpus_state(
+    settings: Settings, *, write: bool = False
+) -> Iterator[sqlite3.Connection]:
+    """Open the bound `state.db`. Writers initialize an empty corpus first."""
+    corpus_id = ensure_corpus(settings) if write else resolve_corpus_id(settings)
+    con = open_state_db_existing(state_db_path(Path(settings.lance_dir), corpus_id))
+    try:
+        yield con
+    finally:
+        con.close()
+
+
+def review_source_key(
+    source: str | Path,
+    settings: Settings,
+    *,
+    raw_docs_dir: Path | None = None,
+) -> str:
+    """Map a review key or host path to `source_key`."""
+    text = str(source or "").strip()
+    if not text:
+        raise CorpusError("source key is invalid")
+    if ":" in text and not Path(text).is_absolute():
+        try:
+            root_id, rel = parse_source_key(text)
+        except CorpusError:
+            root_id, rel = "", ""
+        if root_id:
+            if root_id not in configured_roots(settings):
+                raise CorpusError("corpus root is not bound")
+            return make_source_key(root_id, rel)
+    root = Path(raw_docs_dir or settings.raw_docs_dir)
+    candidate = Path(text)
+    host = candidate if candidate.is_absolute() else (root / text)
+    try:
+        return path_to_source_key(host, {DEFAULT_ROOT_ID: root})
+    except CorpusError:
+        return make_source_key(
+            DEFAULT_ROOT_ID, normalize_rel_path(text.replace("\\", "/"))
+        )
+
+
+def source_key_review_label(source_key: str) -> str:
+    _root_id, rel = parse_source_key(source_key)
+    return rel
+
+
 def _require_corpus_id(corpus_id: str) -> str:
     value = str(corpus_id or "").strip().lower()
     if not _CORPUS_ID_RE.fullmatch(value):
@@ -331,9 +425,9 @@ def _read_roots(con: sqlite3.Connection) -> dict[str, Path]:
 def corpus_stamp(settings: Settings, review=None) -> dict[str, Any]:
     """Use the same file/page reader choices on open and on targeted ingest."""
     if review is None:
-        from grain.readers.review import load_review, review_path
+        from grain.readers.review import load_review
 
-        review = load_review(review_path(settings))
+        review = load_review(settings)
     readers = frozenset(
         name
         for entry in review.files.values()
@@ -1180,7 +1274,9 @@ class CorpusStore:
             "chunk_count=excluded.chunk_count, doc_date=excluded.doc_date, "
             "status=excluded.status, duplicate_of=excluded.duplicate_of, "
             "stamp=excluded.stamp, error=excluded.error, reader=excluded.reader, "
-            "fallback_from=excluded.fallback_from, review_tags=excluded.review_tags",
+            "fallback_from=excluded.fallback_from, review_tags=excluded.review_tags, "
+            "parse_cache_key=CASE WHEN excluded.parse_cache_key = '' "
+            "THEN documents.parse_cache_key ELSE excluded.parse_cache_key END",
             (
                 key,
                 entry.sha256,
@@ -1198,6 +1294,24 @@ class CorpusStore:
             ),
         )
         self._bump_revision()
+
+    def set_parse_cache_key(self, source: str, cache_key: str) -> None:
+        self._revalidate()
+        key = self._key_for(source)
+        self._con.execute(
+            "UPDATE documents SET parse_cache_key = ? WHERE source_key = ?",
+            (str(cache_key or ""), key),
+        )
+        self._bump_revision()
+
+    def parse_cache_key_for(self, source: str) -> str:
+        self._revalidate()
+        key = self._key_for(source)
+        row = self._con.execute(
+            "SELECT parse_cache_key FROM documents WHERE source_key = ?",
+            (key,),
+        ).fetchone()
+        return str(row[0] or "") if row is not None else ""
 
     def delete_manifest(self, source: str) -> None:
         self._revalidate()
@@ -1358,8 +1472,20 @@ class CorpusStore:
         if tbl is not None:
             tbl.delete(f"source_key = {_sql_quote(key)}")
         self._con.execute("DELETE FROM documents WHERE source_key = ?", (key,))
-        delete_sidecars_for_source(self.settings.lance_dir, host)
-        delete_sidecars_for_source(self.settings.lance_dir, source)
+        delete_sidecars_for_source(
+            self.settings.lance_dir,
+            host,
+            corpus_id=self.corpus_id,
+            settings=self.settings,
+            con=self._con,
+        )
+        delete_sidecars_for_source(
+            self.settings.lance_dir,
+            source,
+            corpus_id=self.corpus_id,
+            settings=self.settings,
+            con=self._con,
+        )
         self._bump_revision()
 
     def rebuild(self) -> None:
@@ -1381,7 +1507,7 @@ class CorpusStore:
         self._con.execute(
             "UPDATE active_state SET spans_lance_version = 0 WHERE one = 1"
         )
-        delete_structure_sidecars(self.settings.lance_dir)
+        delete_structure_sidecars(self.settings.lance_dir, corpus_id=self.corpus_id)
         self._bump_revision()
 
     def _optimize_table(self, tbl: lancedb.table.Table | None) -> None:

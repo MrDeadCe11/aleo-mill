@@ -207,68 +207,47 @@ class IngestFixTests(unittest.TestCase):
                 )
             store = open_store_for_write(settings)
             emb = _FakeEmbeddings()
-            # Point overrides at an empty temp file so repo config/needles.yaml is ignored.
-            empty_ov = root / "needles.yaml"
-            empty_ov.write_text("include: []\nexclude: []\naliases: {}\n", encoding="utf-8")
-            with patch("grain.needles.review.overrides_path", return_value=empty_ov):
-                Ingestor(settings, embeddings=emb, store=store).run()
-                write_discovered(settings, discover_needles(store))
-                overrides = NeedleOverrides(
-                    include=[
-                        {
-                            "raw": "lockout tagout",
-                            "key": "loto",
-                            "kind": "custom",
-                            "aliases": [],
-                        }
-                    ],
-                    exclude=set(),
-                    aliases={"lockout tagout": "loto"},
-                )
-                apply_needles(store, settings, overrides=overrides)
-                before_bay = {
-                    Path(h["metadata"]["source"]).name
-                    for h in store.needle_search(["bay 4"], limit=20)
-                }
-                before_loto = {
-                    Path(h["metadata"]["source"]).name
-                    for h in store.needle_search(["loto"], limit=20)
-                }
-                self.assertIn("a.txt", before_bay)
-                self.assertIn("a.txt", before_loto)
+            Ingestor(settings, embeddings=emb, store=store).run()
+            write_discovered(settings, discover_needles(store))
+            overrides = NeedleOverrides(
+                include=[
+                    {
+                        "raw": "lockout tagout",
+                        "key": "loto",
+                        "kind": "custom",
+                        "aliases": [],
+                    }
+                ],
+                exclude=set(),
+                aliases={"lockout tagout": "loto"},
+            )
+            apply_needles(store, settings, overrides=overrides)
+            before_bay = {
+                Path(h["metadata"]["source"]).name
+                for h in store.needle_search(["bay 4"], limit=20)
+            }
+            before_loto = {
+                Path(h["metadata"]["source"]).name
+                for h in store.needle_search(["loto"], limit=20)
+            }
+            self.assertIn("a.txt", before_bay)
+            self.assertIn("a.txt", before_loto)
 
-                (settings.raw_docs_dir / "a.txt").write_text(
-                    "Doc a rev2. Work at Bay 4 near North Boiler. Perform lockout tagout.",
-                    encoding="utf-8",
-                )
-                # Ingestor loads policy via load_needle_policy → load_overrides(empty)
-                # but apply used explicit overrides; write those into the temp yaml.
-                empty_ov.write_text(
-                    "\n".join(
-                        [
-                            "include:",
-                            "  - raw: lockout tagout",
-                            "    key: loto",
-                            "    aliases: []",
-                            "exclude: []",
-                            "aliases:",
-                            "  lockout tagout: loto",
-                            "",
-                        ]
-                    ),
-                    encoding="utf-8",
-                )
-                Ingestor(settings, embeddings=emb, store=store).run()
-                after_bay = {
-                    Path(h["metadata"]["source"]).name
-                    for h in store.needle_search(["bay 4"], limit=20)
-                }
-                after_loto = {
-                    Path(h["metadata"]["source"]).name
-                    for h in store.needle_search(["loto"], limit=20)
-                }
-                self.assertIn("a.txt", after_bay)
-                self.assertIn("a.txt", after_loto)
+            (settings.raw_docs_dir / "a.txt").write_text(
+                "Doc a rev2. Work at Bay 4 near North Boiler. Perform lockout tagout.",
+                encoding="utf-8",
+            )
+            Ingestor(settings, embeddings=emb, store=store).run()
+            after_bay = {
+                Path(h["metadata"]["source"]).name
+                for h in store.needle_search(["bay 4"], limit=20)
+            }
+            after_loto = {
+                Path(h["metadata"]["source"]).name
+                for h in store.needle_search(["loto"], limit=20)
+            }
+            self.assertIn("a.txt", after_bay)
+            self.assertIn("a.txt", after_loto)
 
     def test_duplicate_reingests_when_canonical_drifts(self):
         with tempfile.TemporaryDirectory() as tmp:

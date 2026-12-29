@@ -209,5 +209,69 @@ class ReaderTests(unittest.TestCase):
         )
 
 
+class ScratchSweepTests(unittest.TestCase):
+    def test_killing_worker_cleans_only_abandoned_scratch(self) -> None:
+        import os
+        import subprocess
+        import sys
+        import time
+
+        from grain.readers.timed import sweep_abandoned_scratch
+        from grain.store.corpus import corpus_tmp_dir, init_corpus, resolve_corpus_id
+        from tests.test_store import _settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir(parents=True)
+            corpus_id = init_corpus(settings)
+            root = corpus_tmp_dir(Path(settings.lance_dir), corpus_id)
+            root.mkdir(parents=True, exist_ok=True)
+            live = root / "mill-reader-live"
+            live.mkdir()
+            (live / "owner.pid").write_text(str(os.getpid()), encoding="utf-8")
+            dead = root / "mill-reader-dead"
+            dead.mkdir()
+            worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            (dead / "owner.pid").write_text(str(worker.pid), encoding="utf-8")
+            worker.kill()
+            worker.wait(timeout=5)
+            deadline = time.time() + 2
+            while time.time() < deadline and worker.poll() is None:
+                time.sleep(0.05)
+            removed = sweep_abandoned_scratch(root)
+            self.assertGreaterEqual(removed, 1)
+            self.assertFalse(dead.exists())
+            self.assertTrue(live.exists())
+            self.assertEqual(resolve_corpus_id(settings), corpus_id)
+
+    def test_corpus_scratch_is_private_and_keeps_live_pid_dir(self) -> None:
+        import os
+        import stat
+
+        from grain.readers.timed import (
+            corpus_scratch,
+            scratch_directory,
+            sweep_abandoned_scratch,
+        )
+        from grain.store.corpus import init_corpus
+        from tests.test_store import _settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir(parents=True)
+            init_corpus(settings)
+            with corpus_scratch(settings) as root:
+                self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+                with scratch_directory("mill-reader-") as work:
+                    self.assertEqual(stat.S_IMODE(work.stat().st_mode), 0o700)
+                    self.assertTrue((work / "owner.pid").is_file())
+                    self.assertIn(str(os.getpid()), work.name)
+                    live = root / f"mill-reader-{os.getpid()}-pending"
+                    live.mkdir()
+                    sweep_abandoned_scratch(root)
+                    self.assertTrue(live.exists())
+                    self.assertTrue(work.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

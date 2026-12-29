@@ -1,7 +1,9 @@
-"""Active Mill structure sidecars for the indexed reader (Phase 5).
+"""Content-addressed parse cache and compare shadows for corpus flour.
 
-Bakeoff shadows stay under ``structure/<reader_id>/``. The active sidecar for a
-source is ``structure/<digest>.json`` and holds Mill JSON only.
+Active parses live under ``corpora/<id>/parse_cache/`` keyed by document
+sha256, reader id, and reader config hash. Compare shadows live under
+``corpora/<id>/compare_cache/``. Cache files carry ``schema_version: 1`` and
+pure MillDocument JSON.
 """
 
 from __future__ import annotations
@@ -9,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -17,14 +20,129 @@ from typing import Any
 from grain.readers.base import MillDocument
 from grain.readers.codec import document_from_dict, document_to_dict
 from grain.spans import normalize_source
+from grain.store.corpus import (
+    CorpusError,
+    CorpusNotInitialized,
+    bound_corpus_id,
+    compare_cache_dir,
+    ensure_corpus,
+    ensure_corpus_dir,
+    open_state_db_existing,
+    parse_cache_dir,
+    resolve_corpus_id,
+    source_key_for_path,
+    state_db_path,
+)
 from mill.config import Settings
+
+PARSE_CACHE_SCHEMA_VERSION = 1
+_STALE_TMP_AGE_S = 3600
+_CACHE_NAME_RE = re.compile(r"^([0-9a-f]{64})-(.+)-([0-9a-f]{16})\.json$")
+
+
+class ParseCacheError(RuntimeError):
+    """Parse or compare cache cannot be used."""
+
+
+def _reader_hash_uses_external(reader_id: str) -> bool:
+    """True when this reader's flour can change with allow_external_calls."""
+    key = str(reader_id or "").strip().lower()
+    if not key:
+        return True
+    try:
+        from grain.readers import get_reader
+
+        reader = get_reader(key)
+    except Exception:
+        return True
+    return bool(getattr(reader, "unpinned_downloads", False))
+
+
+def reader_cfg_hash(settings: Settings, reader_id: str | None = None) -> str:
+    """Stable hash of settings that change one reader's flour."""
+    reader = str(reader_id or "").strip().lower()
+    payload: dict[str, Any] = {
+        "reader_id": reader,
+        "reader_timeout_s": settings.reader_timeout_s,
+    }
+    if _reader_hash_uses_external(reader):
+        payload["allow_external_calls"] = bool(settings.allow_external_calls)
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+
+
+def _normalized_page_prefers(
+    page_prefers: dict[int, str] | dict[str, str] | None,
+) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for page, reader in (page_prefers or {}).items():
+        rid = str(reader or "").strip().lower()
+        if not rid:
+            continue
+        out[str(int(page))] = rid
+    return dict(sorted(out.items(), key=lambda item: int(item[0])))
+
+
+def parse_cfg_hash(
+    settings: Settings,
+    reader_id: str | None = None,
+    page_prefers: dict[int, str] | dict[str, str] | None = None,
+) -> str:
+    """Parse-cache config hash, including per-source page prefers when set."""
+    prefs = _normalized_page_prefers(page_prefers)
+    if not prefs:
+        return reader_cfg_hash(settings, reader_id)
+    reader = str(reader_id or "").strip().lower()
+    payload: dict[str, Any] = {
+        "reader_id": reader,
+        "reader_timeout_s": settings.reader_timeout_s,
+        "page_prefers": prefs,
+    }
+    if _reader_hash_uses_external(reader):
+        payload["allow_external_calls"] = bool(settings.allow_external_calls)
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+
+
+def _source_page_prefers(
+    settings: Settings, source: str | Path
+) -> dict[int, str]:
+    from grain.readers.review import file_review_for, load_review
+
+    entry = file_review_for(
+        load_review(settings), source, raw_docs_dir=settings.raw_docs_dir
+    )
+    if entry is None:
+        return {}
+    return {
+        int(page): str(decision.prefer).strip().lower()
+        for page, decision in entry.pages.items()
+        if str(decision.prefer or "").strip()
+    }
+
+
+def parse_cache_key(sha256: str, reader_id: str, cfg_hash: str) -> str:
+    digest = str(sha256 or "").strip().lower()
+    reader = str(reader_id or "").strip().lower()
+    cfg = str(cfg_hash or "").strip().lower()
+    if not digest or not reader or not cfg:
+        raise ParseCacheError("parse cache key is incomplete")
+    return f"{digest}-{reader}-{cfg}"
 
 
 def structure_root(settings: Settings) -> Path:
-    return Path(settings.lance_dir) / "structure"
+    """Write-side parse cache directory. Initializes an empty corpus when needed."""
+    corpus_id = ensure_corpus(settings)
+    return ensure_corpus_dir(parse_cache_dir(Path(settings.lance_dir), corpus_id))
 
 
 def structure_root_for(lance_dir: Path) -> Path:
+    """Legacy helper: first bound corpus parse cache, else lance_dir/structure."""
+    corpora = Path(lance_dir) / "corpora"
+    if corpora.is_dir():
+        for child in sorted(corpora.iterdir()):
+            if child.is_dir() and (child / "state.db").is_file():
+                return child / "parse_cache"
     return Path(lance_dir) / "structure"
 
 
@@ -34,15 +152,234 @@ def source_digest(source: str | Path) -> str:
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
+def _file_sha256(path: Path) -> str | None:
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            while True:
+                block = fh.read(1024 * 1024)
+                if not block:
+                    break
+                digest.update(block)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _bound_parse_dir(settings: Settings) -> Path | None:
+    try:
+        corpus_id = resolve_corpus_id(settings)
+    except CorpusNotInitialized:
+        return None
+    return parse_cache_dir(Path(settings.lance_dir), corpus_id)
+
+
+def _bound_compare_dir(settings: Settings) -> Path | None:
+    try:
+        corpus_id = resolve_corpus_id(settings)
+    except CorpusNotInitialized:
+        return None
+    return compare_cache_dir(Path(settings.lance_dir), corpus_id)
+
+
+def parse_cache_path(
+    settings: Settings,
+    sha256: str,
+    reader_id: str,
+    *,
+    cfg_hash: str | None = None,
+) -> Path:
+    corpus_id = ensure_corpus(settings)
+    root = ensure_corpus_dir(parse_cache_dir(Path(settings.lance_dir), corpus_id))
+    key = parse_cache_key(
+        sha256, reader_id, cfg_hash or reader_cfg_hash(settings, reader_id)
+    )
+    return root / f"{key}.json"
+
+
+def compare_cache_path(
+    settings: Settings,
+    sha256: str,
+    reader_id: str,
+    *,
+    cfg_hash: str | None = None,
+    write: bool = True,
+) -> Path:
+    if write:
+        corpus_id = ensure_corpus(settings)
+        root = ensure_corpus_dir(compare_cache_dir(Path(settings.lance_dir), corpus_id))
+    else:
+        corpus_id = bound_corpus_id(settings)
+        if corpus_id is None:
+            return Path(settings.lance_dir) / "compare_cache" / (
+                f"{sha256}-{reader_id}-{cfg_hash or reader_cfg_hash(settings, reader_id)}.json"
+            )
+        root = compare_cache_dir(Path(settings.lance_dir), corpus_id)
+    key = parse_cache_key(
+        sha256, reader_id, cfg_hash or reader_cfg_hash(settings, reader_id)
+    )
+    return root / f"{key}.json"
+
+
+def _cache_name_parts(path: Path) -> tuple[str, str, str] | None:
+    match = _CACHE_NAME_RE.match(path.name)
+    if match is None:
+        return None
+    return match.group(1).lower(), match.group(2).lower(), match.group(3).lower()
+
+
+def _document_cache_hint(
+    settings: Settings,
+    source: str | Path,
+    sha256: str | None,
+) -> tuple[str, str]:
+    """Return `(parse_cache_key, reader_id)` from the bound documents table."""
+    corpus_id = bound_corpus_id(settings)
+    if corpus_id is None:
+        return "", ""
+    db_path = state_db_path(Path(settings.lance_dir), corpus_id)
+    if not db_path.is_file():
+        return "", ""
+    try:
+        con = open_state_db_existing(db_path)
+    except Exception:
+        return "", ""
+    try:
+        source_key = ""
+        try:
+            source_key = source_key_for_path(source, Path(settings.raw_docs_dir))
+        except CorpusError:
+            source_key = ""
+        if source_key:
+            row = con.execute(
+                "SELECT parse_cache_key, reader FROM documents WHERE source_key = ?",
+                (source_key,),
+            ).fetchone()
+            if row is not None:
+                return str(row[0] or ""), str(row[1] or "").strip().lower()
+        if sha256:
+            row = con.execute(
+                "SELECT parse_cache_key, reader FROM documents "
+                "WHERE sha256 = ? AND parse_cache_key != '' LIMIT 1",
+                (sha256,),
+            ).fetchone()
+            if row is not None:
+                return str(row[0] or ""), str(row[1] or "").strip().lower()
+    except Exception:
+        return "", ""
+    finally:
+        con.close()
+    return "", ""
+
+
+def _cache_key_is_current(
+    cache_key: str,
+    settings: Settings,
+    *,
+    sha256: str | None,
+    reader_id: str | None,
+    page_prefers: dict[int, str] | dict[str, str] | None,
+) -> bool:
+    parts = _cache_name_parts(Path(f"{cache_key}.json"))
+    if parts is None:
+        return False
+    sha, rid, cfg = parts
+    if sha256 and sha != str(sha256).strip().lower():
+        return False
+    if reader_id and rid != str(reader_id).strip().lower():
+        return False
+    return cfg == parse_cfg_hash(settings, rid, page_prefers)
+
+
+def _lookup_cache_file(
+    root: Path | None,
+    settings: Settings,
+    *,
+    sha256: str | None,
+    reader_id: str | None,
+    cache_key: str = "",
+    page_prefers: dict[int, str] | dict[str, str] | None = None,
+) -> Path | None:
+    if root is None or not root.is_dir():
+        return None
+    if cache_key and _cache_key_is_current(
+        cache_key,
+        settings,
+        sha256=sha256,
+        reader_id=reader_id,
+        page_prefers=page_prefers,
+    ):
+        path = root / f"{cache_key}.json"
+        if path.is_file():
+            return path
+    if sha256 and reader_id:
+        cfg_hash = parse_cfg_hash(settings, reader_id, page_prefers)
+        path = root / f"{parse_cache_key(sha256, reader_id, cfg_hash)}.json"
+        if path.is_file():
+            return path
+    if sha256:
+        current: list[Path] = []
+        for path in sorted(root.glob(f"{sha256}-*.json")):
+            parts = _cache_name_parts(path)
+            if parts is None:
+                continue
+            _sha, rid, cfg = parts
+            if reader_id and rid != str(reader_id).strip().lower():
+                continue
+            if cfg != parse_cfg_hash(settings, rid, page_prefers):
+                continue
+            current.append(path)
+        if reader_id:
+            for path in current:
+                parts = _cache_name_parts(path)
+                if parts is not None and parts[1] == str(reader_id).strip().lower():
+                    return path
+        if len(current) == 1:
+            return current[0]
+        if current:
+            return current[0]
+    return None
+
+
 def active_sidecar_path(settings: Settings, source: str | Path) -> Path:
-    return active_sidecar_path_for(settings.lance_dir, source)
+    root = _bound_parse_dir(settings)
+    path = Path(source)
+    sha256 = _file_sha256(path) if path.is_file() else None
+    page_prefers = _source_page_prefers(settings, source)
+    cache_key, stored_reader = _document_cache_hint(settings, source, sha256)
+    found = _lookup_cache_file(
+        root,
+        settings,
+        sha256=sha256,
+        reader_id=stored_reader or None,
+        cache_key=cache_key,
+        page_prefers=page_prefers,
+    )
+    if found is not None:
+        return found
+    if sha256 is None and root is not None and root.is_dir():
+        wanted = normalize_source(source)
+        for cache in sorted(root.glob("*.json")):
+            try:
+                raw = json.loads(cache.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            stored = str(raw.get("source") or "") if isinstance(raw, dict) else ""
+            if stored and normalize_source(stored) == wanted:
+                parts = _cache_name_parts(cache)
+                if parts is None:
+                    return cache
+                _sha, rid, cfg = parts
+                if cfg == parse_cfg_hash(settings, rid, page_prefers):
+                    return cache
+    # Unresolved cache still has a deterministic missing path for existence checks.
+    digest = sha256 or source_digest(source)
+    fallback_root = root or (Path(settings.lance_dir) / "parse_cache")
+    return fallback_root / f"{digest}.json"
 
 
 def active_sidecar_path_for(lance_dir: Path, source: str | Path) -> Path:
     return structure_root_for(lance_dir) / f"{source_digest(source)}.json"
-
-
-_STALE_TMP_AGE_S = 3600
 
 
 def atomic_write_text(dest: Path, body: str) -> None:
@@ -101,18 +438,52 @@ def drop_stale_write_temps(
     return removed
 
 
-def read_active_sidecar_payload(settings: Settings, source: str | Path) -> dict[str, Any]:
-    """Read active sidecar state for ingest; unusable sidecars require a fresh read."""
-    path = active_sidecar_path(settings, source)
+def _require_schema(raw: dict[str, Any], *, kind: str) -> None:
+    version = raw.get("schema_version")
+    if version != PARSE_CACHE_SCHEMA_VERSION:
+        raise ParseCacheError(f"unsupported {kind} schema version")
+
+
+def load_cache_payload(path: Path, *, kind: str = "parse cache") -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(raw, dict) or raw.get("source") != normalize_source(source):
-        return {}
+    except (OSError, ValueError) as exc:
+        raise ParseCacheError(f"{kind} is unreadable") from exc
+    if not isinstance(raw, dict):
+        raise ParseCacheError(f"{kind} is unreadable")
+    _require_schema(raw, kind=kind)
     items = raw.get("items")
     if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise ParseCacheError(f"{kind} is unreadable")
+    return raw
+
+
+def cache_payload(
+    doc: MillDocument,
+    *,
+    sha256: str,
+    reader_id: str,
+    cfg_hash: str,
+    source: str | None = None,
+) -> dict[str, Any]:
+    payload = document_to_dict(doc)
+    payload["schema_version"] = PARSE_CACHE_SCHEMA_VERSION
+    payload["sha256"] = sha256
+    payload["reader_id"] = reader_id or doc.reader_id
+    payload["reader_cfg_hash"] = cfg_hash
+    if source is not None:
+        payload["source"] = source
+    for banned in ("review_prefer", "review_tags", "review_notes", "page_prefers"):
+        payload.pop(banned, None)
+    return payload
+
+
+def read_active_sidecar_payload(settings: Settings, source: str | Path) -> dict[str, Any]:
+    """Read active parse cache for ingest. Missing cache is a miss; bad schema fails closed."""
+    path = active_sidecar_path(settings, source)
+    if not path.is_file():
         return {}
+    raw = load_cache_payload(path)
     return raw
 
 
@@ -120,33 +491,29 @@ def write_active_sidecar(
     settings: Settings,
     doc: MillDocument,
     *,
-    review_prefer: str = "",
-    review_tags: tuple[str, ...] | list[str] = (),
-    review_notes: str = "",
-    page_prefers: dict[int, str] | dict[str, str] | None = None,
+    sha256: str = "",
     span_metadata_synced: bool = False,
+    page_prefers: dict[int, str] | dict[str, str] | None = None,
 ) -> Path:
-    """Atomically write Mill JSON for the reader flour that was indexed."""
-    dest = active_sidecar_path(settings, doc.source)
-    payload: dict[str, Any] = document_to_dict(doc)
+    """Atomically write pure Mill JSON for the reader flour that was indexed."""
+    digest = sha256
+    if not digest:
+        source_path = Path(doc.source)
+        digest = _file_sha256(source_path) or ""
+    if not digest:
+        raise ParseCacheError("parse cache requires a document hash")
+    reader_id = doc.reader_id or "unknown"
+    cfg = parse_cfg_hash(settings, reader_id, page_prefers)
+    dest = parse_cache_path(settings, digest, reader_id, cfg_hash=cfg)
+    payload = cache_payload(
+        doc,
+        sha256=digest,
+        reader_id=reader_id,
+        cfg_hash=cfg,
+        source=normalize_source(doc.source),
+    )
     if span_metadata_synced:
         payload["span_metadata_synced"] = True
-    tags = [str(tag).strip() for tag in review_tags if str(tag).strip()]
-    if review_prefer:
-        payload["review_prefer"] = review_prefer
-    if tags:
-        payload["review_tags"] = tags
-    if review_notes.strip():
-        payload["review_notes"] = review_notes.strip()
-    if page_prefers:
-        payload["page_prefers"] = {
-            str(page): str(reader).strip().lower()
-            for page, reader in sorted(
-                ((int(p), str(r)) for p, r in page_prefers.items()),
-                key=lambda item: item[0],
-            )
-            if str(reader).strip()
-        }
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
     atomic_write_text(dest, body)
     return dest
@@ -156,60 +523,170 @@ def load_active_sidecar(settings: Settings, source: str | Path) -> MillDocument 
     path = active_sidecar_path(settings, source)
     if not path.is_file():
         return None
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
+    raw = load_cache_payload(path)
+    doc = document_from_dict(raw)
+    current = normalize_source(source)
+    if doc.source != current:
+        from dataclasses import replace
+
+        doc = replace(doc, source=current)
+    return doc
+
+
+def write_compare_shadow(
+    settings: Settings,
+    doc: MillDocument,
+    *,
+    sha256: str,
+    mtime: float,
+    size: int,
+) -> Path:
+    cfg = reader_cfg_hash(settings, doc.reader_id)
+    dest = compare_cache_path(settings, sha256, doc.reader_id, cfg_hash=cfg)
+    payload = cache_payload(
+        doc,
+        sha256=sha256,
+        reader_id=doc.reader_id,
+        cfg_hash=cfg,
+        source=normalize_source(doc.source),
+    )
+    payload["mtime"] = mtime
+    payload["size"] = size
+    atomic_write_text(
+        dest,
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
+    )
+    return dest
+
+
+def _corpus_root(lance_dir: Path, corpus_id: str | None) -> Path | None:
+    if not corpus_id:
         return None
-    return document_from_dict(raw)
+    path = Path(lance_dir) / "corpora" / corpus_id
+    return path if path.is_dir() else None
 
 
-def delete_sidecars_for_source(lance_dir: Path, source: str | Path) -> int:
-    """Drop the active sidecar and bakeoff shadows for `source`. Return files removed."""
-    root = structure_root_for(lance_dir)
-    if not root.is_dir():
-        return 0
-    digest = source_digest(source)
-    removed = 0
-    active = root / f"{digest}.json"
-    if active.is_file():
-        active.unlink()
-        removed += 1
-    for shadow in root.glob(f"*/*-{digest}.json"):
-        if shadow.is_file():
-            shadow.unlink()
-            removed += 1
-    return removed
-
-
-def delete_active_sidecars(lance_dir: Path) -> int:
-    """Remove active ``structure/<digest>.json`` files. Leave bakeoff reader dirs."""
-    root = structure_root_for(lance_dir)
-    if not root.is_dir():
+def _delete_cache_for_sha(directory: Path, sha256: str) -> int:
+    if not directory.is_dir() or not sha256:
         return 0
     removed = 0
-    for path in root.glob("*.json"):
+    for path in directory.glob(f"{sha256}-*.json"):
         if path.is_file():
             path.unlink()
             removed += 1
     return removed
 
 
-def delete_structure_sidecars(lance_dir: Path) -> int:
-    """Remove active sidecars and bakeoff shadows. Used when the index is wiped."""
-    root = structure_root_for(lance_dir)
-    if not root.is_dir():
-        return 0
-    removed = delete_active_sidecars(lance_dir)
-    for reader_dir in list(root.iterdir()):
-        if not reader_dir.is_dir():
-            continue
-        for path in reader_dir.glob("*.json"):
-            if path.is_file():
-                path.unlink()
-                removed += 1
+def _other_documents_share_hash(
+    settings: Settings | None,
+    corpus_id: str | None,
+    sha256: str,
+    source: str | Path,
+    *,
+    con=None,
+) -> bool:
+    """True when another live indexed copy in this corpus still uses `sha256`."""
+    if not sha256:
+        return False
+    owned = False
+    if con is None:
+        if settings is None or not corpus_id:
+            return False
+        db_path = state_db_path(Path(settings.lance_dir), corpus_id)
+        if not db_path.is_file():
+            return False
         try:
-            next(reader_dir.iterdir())
-        except StopIteration:
-            reader_dir.rmdir()
+            con = open_state_db_existing(db_path)
+        except Exception:
+            return True
+        owned = True
+    try:
+        source_key = ""
+        if settings is not None:
+            try:
+                source_key = source_key_for_path(source, Path(settings.raw_docs_dir))
+            except CorpusError:
+                source_key = ""
+        live = ("ok", "duplicate")
+        if source_key:
+            row = con.execute(
+                "SELECT 1 FROM documents WHERE sha256 = ? AND source_key != ? "
+                "AND status IN (?, ?) LIMIT 1",
+                (sha256, source_key, live[0], live[1]),
+            ).fetchone()
+        else:
+            row = con.execute(
+                "SELECT 1 FROM documents WHERE sha256 = ? AND status IN (?, ?) LIMIT 1",
+                (sha256, live[0], live[1]),
+            ).fetchone()
+        return row is not None
+    except Exception:
+        return True
+    finally:
+        if owned and con is not None:
+            con.close()
+
+
+def delete_sidecars_for_source(
+    lance_dir: Path,
+    source: str | Path,
+    *,
+    corpus_id: str | None = None,
+    settings: Settings | None = None,
+    con=None,
+) -> int:
+    """Drop parse and compare cache files for `source`. Return files removed."""
+    bound = corpus_id or (bound_corpus_id(settings) if settings is not None else None)
+    corpus = _corpus_root(lance_dir, bound)
+    if corpus is None:
+        return 0
+    path = Path(source)
+    sha256 = _file_sha256(path) if path.is_file() else None
+    if not sha256:
+        # The path is gone (rename or delete). Content-addressed cache stays
+        # until the orphan sweep drops hashes that are no longer on disk.
+        return 0
+    if _other_documents_share_hash(settings, bound, sha256, source, con=con):
+        return 0
+    removed = _delete_cache_for_sha(corpus / "parse_cache", sha256)
+    removed += _delete_cache_for_sha(corpus / "compare_cache", sha256)
+    return removed
+
+
+def _wipe_json_dir(directory: Path) -> int:
+    if not directory.is_dir():
+        return 0
+    removed = 0
+    for path in directory.glob("*.json"):
+        if path.is_file():
+            path.unlink()
+            removed += 1
+    return removed
+
+
+def delete_active_sidecars(
+    lance_dir: Path,
+    *,
+    corpus_id: str | None = None,
+) -> int:
+    """Remove parse-cache files for one bound corpus. Leave compare shadows."""
+    corpus = _corpus_root(lance_dir, corpus_id)
+    if corpus is None:
+        return 0
+    return _wipe_json_dir(corpus / "parse_cache")
+
+
+def delete_structure_sidecars(
+    lance_dir: Path,
+    *,
+    corpus_id: str | None = None,
+) -> int:
+    """Remove parse cache and compare shadows for one bound corpus."""
+    corpus = _corpus_root(lance_dir, corpus_id)
+    if corpus is None:
+        return 0
+    removed = _wipe_json_dir(corpus / "parse_cache")
+    removed += _wipe_json_dir(corpus / "compare_cache")
     return removed
 
 
@@ -217,7 +694,7 @@ def ok_sidecar_coverage(
     settings: Settings,
     store,
 ) -> tuple[list[Path], list[Path]]:
-    """Active sidecars for manifest rows with status ok."""
+    """Active parse cache for manifest rows with status ok."""
     sources = [
         Path(entry.source)
         for entry in store.list_manifest()
@@ -230,12 +707,13 @@ def sidecar_coverage(
     settings: Settings,
     sources: list[Path] | tuple[Path, ...],
 ) -> tuple[list[Path], list[Path]]:
-    """Return `(present, missing)` active sidecars for the given sources."""
+    """Return `(present, missing)` parse-cache files for the given sources."""
     present: list[Path] = []
     missing: list[Path] = []
     for source in sources:
         path = Path(source)
-        if active_sidecar_path(settings, path).is_file():
+        cache = active_sidecar_path(settings, path)
+        if cache.is_file():
             present.append(path)
         else:
             missing.append(path)
@@ -246,36 +724,25 @@ def drop_orphan_active_sidecars(
     settings: Settings,
     keep_sources: list[Path] | tuple[Path, ...] | set[Path],
 ) -> int:
-    """Reconcile against a complete scan; an empty keep set removes all sidecars."""
-    root = structure_root(settings)
-    if not root.is_dir():
-        return 0
-    keep = {normalize_source(path) for path in keep_sources}
-    keep_digests = {source_digest(path) for path in keep_sources}
+    """Reconcile against a complete scan; an empty keep set removes all cache files."""
+    keep_hashes: set[str] = set()
+    for path in keep_sources:
+        digest = _file_sha256(Path(path))
+        if digest:
+            keep_hashes.add(digest)
+    try:
+        parse_root = _bound_parse_dir(settings)
+        compare_root = _bound_compare_dir(settings)
+    except CorpusError:
+        parse_root = None
+        compare_root = None
     removed = 0
-    for path in root.glob("*.json"):
-        if not path.is_file():
+    for root in (parse_root, compare_root):
+        if root is None or not root.is_dir():
             continue
-        if path.stem in keep_digests:
-            continue
-        source = ""
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                source = str(raw.get("source") or "")
-        except (OSError, json.JSONDecodeError):
-            source = ""
-        if source and normalize_source(source) in keep:
-            continue
-        path.unlink()
-        removed += 1
-    for reader_dir in root.iterdir():
-        if not reader_dir.is_dir():
-            continue
-        for path in reader_dir.glob("*.json"):
-            if not path.is_file():
-                continue
-            if any(path.stem.endswith(f"-{digest}") for digest in keep_digests):
+        for path in list(root.rglob("*.json")):
+            sha = path.name.split("-", 1)[0]
+            if sha in keep_hashes:
                 continue
             path.unlink()
             removed += 1

@@ -1,8 +1,8 @@
 """Human verification + tagging for PDF reader bakeoff (Step 4, Phase 4).
 
-Curated overrides live in `config/readers.review.yaml` (or `<raw_docs_dir>/../readers.review.yaml`
-when present). Re-running `compare-readers` never overwrites this file.
-Phase 3 LLM suggestions (when present) live separately in `readers.suggested.yaml`.
+Curated overrides live in corpus `state.db`. Explicit CLI YAML import/export
+is the only file interchange. Re-running `compare-readers` never overwrites
+human review. Phase 3 LLM suggestions also live in `state.db`.
 """
 
 from __future__ import annotations
@@ -19,8 +19,17 @@ from grain.compare import sidecar_path
 from grain.readers.base import MillDocument, MillItem
 from grain.readers.codec import document_from_dict
 from grain.spans import normalize_source
+from grain.store.corpus import (
+    CorpusError,
+    CorpusNotInitialized,
+    bound_corpus_id,
+    open_corpus_state,
+    review_source_key,
+    source_key_review_label,
+    state_db_path,
+)
 from grain.structure import atomic_write_text, drop_stale_write_temps
-from mill.config import ROOT, Settings
+from mill.config import Settings
 
 KNOWN_REVIEW_TAGS: tuple[str, ...] = (
     "ok",
@@ -149,29 +158,33 @@ class SidecarView:
 
 
 def review_path(settings: Settings | None = None) -> Path:
-    """Active human review file. Prefer `<raw_docs_dir>/../readers.review.yaml` when present."""
-    if settings is not None:
-        corpus_local = settings.raw_docs_dir.resolve().parent / "readers.review.yaml"
-        if corpus_local.is_file():
-            return corpus_local
-    return ROOT / "config" / "readers.review.yaml"
+    """Corpus `state.db` that holds human review. Sibling-root YAML is not used."""
+    if settings is None:
+        raise CorpusError("review state requires settings")
+    corpus_id = bound_corpus_id(settings)
+    if corpus_id is None:
+        raise CorpusNotInitialized("corpus is not initialized")
+    return state_db_path(Path(settings.lance_dir), corpus_id)
 
 
 def suggested_path(settings: Settings) -> Path:
-    """Generated Phase 3 LLM suggestion file (safe to regenerate on compare)."""
-    return Path(settings.store_dir) / "readers.suggested.yaml"
+    """Corpus `state.db` that holds generated Phase 3 suggestions."""
+    return review_path(settings)
 
 
 def review_key(source: str | Path, raw_docs_dir: Path | None = None) -> str:
     """Stable portable key for a source file (relative posix under `raw_docs_dir` when possible)."""
-    norm = normalize_source(source)
     if raw_docs_dir is not None:
+        root = Path(raw_docs_dir)
+        candidate = Path(source)
+        if not candidate.is_absolute():
+            candidate = root / candidate
         try:
-            rel = Path(norm).resolve().relative_to(raw_docs_dir.resolve())
+            rel = candidate.resolve().relative_to(root.resolve())
             return rel.as_posix()
-        except ValueError:
+        except (OSError, ValueError):
             pass
-    return norm
+    return normalize_source(source)
 
 
 def _candidate_keys(source: str | Path, raw_docs_dir: Path | None = None) -> list[str]:
@@ -283,8 +296,7 @@ def _parse_decision(raw: Any) -> ReviewDecision:
     return ReviewDecision(prefer=prefer, tags=tags, notes=notes)
 
 
-def load_review(path: Path | None = None) -> ReaderReview:
-    target = path or review_path()
+def _review_from_yaml(target: Path) -> ReaderReview:
     if not target.is_file():
         return ReaderReview()
     data = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
@@ -318,6 +330,61 @@ def load_review(path: Path | None = None) -> ReaderReview:
     return ReaderReview(files=files)
 
 
+def _tags_for(con, source_key: str, page: int) -> tuple[str, ...]:
+    rows = con.execute(
+        "SELECT tag FROM reader_review_tags WHERE source_key = ? AND page = ? ORDER BY tag",
+        (source_key, page),
+    ).fetchall()
+    return tuple(str(row[0]) for row in rows)
+
+
+def load_review_state(settings: Settings) -> ReaderReview:
+    if bound_corpus_id(settings) is None:
+        return ReaderReview()
+    files: dict[str, FileReview] = {}
+    with open_corpus_state(settings) as con:
+        rows = con.execute(
+            "SELECT source_key, page, prefer, notes FROM reader_reviews ORDER BY source_key, page"
+        ).fetchall()
+        grouped: dict[str, FileReview] = {}
+        for source_key, page, prefer, notes in rows:
+            label = source_key_review_label(str(source_key))
+            entry = grouped.setdefault(label, FileReview())
+            tags = _tags_for(con, str(source_key), int(page))
+            decision = ReviewDecision(
+                prefer=str(prefer or "").strip().lower(),
+                tags=tags,
+                notes=str(notes or "").strip(),
+            )
+            if int(page) == 0:
+                grouped[label] = FileReview(
+                    prefer=decision.prefer,
+                    tags=decision.tags,
+                    notes=decision.notes,
+                    pages=dict(entry.pages),
+                )
+            elif decision.is_set:
+                pages = dict(entry.pages)
+                pages[int(page)] = decision
+                grouped[label] = FileReview(
+                    prefer=entry.prefer,
+                    tags=entry.tags,
+                    notes=entry.notes,
+                    pages=pages,
+                )
+        files = {key: entry for key, entry in grouped.items() if not entry.is_empty}
+    return ReaderReview(files=files)
+
+
+def load_review(path: Path | Settings | None = None) -> ReaderReview:
+    """Load review from `state.db` (Settings) or an explicit YAML export (Path)."""
+    if isinstance(path, Settings):
+        return load_review_state(path)
+    if path is None:
+        return ReaderReview()
+    return _review_from_yaml(Path(path))
+
+
 def _decision_to_dict(dec: ReviewDecision) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if dec.prefer:
@@ -329,8 +396,53 @@ def _decision_to_dict(dec: ReviewDecision) -> dict[str, Any]:
     return out
 
 
-def save_review(review: ReaderReview, path: Path) -> Path:
-    """Atomically save `ReaderReview` to YAML."""
+def _write_review_row(con, source_key: str, page: int, decision: ReviewDecision) -> None:
+    con.execute(
+        "INSERT INTO reader_reviews (source_key, page, prefer, notes) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(source_key, page) DO UPDATE SET prefer=excluded.prefer, notes=excluded.notes",
+        (source_key, int(page), decision.prefer, decision.notes.strip()),
+    )
+    con.execute(
+        "DELETE FROM reader_review_tags WHERE source_key = ? AND page = ?",
+        (source_key, int(page)),
+    )
+    for tag in decision.tags:
+        con.execute(
+            "INSERT INTO reader_review_tags (source_key, page, tag) VALUES (?, ?, ?)",
+            (source_key, int(page), tag),
+        )
+
+
+def save_review_state(settings: Settings, review: ReaderReview) -> Path:
+    """Replace corpus review rows from `ReaderReview`."""
+    with open_corpus_state(settings, write=True) as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            con.execute("DELETE FROM reader_review_tags")
+            con.execute("DELETE FROM reader_reviews")
+            for key, entry in review.files.items():
+                source_key = review_source_key(key, settings)
+                if entry.file_decision.is_set:
+                    _write_review_row(con, source_key, 0, entry.file_decision)
+                elif entry.pages:
+                    _write_review_row(con, source_key, 0, ReviewDecision())
+                for page, decision in entry.pages.items():
+                    if decision.is_set:
+                        if not entry.file_decision.is_set:
+                            _write_review_row(con, source_key, 0, ReviewDecision())
+                        _write_review_row(con, source_key, int(page), decision)
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+    return review_path(settings)
+
+
+def save_review(review: ReaderReview, path: Path | Settings) -> Path:
+    """Save review to `state.db` (Settings) or an explicit YAML export (Path)."""
+    if isinstance(path, Settings):
+        return save_review_state(path, review)
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     serialized: dict[str, Any] = {}
     for key in sorted(review.files):
@@ -460,13 +572,6 @@ def clear_review(
     return True
 
 
-_SUGGESTED_HEADER = (
-    "# Generated LLM reader shortlist (advisory only).\n"
-    "# Re-running compare --llm may refresh this file.\n"
-    "# Human overrides stay in readers.review.yaml and are never written here.\n"
-)
-
-
 def save_suggestions(
     settings: Settings,
     suggestions: Sequence[dict[str, Any]],
@@ -475,55 +580,92 @@ def save_suggestions(
     report_path: Path | None = None,
     error: str = "",
 ) -> Path:
-    """Atomically write generated Phase 3 suggestions. Does not touch human review YAML."""
-    path = suggested_path(settings)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload: dict[str, Any] = {
-        "llm_model": llm_model,
-        "report": str(report_path) if report_path is not None else "",
-        "error": error,
-        "suggestions": list(suggestions),
-    }
-    body = _SUGGESTED_HEADER + yaml.safe_dump(
-        payload,
-        sort_keys=False,
-        allow_unicode=True,
-    )
-    atomic_write_text(path, body)
-    drop_stale_write_temps(path.parent)
-    return path
+    """Replace generated Phase 3 suggestions in `state.db`. Does not touch human review."""
+    with open_corpus_state(settings, write=True) as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            con.execute("DELETE FROM reader_suggestions")
+            con.execute(
+                "INSERT INTO reader_suggestion_meta (one, llm_model, report, error) "
+                "VALUES (1, ?, ?, ?) "
+                "ON CONFLICT(one) DO UPDATE SET llm_model=excluded.llm_model, "
+                "report=excluded.report, error=excluded.error",
+                (
+                    llm_model,
+                    str(report_path) if report_path is not None else "",
+                    error,
+                ),
+            )
+            for raw in suggestions:
+                if not isinstance(raw, dict):
+                    continue
+                src = str(raw.get("source") or "").strip()
+                if not src:
+                    continue
+                page = 0 if raw.get("page") is None else int(raw["page"])
+                source_key = review_source_key(src, settings)
+                conf_raw = raw.get("confidence")
+                codes = raw.get("reason_codes") or []
+                if not isinstance(codes, list):
+                    codes = []
+                con.execute(
+                    "INSERT INTO reader_suggestions ("
+                    "source_key, page, prefer, notes, confidence, reason_codes, state"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        source_key,
+                        page,
+                        str(raw.get("reader_id") or "").strip().lower(),
+                        str(raw.get("notes") or "").strip(),
+                        None if conf_raw is None else float(conf_raw),
+                        json.dumps([str(c) for c in codes], ensure_ascii=False),
+                        str(
+                            raw.get("state")
+                            or ("suggested" if raw.get("reader_id") else "pending_llm")
+                        ),
+                    ),
+                )
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+    return suggested_path(settings)
 
 
 def load_suggestions(settings: Settings) -> dict[tuple[str, int | None], ReaderSuggestion]:
     """Load optional Phase 3 LLM shortlist suggestions keyed by `(source_key, page)`."""
-    path = suggested_path(settings)
-    if not path.is_file():
-        return {}
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    if not isinstance(data, dict):
+    if bound_corpus_id(settings) is None:
         return {}
     out: dict[tuple[str, int | None], ReaderSuggestion] = {}
-    items = data.get("suggestions")
-    if isinstance(items, list):
-        for raw in items:
-            if not isinstance(raw, dict):
-                continue
-            src = str(raw.get("source") or "").strip()
-            if not src:
-                continue
-            page = None if raw.get("page") is None else int(raw["page"])
-            conf_raw = raw.get("confidence")
-            conf = None if conf_raw is None else float(conf_raw)
-            codes = raw.get("reason_codes") or ()
+    with open_corpus_state(settings) as con:
+        rows = con.execute(
+            "SELECT source_key, page, prefer, notes, confidence, reason_codes, state "
+            "FROM reader_suggestions"
+        ).fetchall()
+        for source_key, page, prefer, notes, confidence, reason_codes, state in rows:
+            try:
+                codes = json.loads(str(reason_codes or "[]"))
+            except json.JSONDecodeError:
+                codes = []
+            if not isinstance(codes, list):
+                codes = []
+            page_i = None if int(page) == 0 else int(page)
+            label = source_key_review_label(str(source_key))
             sug = ReaderSuggestion(
-                reader_id=str(raw.get("reader_id") or "").strip().lower(),
-                confidence=conf,
-                reason_codes=tuple(str(c) for c in codes) if isinstance(codes, list) else (),
-                notes=str(raw.get("notes") or "").strip(),
-                state=str(raw.get("state") or ("suggested" if raw.get("reader_id") else "pending_llm")),
+                reader_id=str(prefer or "").strip().lower(),
+                confidence=None if confidence is None else float(confidence),
+                reason_codes=tuple(str(c) for c in codes),
+                notes=str(notes or "").strip(),
+                state=str(state or ("suggested" if prefer else "pending_llm")),
             )
-            out[(review_key(src, raw_docs_dir=settings.raw_docs_dir), page)] = sug
-            out[(normalize_source(src), page)] = sug
+            out[(label, page_i)] = sug
+            try:
+                host = str(
+                    Path(settings.raw_docs_dir).joinpath(*label.split("/")).resolve()
+                )
+                out[(host, page_i)] = sug
+            except Exception:
+                pass
     return out
 
 
@@ -615,11 +757,19 @@ def load_sidecar_document(
     reader_id: str,
     source: str,
 ) -> MillDocument | None:
+    from grain.structure import ParseCacheError, load_cache_payload
+
     path = sidecar_path(settings, reader_id, normalize_source(source))
     if not path.is_file():
         return None
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    return document_from_dict(raw)
+    raw = load_cache_payload(path, kind="compare cache")
+    doc = document_from_dict(raw)
+    current = normalize_source(source)
+    if doc.source != current:
+        from dataclasses import replace
+
+        return replace(doc, source=current)
+    return doc
 
 
 def load_sidecar_view(

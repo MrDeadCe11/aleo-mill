@@ -35,14 +35,13 @@ from grain.readers.review import (
     pdf_page_count,
     queue_stats,
     render_pdf_page_png,
-    review_path,
     save_review,
     set_file_review,
     set_page_review,
     suggestion_for_row,
 )
 from mill.config import Settings
-from mill.runs import RUNS_DIR
+from grain.compare import latest_diff_report
 
 try:
     from PIL import Image, ImageTk
@@ -396,7 +395,7 @@ class CompareReviewPane:
         # --- Human Review Form ---
         form = ttk.LabelFrame(
             right_frame,
-            text="Human review (config/readers.review.yaml)",
+            text="Human review (corpus state.db)",
             padding=6,
         )
         form.pack(fill="x", pady=(6, 0))
@@ -483,7 +482,7 @@ class CompareReviewPane:
                 rid = str(row.get("reader_id") or "")
                 if src and rid:
                     self._metrics_by_source.setdefault(src, {})[rid] = row
-        self._review = load_review(review_path(settings))
+        self._review = load_review(settings)
         self._suggestions = load_suggestions(settings)
         self._sidecar_docs.clear()
 
@@ -526,9 +525,12 @@ class CompareReviewPane:
     # --- Queue filtering & selection ---
 
     def _open_report_dialog(self) -> None:
+        settings = self._get_settings()
+        latest = latest_diff_report(settings=settings)
+        initial = str(latest.parent) if latest is not None else "."
         chosen = filedialog.askopenfilename(
             title="Select reader-diff JSONL report",
-            initialdir=str(RUNS_DIR) if RUNS_DIR.is_dir() else ".",
+            initialdir=initial,
             filetypes=[("Diff JSONL", "*-reader-diff.jsonl"), ("JSONL", "*.jsonl"), ("All", "*")],
         )
         if chosen:
@@ -1071,8 +1073,8 @@ class CompareReviewPane:
             notes=notes,
             raw_docs_dir=settings.raw_docs_dir,
         )
-        out_path = save_review(self._review, review_path(settings))
-        saved_msg = f"Saved file-level override → {out_path.name}"
+        save_review(self._review, settings)
+        saved_msg = "Saved file-level override → state.db"
         self._save_msg_var.set(saved_msg)
         if self._on_review_changed is not None:
             self._on_review_changed()
@@ -1115,8 +1117,8 @@ class CompareReviewPane:
                 notes=notes,
                 raw_docs_dir=settings.raw_docs_dir,
             )
-        out_path = save_review(self._review, review_path(settings))
-        saved_msg = f"Saved → {out_path.name}"
+        save_review(self._review, settings)
+        saved_msg = "Saved → state.db"
         self._save_msg_var.set(saved_msg)
         if self._on_review_changed is not None:
             self._on_review_changed()
@@ -1146,8 +1148,8 @@ class CompareReviewPane:
             raw_docs_dir=settings.raw_docs_dir,
         )
         if changed:
-            out_path = save_review(self._review, review_path(settings))
-            self._save_msg_var.set(f"Cleared → {out_path.name}")
+            save_review(self._review, settings)
+            self._save_msg_var.set("Cleared → state.db")
             if self._on_review_changed is not None:
                 self._on_review_changed()
         cur_key = (

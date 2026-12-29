@@ -1,0 +1,15 @@
+# Human-curated reader review overrides. Never overwritten by compare-readers.
+# Import with `aleo-mill review import PATH`. Runtime state lives in corpus state.db.
+#
+# files:
+#   niosh/sample.pdf:
+#     prefer: docling
+#     tags: [ok]
+#     notes: clean tables
+#     pages:
+#       5:
+#         prefer: marker
+#         tags: [ok]
+#         notes: diagram labels
+
+files: {}

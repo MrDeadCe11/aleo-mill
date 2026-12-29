@@ -22,7 +22,7 @@ from grain.ingest import (
 )
 from grain.readers import MillDocument, MillItem, read_mill_document, register_reader, unregister_reader
 from grain.readers.review import ReaderReview, resolve_review_key
-from grain.store import LanceStore, open_store_for_write
+from grain.store import open_store_for_write
 from grain.structure import structure_root
 from mill.evidence import EvidenceStore, filter_score
 from tests.test_cli import _settings as _cli_settings
@@ -156,7 +156,7 @@ class ReviewFixTests(unittest.TestCase):
 
             init_corpus(settings)
             orphan_dir = structure_root(settings)
-            orphan_dir.mkdir(parents=True)
+            orphan_dir.mkdir(parents=True, exist_ok=True)
             orphan = orphan_dir / "deadbeefdeadbeef.json"
             orphan.write_text(
                 json.dumps({"source": "/missing/gone.pdf", "items": []}) + "\n",
@@ -227,7 +227,7 @@ class ReviewFixTests(unittest.TestCase):
             settings.raw_docs_dir.mkdir(parents=True)
             (settings.raw_docs_dir / "a.txt").write_text("alpha lockout", encoding="utf-8")
             (settings.raw_docs_dir / "b.txt").write_text("bravo lockout", encoding="utf-8")
-            store = LanceStore(settings.lance_dir, settings.collection_name)
+            store = open_store_for_write(settings)
             ingestor = Ingestor(
                 settings,
                 reader=reader,
@@ -265,21 +265,21 @@ class ReviewFixTests(unittest.TestCase):
                     f"OSHA 29 CFR 1910.147 lockout tagout document {i}.",
                     encoding="utf-8",
                 )
-            store = LanceStore(settings.lance_dir, settings.collection_name)
+            store = open_store_for_write(settings)
             Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run(
                 rebuild=True
             )
             spans_tbl = store._open_table()
-            files_tbl = store._open_files()
-            needles_tbl = store._open_needles()
             self.assertIsNotNone(spans_tbl)
             assert spans_tbl is not None
             self.assertEqual(len(spans_tbl.list_versions()), 1)
+            files_tbl = getattr(store, "_open_files", lambda: None)()
+            needles_tbl = getattr(store, "_open_needles", lambda: None)()
             if files_tbl is not None:
                 self.assertEqual(len(files_tbl.list_versions()), 1)
             if needles_tbl is not None:
                 self.assertEqual(len(needles_tbl.list_versions()), 1)
-            meta_tbl = store._open_meta()
+            meta_tbl = getattr(store, "_open_meta", lambda: None)()
             if meta_tbl is not None:
                 self.assertEqual(len(meta_tbl.list_versions()), 1)
 
@@ -322,7 +322,7 @@ class ReviewFixTests(unittest.TestCase):
             settings.raw_docs_dir.mkdir(parents=True)
             (settings.raw_docs_dir / "a.pdf").write_bytes(b"%PDF-1.4\n%a\n")
             (settings.raw_docs_dir / "b.pdf").write_bytes(b"%PDF-1.4\n%b\n")
-            store = LanceStore(settings.lance_dir, settings.collection_name)
+            store = open_store_for_write(settings)
             Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run(
                 rebuild=True
             )

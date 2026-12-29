@@ -687,6 +687,8 @@ class ReaderModelTests(_StoreCase):
         self._ingest(settings, store, rebuild=True)
 
     def test_explicitly_named_marker_is_required(self):
+        from grain.readers.review import ReaderReview, load_review, save_review
+
         settings, store = self._corpus(installed=("docling",))
         pypdf = replace(settings, readers=("pypdf",))
         review = self.tmp / "readers.review.yaml"
@@ -698,15 +700,17 @@ class ReaderModelTests(_StoreCase):
         }
         for name, (case, text) in cases.items():
             with self.subTest(name=name):
-                review.unlink(missing_ok=True)
+                save_review(ReaderReview(), case)
                 if text:
                     review.write_text(text)
+                    save_review(load_review(review), case)
                 with self.assertRaisesRegex(ModelError, "install --component marker"):
                     self._ingest(case, store, rebuild=True)
                 self.assertGreater(store.count(), 0)
         review.write_text("files:\n  b.pdf:\n    prefer: marker\n    tags: [skip_index]\n")
+        save_review(load_review(review), pypdf)
         self._ingest(pypdf, store, rebuild=True)
-        review.unlink()
+        save_review(ReaderReview(), pypdf)
         self._ingest(replace(pypdf, readers_disable=("marker",), pdf_reader_fallback="marker"),
                      store, rebuild=True)
 
@@ -729,14 +733,19 @@ class ReaderModelTests(_StoreCase):
                 items=(MillItem(kind="paragraph", text="Same procedure."),),
             )
 
+        online_settings = replace(settings, allow_external_calls=True)
         with patch("grain.compare.read_with_timeout", side_effect=read) as worker:
-            online = compare_readers(replace(settings, allow_external_calls=True), report_path=out)
+            online = compare_readers(online_settings, report_path=out)
             self.assertEqual(online.flagged_files, 1)
             self.assertEqual(worker.call_count, 5)
             worker.reset_mock()
             with self._env(ALLOW_EXTERNAL_CALLS="true"):
                 offline = compare_readers(settings, report_path=out)
                 worker.assert_not_called()
+                called = [c.args[0].id for c in worker.call_args_list]
+                for name in blocked:
+                    self.assertNotIn(name, called)
+                worker.reset_mock()
                 fresh = compare_readers(settings, report_path=out, force=True)
             self.assertEqual([c.args[0].id for c in worker.call_args_list], ["docling", "pypdf"])
         for result in (offline, fresh):
@@ -887,8 +896,12 @@ class StampTests(unittest.TestCase):
                 synthetic_pdf(settings.raw_docs_dir / "manual.pdf")
                 text = settings.raw_docs_dir / "other.txt"
                 text.write_text("Unrelated document.")
-                (root / "readers.review.yaml").write_text(f"files:\n  manual.pdf:\n    {decision}\n")
+                from grain.readers.review import load_review, save_review
+
+                review_yaml = root / "readers.review.yaml"
+                review_yaml.write_text(f"files:\n  manual.pdf:\n    {decision}\n")
                 store = open_store_for_write(settings)
+                save_review(load_review(review_yaml), settings)
                 emb = MagicMock()
                 emb.embed_documents.side_effect = lambda texts: [[1.0, 0.0] for _ in texts]
 

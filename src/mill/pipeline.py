@@ -372,7 +372,7 @@ def run_query(
             "label": None,
         }
         if write_run:
-            append_run(run)
+            append_run(run, settings=mill.settings)
             written = True
 
         return QueryResult(
@@ -417,7 +417,7 @@ def run_query(
             rejected = False
         if write_run and not written and not rejected:
             try:
-                append_run(error_run)
+                append_run(error_run, settings=mill.settings)
                 saved = error_run
             except Exception:
                 saved = None

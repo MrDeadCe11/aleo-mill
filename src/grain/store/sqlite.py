@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 BUSY_TIMEOUT_MS = 5000
-STATE_USER_VERSION = 1
+STATE_USER_VERSION = 2
 AUDIT_USER_VERSION = 1
 
 _STATE_V1: tuple[str, ...] = (
@@ -169,7 +169,40 @@ _AUDIT_V1: tuple[str, ...] = (
     """,
 )
 
-STATE_MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((1, _STATE_V1),)
+_STATE_V2: tuple[str, ...] = (
+    """
+    CREATE TABLE reader_suggestions_v2 (
+        source_key TEXT NOT NULL,
+        page INTEGER NOT NULL DEFAULT 0,
+        prefer TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        confidence REAL,
+        reason_codes TEXT NOT NULL DEFAULT '[]',
+        state TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (source_key, page)
+    ) STRICT
+    """,
+    """
+    INSERT INTO reader_suggestions_v2 (source_key, page, prefer, notes, reason_codes, state)
+    SELECT source_key, 0, prefer, notes, '[]', ''
+    FROM reader_suggestions
+    """,
+    "DROP TABLE reader_suggestions",
+    "ALTER TABLE reader_suggestions_v2 RENAME TO reader_suggestions",
+    """
+    CREATE TABLE reader_suggestion_meta (
+        one INTEGER PRIMARY KEY CHECK (one = 1),
+        llm_model TEXT NOT NULL DEFAULT '',
+        report TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT ''
+    ) STRICT
+    """,
+)
+
+STATE_MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (1, _STATE_V1),
+    (2, _STATE_V2),
+)
 AUDIT_MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((1, _AUDIT_V1),)
 
 

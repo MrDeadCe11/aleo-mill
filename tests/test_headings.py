@@ -11,7 +11,7 @@ from unittest.mock import patch
 from grain.ingest import Ingestor, headings_for_chunk
 from grain.readers import MillDocument, MillItem, register_reader, unregister_reader
 from grain.spans import to_span, to_span_ref
-from grain.store import LanceStore
+from grain.store import LanceStore, open_store_for_write
 from grain.structure import read_active_sidecar_payload, write_active_sidecar
 from tests.test_reader_review import _StubEmbeddings, _temp_settings
 from tests.test_store import _FakeEmbeddings, _settings
@@ -84,7 +84,7 @@ class HeadingBreadcrumbTests(unittest.TestCase):
                 "OSHA 29 CFR 1910.147 requires lockout tagout before servicing.",
                 encoding="utf-8",
             )
-            store = LanceStore(settings.lance_dir, settings.collection_name)
+            store = open_store_for_write(settings)
             Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run()
             rows = list(store.iter_spans())
             self.assertTrue(rows)
@@ -106,7 +106,7 @@ class HeadingBreadcrumbTests(unittest.TestCase):
                 )
                 pdf = settings.raw_docs_dir / "manual.pdf"
                 pdf.write_bytes(b"%PDF-1.4\n")
-                store = LanceStore(settings.lance_dir, settings.collection_name)
+                store = open_store_for_write(settings)
                 Ingestor(
                     settings, embeddings=_StubEmbeddings(), store=store
                 ).run(rebuild=True)
@@ -141,7 +141,7 @@ class HeadingBreadcrumbTests(unittest.TestCase):
             )
             pdf = settings.raw_docs_dir / "manual.pdf"
             pdf.write_bytes(b"%PDF-1.4\n")
-            store = LanceStore(settings.lance_dir, settings.collection_name)
+            store = open_store_for_write(settings)
             embeddings = _StubEmbeddings()
             ingestor = Ingestor(settings, embeddings=embeddings, store=store)
             ingestor.run()
@@ -186,7 +186,7 @@ class HeadingBreadcrumbTests(unittest.TestCase):
             )
             pdf = settings.raw_docs_dir / "manual.pdf"
             pdf.write_bytes(b"%PDF-1.4\n")
-            store = LanceStore(settings.lance_dir, settings.collection_name)
+            store = open_store_for_write(settings)
             embeddings = _StubEmbeddings()
             ingestor = Ingestor(settings, embeddings=embeddings, store=store)
             ingestor.run()

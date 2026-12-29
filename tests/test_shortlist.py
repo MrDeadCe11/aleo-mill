@@ -77,7 +77,7 @@ class _StubPdf:
 
 def _flagged_rows(source: str) -> list[dict]:
     return [
-        {"kind": "report", "files": 1},
+        {"kind": "report", "schema_version": 1, "files": 1},
         {
             "kind": "metrics",
             "source": source,
@@ -175,7 +175,9 @@ class ShortlistTests(unittest.TestCase):
             assert sug is not None
             self.assertEqual(sug.reader_id, "marker")
             self.assertEqual(sug.state, "suggested")
-            self.assertEqual(review.read_text(encoding="utf-8"), "files: {}\n")
+            from grain.readers.review import load_review
+
+            self.assertEqual(load_review(settings).files, {})
             self.assertFalse(any(settings.lance_dir.glob("*.lance")))
             header = load_diff_rows(report)[0]
             self.assertTrue(header.get("llm_shortlist"))
@@ -376,7 +378,7 @@ class ShortlistTests(unittest.TestCase):
                 report_path=root / "plain.jsonl",
             )
             self.assertGreaterEqual(plain.flagged_files, 1)
-            self.assertFalse(suggested_path(settings).is_file())
+            self.assertEqual(load_suggestions(settings), {})
 
             flagged = compare_readers(
                 settings,
@@ -410,7 +412,7 @@ class ShortlistTests(unittest.TestCase):
                 + ("ÃœÃŠÃŒÃœÃŠ Ã›>ÃÃ•>ÃŒi " * 40)
             )
             rows = [
-                {"kind": "report", "files": 1},
+                {"kind": "report", "schema_version": 1, "files": 1},
                 {
                     "kind": "file_flag",
                     "source": source,
@@ -461,7 +463,7 @@ class ShortlistTests(unittest.TestCase):
             report = Path(tmp) / "diff.jsonl"
             sample = "broken cmap \u0085 still one jsonl record"
             report.write_text(
-                json.dumps({"kind": "report", "files": 1})
+                json.dumps({"kind": "report", "schema_version": 1, "files": 1})
                 + "\n"
                 + json.dumps({"kind": "file_flag", "samples": {"docling": sample}})
                 + "\n",

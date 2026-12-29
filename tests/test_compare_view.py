@@ -9,8 +9,6 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
-
 from mill.config import load_settings
 from tests.helpers import synthetic_pdf
 
@@ -35,6 +33,7 @@ def _write_report(path: Path, sources: list[Path]) -> None:
     rows = [
         {
             "kind": "report",
+            "schema_version": 1,
             "files": len(sources),
             "flagged_files": len(sources),
             "flagged_pages": 0,
@@ -80,13 +79,11 @@ class CompareReviewQueueTests(unittest.TestCase):
         frame = ttk.Frame(self.tk_root)
         frame.pack(fill="both", expand=True)
         self.pane = CompareReviewPane(frame, get_settings=lambda: self.settings)
-        self.review_patch = patch(
-            "app.compare_view.review_path", return_value=self.review_yaml
-        )
-        self.review_patch.start()
+        from grain.store.corpus import init_corpus
+
+        init_corpus(self.settings)
 
     def tearDown(self) -> None:
-        self.review_patch.stop()
         closer = getattr(self.pane, "close", None)
         if callable(closer):
             closer()
@@ -114,8 +111,16 @@ class CompareReviewQueueTests(unittest.TestCase):
 
         self.assertEqual(self._queue_sources(), ["bravo.pdf"])
         self.assertNotIn("alpha.pdf", self._queue_sources())
-        saved = self.review_yaml.read_text(encoding="utf-8")
-        self.assertIn("prefer: marker", saved)
+        from grain.readers.review import file_review_for, load_review
+
+        saved = file_review_for(
+            load_review(self.settings),
+            self.pdf_a,
+            raw_docs_dir=self.settings.raw_docs_dir,
+        )
+        self.assertIsNotNone(saved)
+        assert saved is not None
+        self.assertEqual(saved.prefer, "marker")
 
     def test_save_from_all_drops_reviewed_row(self) -> None:
         self.pane.show_report(self.report)
@@ -130,16 +135,16 @@ class CompareReviewQueueTests(unittest.TestCase):
         self.assertEqual(self._queue_sources(), ["bravo.pdf"])
 
     def test_fully_reviewed_report_stays_on_empty_pending_queue(self) -> None:
-        self.review_yaml.write_text(
-            "files:\n"
-            "  alpha.pdf:\n"
-            "    prefer: marker\n"
-            "    tags: [ok]\n"
-            "  bravo.pdf:\n"
-            "    prefer: docling\n"
-            "    tags: [ok]\n",
-            encoding="utf-8",
+        from grain.readers.review import ReaderReview, save_review, set_file_review
+
+        review = ReaderReview()
+        set_file_review(
+            review, self.pdf_a, prefer="marker", tags=["ok"], raw_docs_dir=self.settings.raw_docs_dir
         )
+        set_file_review(
+            review, self.pdf_b, prefer="docling", tags=["ok"], raw_docs_dir=self.settings.raw_docs_dir
+        )
+        save_review(review, self.settings)
         self.pane.show_report(self.report)
         self.assertEqual(self.pane._queue_filter.get(), "Pending")
         self.assertEqual(self._queue_sources(), [])

@@ -67,6 +67,7 @@ class SqliteSchemaTests(unittest.TestCase):
                     "reader_reviews",
                     "reader_review_tags",
                     "reader_suggestions",
+                    "reader_suggestion_meta",
                     "pending_ops",
                 ):
                     self.assertIn(table, names)

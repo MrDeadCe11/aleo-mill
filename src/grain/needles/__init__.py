@@ -25,6 +25,8 @@ from grain.needles.review import (
     overrides_path,
     phrases_path,
     save_applied_phrases,
+    save_overrides_state,
+    save_overrides_yaml,
     write_discovered,
 )
 
@@ -53,5 +55,7 @@ __all__ = [
     "phrases_path",
     "register_extractor",
     "save_applied_phrases",
+    "save_overrides_state",
+    "save_overrides_yaml",
     "write_discovered",
 ]

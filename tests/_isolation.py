@@ -43,6 +43,7 @@ COPY_FILES = (
     "config/context_windows.yaml",
     "config/thinking_budgets.yaml",
     "config/needles.example.yaml",
+    "config/readers.review.example.yaml",
 )
 PASS_ENV = (
     "LANG",

@@ -576,6 +576,55 @@ class CliTests(unittest.TestCase):
             ["deadbeefcafebabe"], expand=True, expand_budget=500
         )
 
+    def test_review_and_needles_import_export_use_state_db(self):
+        from grain.needles.review import load_overrides
+        from grain.readers.review import load_review
+        from grain.store.corpus import init_corpus
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = _settings(root)
+            settings.raw_docs_dir.mkdir(parents=True)
+            init_corpus(settings)
+            review_yaml = root / "review.yaml"
+            review_yaml.write_text(
+                "files:\n  note.txt:\n    prefer: text\n    tags: [ok]\n    notes: keep\n",
+                encoding="utf-8",
+            )
+            needles_yaml = root / "needles.yaml"
+            needles_yaml.write_text(
+                "include:\n  - raw: lockout tagout\n    key: loto\n    aliases: [lock-out]\n"
+                "exclude:\n  - north boiler\n"
+                "aliases:\n  lock-out: loto\n",
+                encoding="utf-8",
+            )
+            review_out = root / "review-out.yaml"
+            needles_out = root / "needles-out.yaml"
+            with patch("app.cli.load_settings", return_value=settings):
+                imported_review = self.runner.invoke(app, ["review", "import", str(review_yaml)])
+                imported_needles = self.runner.invoke(
+                    app, ["needles", "import", str(needles_yaml)]
+                )
+                exported_review = self.runner.invoke(app, ["review", "export", str(review_out)])
+                exported_needles = self.runner.invoke(
+                    app, ["needles", "export", str(needles_out)]
+                )
+            self.assertEqual(imported_review.exit_code, 0, imported_review.output)
+            self.assertEqual(imported_needles.exit_code, 0, imported_needles.output)
+            self.assertEqual(exported_review.exit_code, 0, exported_review.output)
+            self.assertEqual(exported_needles.exit_code, 0, exported_needles.output)
+            stored = load_review(settings)
+            self.assertIn("note.txt", stored.files)
+            self.assertEqual(stored.files["note.txt"].prefer, "text")
+            overrides = load_overrides(settings)
+            self.assertEqual(overrides.include[0]["key"], "loto")
+            self.assertIn("lock-out", overrides.include[0]["aliases"])
+            exported_review_state = load_review(review_out)
+            self.assertEqual(exported_review_state.files["note.txt"].prefer, "text")
+            exported_overrides = load_overrides(needles_out)
+            self.assertEqual(exported_overrides.include[0]["key"], "loto")
+            self.assertIn("lock-out", exported_overrides.include[0]["aliases"])
+
 
 if __name__ == "__main__":
     unittest.main()

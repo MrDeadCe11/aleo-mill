@@ -174,8 +174,11 @@ class PipelineTests(unittest.TestCase):
             mill = Mill(_settings(Path(tmp)))
             mill.retrieve = MagicMock(side_effect=RuntimeError("embedder down"))
             written: list[dict] = []
+            def _capture(record, *args, **kwargs):
+                written.append(record)
+
             with (
-                patch("mill.pipeline.append_run", side_effect=written.append),
+                patch("mill.pipeline.append_run", side_effect=_capture),
                 self.assertRaises(QueryError) as raised,
             ):
                 mill.query("what is loto?")
@@ -194,6 +197,40 @@ class PipelineTests(unittest.TestCase):
             ):
                 mill.query("what is loto?", write_run=False)
             append.assert_not_called()
+
+    def test_query_log_writes_bound_corpus_and_stays_isolated(self):
+        from dataclasses import replace
+
+        from grain.store.corpus import corpus_runs_dir, init_corpus, resolve_corpus_id
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lance = root / "lance"
+            left = replace(_settings(root / "left"), lance_dir=lance, collection_name="left")
+            right = replace(_settings(root / "right"), lance_dir=lance, collection_name="right")
+            for settings in (left, right):
+                settings.raw_docs_dir.mkdir(parents=True)
+                init_corpus(settings)
+            mill = Mill(left)
+            mill.retrieve = MagicMock(  # type: ignore[method-assign]
+                return_value=[
+                    {
+                        "id": "hash0001",
+                        "text": "Lockout tagout isolates energy.",
+                        "metadata": {"source": "/raw/loto.pdf", "page": 1},
+                        "cosine": 0.9,
+                    }
+                ]
+            )
+            fake_rr = MagicMock()
+            fake_rr.score.return_value = [2.5]
+            mill._reranker = fake_rr
+            mill.query("what is loto?", write_run=True)
+            left_runs = corpus_runs_dir(lance, resolve_corpus_id(left))
+            right_runs = corpus_runs_dir(lance, resolve_corpus_id(right))
+            self.assertTrue(any(left_runs.glob("*.jsonl")))
+            self.assertFalse(right_runs.exists() and any(right_runs.glob("*.jsonl")))
+            self.assertFalse((root / "left" / "data" / "runs").exists())
 
     def test_search_query_wrapper_and_candidate_filter(self):
         from mill.evidence import EvidenceStore, filter_candidates, search_query

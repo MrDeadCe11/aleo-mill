@@ -11,11 +11,17 @@ import json
 import os
 import pickle
 import select
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+
+from mill.config import Settings
 
 from grain.procenv import apply_offline_env, child_env
 from grain.readers import DocumentReader, MillDocument, builtin_reader_id, get_reader
@@ -25,6 +31,108 @@ from grain.readers.optional import offline
 
 class ReaderTimeout(TimeoutError):
     """Reader exceeded its configured deadline."""
+
+
+_SCRATCH_ROOT: ContextVar[Path | None] = ContextVar("mill_scratch_root", default=None)
+_OWNER_NAME = "owner.pid"
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _scratch_owner_pid(child: Path) -> int:
+    owner = child / _OWNER_NAME
+    try:
+        pid = int(owner.read_text(encoding="utf-8").strip() or "0")
+        if pid:
+            return pid
+    except (OSError, ValueError):
+        pass
+    # Directory names are `{prefix}{pid}-{random}` so a sweep before owner.pid
+    # is written still sees a live owner.
+    name = child.name
+    for prefix in ("mill-reader-", "mill-mineru-", "mill-ocr-"):
+        if not name.startswith(prefix):
+            continue
+        rest = name[len(prefix) :]
+        digits = rest.split("-", 1)[0]
+        if digits.isdigit():
+            return int(digits)
+    return 0
+
+
+def sweep_abandoned_scratch(root: Path) -> int:
+    """Remove scratch dirs whose owner process is gone. Leave live workers alone."""
+    if not root.is_dir():
+        return 0
+    removed = 0
+    for child in list(root.iterdir()):
+        if not child.is_dir():
+            continue
+        pid = _scratch_owner_pid(child)
+        if pid and _pid_alive(pid):
+            continue
+        shutil.rmtree(child, ignore_errors=True)
+        removed += 1
+    return removed
+
+
+def bind_corpus_scratch(root: Path):
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    return _SCRATCH_ROOT.set(root)
+
+
+@contextmanager
+def corpus_scratch(settings: Settings) -> Iterator[Path]:
+    from grain.store.corpus import corpus_tmp_dir, ensure_corpus, ensure_corpus_dir
+
+    corpus_id = ensure_corpus(settings)
+    root = ensure_corpus_dir(corpus_tmp_dir(Path(settings.lance_dir), corpus_id))
+    sweep_abandoned_scratch(root)
+    token = bind_corpus_scratch(root)
+    try:
+        yield root
+    finally:
+        _SCRATCH_ROOT.reset(token)
+
+
+@contextmanager
+def scratch_directory(prefix: str) -> Iterator[Path]:
+    root = _SCRATCH_ROOT.get()
+    if root is None:
+        with tempfile.TemporaryDirectory(prefix=prefix) as directory:
+            yield Path(directory)
+        return
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    work = Path(tempfile.mkdtemp(prefix=f"{prefix}{os.getpid()}-", dir=str(root)))
+    try:
+        os.chmod(work, 0o700)
+    except OSError:
+        pass
+    (work / _OWNER_NAME).write_text(str(os.getpid()), encoding="utf-8")
+    try:
+        yield work
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 # Restore the parent's import path, and its __main__ when the request references
@@ -154,17 +262,16 @@ def read_with_timeout(
     if not runs_in_worker(reader, timeout_s):
         apply_offline_env(allow)
         return reader.read(path)
-    with tempfile.TemporaryDirectory(prefix="mill-reader-") as directory:
-        work = Path(directory)
+    with scratch_directory("mill-reader-") as work:
         _write_request(work, reader, path)
         # Readers with pinned models never need the network, so they start offline too.
         pinned = bool(getattr(reader, "component", None))
         env = child_env("worker", offline=pinned or not allow)
         env["ALLOW_EXTERNAL_CALLS"] = "true" if allow else "false"
-        env["TMPDIR"] = directory
+        env["TMPDIR"] = str(work)
         # A fresh interpreter rather than fork: Tk, Torch, and Lance may already own threads.
         worker = subprocess.Popen(
-            [sys.executable, "-c", _BOOT, directory],
+            [sys.executable, "-c", _BOOT, str(work)],
             env=env,
             stdin=subprocess.DEVNULL,
             start_new_session=True,

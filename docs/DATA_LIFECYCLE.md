@@ -31,15 +31,14 @@ Every file Mill or a library it calls can leave on disk: where it lives, what it
 | Legacy `__files` manifest | Metadata | Row deleted | Not touched |
 | Legacy `__meta` stamp | Public | Not per document | Not touched |
 | Legacy `__needles` table | Content | Rows deleted | Not touched |
-| Active structure sidecars | Content | Deleted | Not touched |
-| Reader shadow sidecars | Content | Deleted | Not touched |
+| Parse cache | Content | Deleted | Not touched |
+| Compare cache | Content | Deleted | Not touched |
 | Atomic-write temps | Content | Not tied to documents | Not touched |
 | Reader-diff reports | Content (samples) | **Kept** until the next compare | Not touched |
 | Run logs | Queries, metadata, potentially sensitive error text | **Kept** | Target of the Phase 4 clear |
 | Eval scorecards and audit reports | Queries, metadata | **Kept** | Not touched |
-| Needles YAML | Content (samples) | **Kept** | Not touched |
-| `readers.review.yaml` | Metadata, notes | **Kept** | Not touched |
-| `readers.suggested.yaml` | Metadata, LLM notes | **Kept** | Not touched |
+| Needle overrides, discovered candidates, phrases (`state.db`) | Content (samples) | **Kept** | Not touched |
+| Reader reviews and suggestions (`state.db`) | Metadata, notes | **Kept** | Not touched |
 | `.env` | Secret possible | Not applicable | Not touched |
 | Raw documents and GUI imports | Content | They are the corpus | Not touched |
 | Reader scratch directories | Content | Not tied to documents | Not touched |
@@ -65,7 +64,7 @@ Direct `LanceStore(path, collection)` still opens the legacy four-table layout u
 
 ### `state.db` documents and stamp
 
-- **Contents:** `source_key`, sha256, mtime, size, chunk count, document date, status, duplicate-of `source_key`, stamp, error text, reader, fallback reader, review tags. `corpus_meta` holds corpus id, collection, embedding model and dimension, index version and the JSON stamp. `corpus_roots` maps `default` to the host raw-docs path.
+- **Contents:** `source_key`, sha256, mtime, size, chunk count, document date, status, duplicate-of `source_key`, stamp, error text, reader, fallback reader, `parse_cache_key`, review tags. `corpus_meta` holds corpus id, collection, embedding model and dimension, index version and the JSON stamp. `corpus_roots` maps `default` to the host raw-docs path. Reader reviews, suggestions, needle overrides, discovered candidates and applied phrases also live in `state.db`.
 - **Sensitivity:** Metadata. Stamp fields are public settings.
 - **Retention:** updated during ingest.
 - **Document removal:** document row deleted by `delete_source`; needles cascade.
@@ -114,44 +113,44 @@ All four tables are opened by `LanceStore` in `src/grain/store/`. Permissions ar
 - **Retention:** replaced per source during ingest; `needles apply` drops and recreates the table.
 - **Document removal:** deleted by `delete_source` and by orphan-span cleanup.
 
-## Structure files (`LANCE_DIR/structure/`)
+## Parse and compare cache (`LANCE_DIR/corpora/<id>/`)
 
-### Active sidecars
+### Parse cache
 
-- **Location:** `structure/<sha256(normalized path)[:16]>.json`, written atomically by `write_active_sidecar`.
-- **Contents:** the full Mill document: absolute source path, reader, every item's text, headings, locator, bbox and provenance; optional review preference, tags and free-text notes.
+- **Location:** `corpora/<id>/parse_cache/<doc_sha256>-<reader_id>-<parse_cfg_hash>.json`, written atomically by `write_active_sidecar`. `documents.parse_cache_key` records the file stem. The parse config hash includes the reader config hash and, when set, that source's page prefers.
+- **Contents:** `"schema_version": 1` and the Mill document: source path, reader, every item's text, headings, locator, bbox and provenance. Review preference, tags and notes stay in `state.db`.
 - **Sensitivity:** Content. **Permissions:** `0600`.
-- **Retention:** rewritten on re-index; removed by `rebuild()` and by the orphan sweep at the end of every full ingest.
-- **Document removal:** deleted by `delete_sidecars_for_source`.
+- **Retention:** content-addressed, so a rename with the same bytes reuses the cache. Rewritten on re-index; removed by `rebuild()` and by the orphan sweep at the end of every full ingest.
+- **Document removal:** `delete_sidecars_for_source` and `rebuild()` touch only the bound corpus. A content-addressed cache file stays while another `ok` or `duplicate` document row in that corpus still uses the same hash, including after `skip_index` of a duplicate. Otherwise it is deleted while the file is still present, or by the orphan sweep after the last copy of that hash leaves the root. A rename keeps the cache because the hash is unchanged. Lookup uses `documents.parse_cache_key` only when that key still matches the current sha256, reader id, and parse config hash, then sha256 plus reader id plus the current parse config hash.
+- **Schema:** an unsupported `schema_version` fails closed.
 
-### Reader shadow sidecars
+### Compare cache
 
-- **Location:** `structure/<reader_id>/<first 48 chars of file stem>-<digest>.json`, written by `compare_readers` (CLI `compare-readers`, GUI Compare, rebuild bakeoff). The file name itself contains part of the document's file name.
-- **Contents:** as active sidecars, plus source sha256, mtime and size.
+- **Location:** `corpora/<id>/compare_cache/<doc_sha256>-<reader_id>-<reader_cfg_hash>.json`, written by `compare_readers` (CLI `compare-readers`, GUI Compare, rebuild bakeoff).
+- **Contents:** as parse cache, plus source sha256, mtime, size and reader config hash.
 - **Sensitivity:** Content. **Permissions:** `0600`.
-- **Retention:** reused while current; wiped by `rebuild()` and regenerated by the bakeoff. Shadows from a reader that is later disabled stay while the source exists, because the orphan sweep checks only the digest.
-- **Document removal:** deleted (glob `*/*-<digest>.json`).
+- **Retention:** reused while current; wiped by `rebuild()` and regenerated by the bakeoff.
+- **Document removal:** deleted with the parse cache for that document hash.
 
 ### Atomic-write temps (`.<stem>.*.tmp`)
 
-- **Location:** next to the file being written: `structure/`, `structure/<reader>/`, the review YAML directory, `LANCE_DIR`.
-- **Contents:** a partial copy of a sidecar or YAML file. **Permissions:** `0600`.
-- **Retention:** unlinked on any failure except `SIGKILL`. `drop_stale_write_temps` deletes `.*.tmp` older than one hour (age 0 at the end of a full ingest) recursively under the directory it is given. After `save_review` that directory is the review file's parent: `data/` for a corpus-local `readers.review.yaml` (covering `data/raw`, `data/processed` and `data/runs`) or `ROOT/config/` for the default file. After `save_suggestions` it covers all of `LANCE_DIR`, including table directories. Phase 2 moves review/needle state into corpus-scoped SQLite WAL (`state.db`), moves active sidecars to a content-addressed `parse_cache/`, and scopes temp sweeps accordingly.
+- **Location:** next to the file being written under `parse_cache/` or `compare_cache/`.
+- **Contents:** a partial copy of a cache file. **Permissions:** `0600`.
+- **Retention:** unlinked on any failure except `SIGKILL`. `drop_stale_write_temps` deletes `.*.tmp` older than one hour (age 0 at the end of a full ingest) under the cache directory.
 
-## Reports and logs (`ROOT/data/runs/`)
+## Reports and logs (`LANCE_DIR/corpora/<id>/`)
 
 ### Reader-diff reports (`*-reader-diff.jsonl`)
 
-- **Location:** `data/runs/<UTC timestamp>-reader-diff.jsonl` or CLI `--out`. Written non-atomically by `compare_readers`; `stamp_compare_report` rewrites it in place.
+- **Location:** `corpora/<id>/reports/<UTC timestamp>-reader-diff.jsonl` or CLI `--out`. Written non-atomically by `compare_readers`; `stamp_compare_report` rewrites it in place. The header carries `"schema_version": 1`. `status` reads only the bound corpus reports.
 - **Contents:** reader settings, per-file metrics with absolute source and sidecar paths and error text, and flag rows with **document text samples clipped to 1,200 characters per reader**.
 - **Sensitivity:** Content (samples) and Metadata.
-- **Retention:** each default-path compare deletes every older report in the directory. No pruning with `--out`. Not touched by rebuild.
+- **Retention:** each default-path compare deletes every older report in that corpus `reports/` directory. No pruning with `--out`. Not touched by rebuild.
 - **Document removal:** kept until the next compare replaces the report.
-- **Compare cache:** there is no disk cache beyond shadows and the latest report. The GUI keeps page images and sidecars in memory only.
 
 ### Run logs (`YYYYMMDD.jsonl`)
 
-- **Location:** `data/runs/<UTC date>.jsonl`, append mode (`src/mill/runs.py`). Written by `run_query` on success and error: CLI `query`, GUI search, `scripts/replay_evals.py` unless `--no-write-runs`. `retrieve` and `resolve` do not log.
+- **Location:** `corpora/<id>/runs/<UTC date>.jsonl`, append mode (`src/mill/runs.py`) through the corpus binding. Written by `run_query` on success and error: CLI `query`, GUI search, `scripts/replay_evals.py` unless `--no-write-runs`. `retrieve` and `resolve` do not log.
 - **Contents:** run id, time, **raw question**, effective and rewritten queries, per-attempt hit ids, distances, candidates (source basename, page), filter and rerank scores, kept span ids, citations (basename, page), outcome, error text, token counts, stamps, query settings, label.
 - **Sensitivity:** Queries and Metadata, potentially Content or Secrets. Candidates and citations use basenames, but `run_query` in `src/mill/pipeline.py` records `str(exc)` without redaction on failure. Full paths, document text or credentials can appear in exceptions or user-supplied text. Treat logs as sensitive before sharing or exporting them.
 - **Retention:** append-only; never rotated or pruned.
@@ -167,25 +166,18 @@ All four tables are opened by `LanceStore` in `src/grain/store/`. Permissions ar
 
 ## Review and needle state
 
-### Needles YAML
+Curation lives in the bound corpus `state.db`. Sibling-root YAML and tracked `config/{readers.review,needles}.yaml` are not read. Sanitized templates are `config/needles.example.yaml` and `config/readers.review.example.yaml`. CLI `review import|export` and `needles import|export` are the YAML interchange.
 
-- **`needles.discovered.yaml`** in `store_dir`, written non-atomically by `needles discover`: keys with document frequency and **up to five raw samples from document text**. Content. Rewritten on each discover; never deleted, including on rebuild or document removal.
-- **`needles.phrases.yaml`** in `store_dir`, written by `needles apply`: normalized phrase and alias keys. Metadata. Rewritten on each apply; never deleted.
-- **Overrides** `<RAW_DOCS_DIR>/../needles.yaml`, else `ROOT/config/needles.yaml`: read only. Human-curated keys. Phase 2 replaces tracked live YAML with `*.example.yaml` templates and moves operational needle overrides, discovered candidates, and phrases into corpus-scoped `state.db` (with explicit YAML import/export).
+### Needle tables
 
-### `readers.review.yaml`
+- **`needle_discovered`**: keys with document frequency and **up to five raw samples from document text**. Content. Rewritten on each discover; never deleted, including on rebuild or document removal.
+- **`needle_phrases`**: normalized phrase and alias keys. Metadata. Rewritten on each apply; never deleted.
+- **`needle_overrides`**: human include / exclude / alias rows with explicit types.
 
-- **Location:** `<RAW_DOCS_DIR>/../readers.review.yaml` if it exists, else `ROOT/config/readers.review.yaml`. Written atomically by CLI `review set`/`review clear` and the GUI Compare tab.
-- **Contents:** per-file and per-page reader preference, tags and **free-text notes**, keyed by corpus-relative path.
-- **Sensitivity:** Metadata and human notes. **Permissions:** `0600`.
-- **Retention and removal:** rewritten on save; **never pruned**, so entries for removed documents stay.
+### Reader review tables
 
-### `readers.suggested.yaml`
-
-- **Location:** `store_dir/readers.suggested.yaml`, written atomically by the LLM shortlist (`compare --llm`, GUI, `review shortlist`).
-- **Contents:** LLM model, absolute report path, error text, suggestions with source key, page, reader, confidence, reasons and **LLM notes**.
-- **Sensitivity:** Metadata and model output. **Permissions:** `0600`.
-- **Retention and removal:** overwritten by the next shortlist; never deleted on rebuild or removal.
+- **`reader_reviews` / `reader_review_tags`**: per-source and per-page reader preference, tags and **free-text notes**, keyed by `source_key`.
+- **`reader_suggestions`**: LLM shortlist rows with page, reader, confidence, reasons and **LLM notes**. Overwritten by the next shortlist.
 
 ## Configuration and corpus
 
@@ -208,11 +200,10 @@ All four tables are opened by `LanceStore` in `src/grain/store/`. Permissions ar
 
 ### Reader scratch directories
 
-- **`mill-reader-*`** in `TMPDIR` (`src/grain/readers/timed.py`), for every optional-reader read and for any read when `READER_TIMEOUT_S > 0`. The reader worker is a fresh interpreter started with `TMPDIR` pointing there, so library scratch lands inside. Holds `request.pickle` (reader and source path), `boot.json` (parent `sys.path` and, when the request references `__main__`, that script's path), and `result.json` with the **full extracted document**. Mode `0700`. Removed on success, error and timeout (the worker's process group is killed first in every case); left behind if the parent process is killed.
-- **Built-in OCR** (`src/grain/readers/builtin/ocr.py`): a `TemporaryDirectory` (`0700` on POSIX) of 200-dpi page PNGs from `pdftoppm`. Content. Removed on exit, left behind on kill.
-- **MinerU** legacy path: `mill-mineru-*` `TemporaryDirectory` (`0700` on POSIX) for `magic_pdf` output. Whether MinerU writes elsewhere (for example `MINERU_IMAGE_DIR`) is library behavior.
+- **`mill-reader-*`** under `corpora/<id>/tmp/` (`0700`) when a corpus is bound, otherwise `TMPDIR`. Used for every optional-reader read and for any read when `READER_TIMEOUT_S > 0`. The reader worker is a fresh interpreter started with `TMPDIR` pointing there, so library scratch lands inside. Holds `request.pickle` (reader and source path), `boot.json` (parent `sys.path` and, when the request references `__main__`, that script's path), `owner.pid`, and `result.json` with the **full extracted document**. Mode `0700`. Removed on success, error and timeout (the worker's process group is killed first in every case); left behind if the parent process is killed. The next ingest or compare sweeps only abandoned scratch whose owner PID is gone.
+- **Built-in OCR** (`src/grain/readers/builtin/ocr.py`): scratch under the same corpus `tmp/` of 200-dpi page PNGs from `pdftoppm`. Content. Removed on exit, left behind on kill.
+- **MinerU** legacy path: `mill-mineru-*` under corpus `tmp/` for `magic_pdf` output. Whether MinerU writes elsewhere (for example `MINERU_IMAGE_DIR`) is library behavior.
 - **Docling, Marker, Unstructured, pymupdf4llm:** Mill passes no scratch directory; their files go to the worker's `TMPDIR`, the `mill-reader-*` directory above.
-- Phase 2 moves reader scratch to an owner-only corpus `tmp/`.
 
 ### Child processes
 
@@ -257,7 +248,7 @@ Tests read the Docling set from the model store above and never the Hugging Face
 
 ## Lifecycle baseline (0B)
 
-`uv run --no-sync python -m tests._isolation --bench > bench.json` runs the synthetic benchmark. Both parent and worker verify isolation before starting. Empty corpus-local review and needle files prevent fallback to checkout settings. Duplicate IDs, a resolution mismatch or a changed result across reloads fail the run.
+`uv run --no-sync python -m tests._isolation --bench > bench.json` runs the synthetic benchmark. Both parent and worker verify isolation before starting. Review and needle state live in the synthetic corpus `state.db`. Duplicate IDs, a resolution mismatch or a changed result across reloads fail the run.
 
 `python scripts/bench_lifecycle.py --compare old.json new.json` compares reports without loading Mill. Span digests, counts, embedded texts, embedding batch counts, query calls, retrieval scores, group sizes, ranked IDs and needle IDs must match. Across runs, order within equal-score groups and the order of needle matches may vary. The comparison rejects duplicate IDs and unstable reloads even when both reports have the same defect. Storage differences are reported separately.
 

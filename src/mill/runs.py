@@ -49,9 +49,23 @@ def citations_from_contexts(contexts: list[dict]) -> list[dict[str, Any]]:
     return out
 
 
-def append_run(record: dict[str, Any], directory: Path | None = None) -> Path:
-    """Append one JSON object to data/runs/YYYYMMDD.jsonl. Returns the file path."""
-    directory = directory or RUNS_DIR
+def corpus_runs_directory(settings: Settings) -> Path:
+    from grain.store.corpus import corpus_runs_dir, ensure_corpus_dir, resolve_corpus_id
+
+    corpus_id = resolve_corpus_id(settings)
+    return ensure_corpus_dir(corpus_runs_dir(Path(settings.lance_dir), corpus_id))
+
+
+def append_run(
+    record: dict[str, Any],
+    directory: Path | None = None,
+    settings: Settings | None = None,
+) -> Path:
+    """Append one JSON object to the corpus run log. Returns the file path."""
+    if directory is None:
+        if settings is None:
+            raise RuntimeError("query logs require a bound corpus")
+        directory = corpus_runs_directory(settings)
     directory.mkdir(parents=True, exist_ok=True)
     day = datetime.now(timezone.utc).strftime("%Y%m%d")
     path = directory / f"{day}.jsonl"
