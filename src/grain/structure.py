@@ -795,3 +795,24 @@ def drop_orphan_active_sidecars(
             path.unlink()
             removed += 1
     return removed
+
+
+def drop_unreferenced_parse_cache(
+    settings: Settings,
+    keep_keys: set[str] | frozenset[str],
+) -> int:
+    """Delete parse-cache files whose stem is not a current documents.parse_cache_key."""
+    try:
+        parse_root = _bound_parse_dir(settings)
+    except CorpusError:
+        parse_root = None
+    if parse_root is None or not parse_root.is_dir():
+        return 0
+    keep = {str(key) for key in keep_keys if str(key)}
+    removed = 0
+    for path in list(parse_root.glob("*.json")):
+        if path.stem in keep:
+            continue
+        path.unlink()
+        removed += 1
+    return removed

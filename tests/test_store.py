@@ -174,6 +174,30 @@ class LanceStoreTests(unittest.TestCase):
             store.rebuild()
             self.assertEqual(store.count(), 0)
 
+    def test_missing_fts_does_not_build_index_on_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LanceStore(Path(tmp) / "lance", "corpus")
+            chunks = [
+                {
+                    "id": "s1",
+                    "chunk": "OSHA 29 CFR 1910.147 governs lockout tagout energy isolation.",
+                    "path": "/docs/loto.txt",
+                    "page_number": 1,
+                    "ordinal": 0,
+                }
+            ]
+            store.upsert(chunks, [_unit([1.0, 0.0, 0.0, 0.0])])
+            store.finalize_ingest()
+            table = store._open_table()
+            assert table is not None
+            for index in table.list_indices():
+                table.drop_index(index.name)
+            with self.assertWarns(RuntimeWarning):
+                self.assertEqual(store.lexical_search("lockout", k=3), [])
+            table = store._open_table()
+            assert table is not None
+            self.assertEqual(list(table.list_indices()), [])
+
     def test_checkout_latest_sees_writes_from_another_handle(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "lance"

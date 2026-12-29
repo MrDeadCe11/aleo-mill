@@ -19,8 +19,8 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
    [3] embed chunks (local)                    ← grain/embeddings.py
         │
         ▼
-   [4] SpanStore → LanceDB + FTS + files + needles
-        ← data/processed/lance, grain/store.py
+   [4] SpanStore → LanceDB spans generation + SQLite state.db
+        ← data/processed/lance/corpora/<id>/, grain/store.py
         │
    query
         │
@@ -50,7 +50,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `grain/ingest.py` | Digester: walk corpus → **reader interface** → structure-aware chunk (window fallback) → manifest → batched embed → Layer-1 needles |
 | `grain/changes.py` | `ChangeBatch` validation and read-only reconciliation plans; empty batches do not scan; no storage writes |
 | `grain/embeddings.py` | Local SentenceTransformer embedder, loaded by path from the verified model store |
-| `grain/store.py` | `SpanStore` protocol + `LanceStore` (vectors, FTS, files manifest, meta stamp, needles) |
+| `grain/store.py` | `SpanStore` protocol + `CorpusStore` (Lance `spans` generation, SQLite documents/needles/meta) |
 | `grain/needles/` | Layer-1 extractors, Layer-2 discover, HITL overrides, apply, query matcher |
 | `grain/rerank.py` | Local CrossEncoder reranker, loaded the same way |
 | `grain/procenv.py` | Allowlisted child-process environments (`tool`, `worker`, `desktop` profiles); one-way Hugging Face offline switch; library telemetry always off |

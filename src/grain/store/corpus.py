@@ -25,7 +25,22 @@ import warnings
 import lancedb
 from lancedb.index import FTS
 
-from grain.needles.model import Needle
+from grain.needles.model import Needle, normalize_needle
+from grain.store.lifecycle import (
+    DEFAULT_CLEANUP_GRACE_MIN,
+    DEFAULT_REBUILD_HEADROOM_BYTES,
+    RebuildError,
+    disk_preflight,
+    drop_generation,
+    ensure_generation,
+    fsync_tree,
+    generation_root,
+    is_disk_full,
+    mark_retired,
+    spans_generation_dir,
+    sweep_generations,
+)
+from grain.store.locking import WriterBusyError, corpus_writer_lock
 from grain.store.manifest import (
     MANIFEST_STATUS_DUPLICATE,
     MANIFEST_STATUS_OK,
@@ -33,6 +48,7 @@ from grain.store.manifest import (
 )
 from grain.store.spans import (
     _normalize_headings,
+    add_span_rows,
     lance_delete_ids,
     lance_exact_rows,
     lance_existing_ids,
@@ -44,13 +60,15 @@ from grain.store.spans import (
     lance_source_keys,
     lance_vector_rows,
     span_schema,
+    table_has_fts,
 )
-from grain.store.needles import sqlite_needle_source_keys
+from grain.store.needles import replace_sqlite_needles, sqlite_needle_source_keys
 from grain.store.sqlite import (
     STATE_USER_VERSION,
     SchemaError,
     open_state_db,
     open_state_db_existing,
+    read_active_state,
     user_version,
 )
 from grain.store.table import _IN_BATCH_SIZE, _sql_quote
@@ -95,8 +113,31 @@ def state_db_path(lance_dir: Path, corpus_id: str) -> Path:
     return corpus_dir(lance_dir, corpus_id) / "state.db"
 
 
+def _spans_gen_from_disk(lance_dir: Path, corpus_id: str) -> int:
+    db = state_db_path(lance_dir, corpus_id)
+    if not db.is_file() or db.is_symlink():
+        return 1
+    con = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        row = con.execute(
+            "SELECT spans_gen FROM active_state WHERE one = 1"
+        ).fetchone()
+    except sqlite3.Error:
+        return 1
+    finally:
+        con.close()
+    if row is None:
+        return 1
+    gen = int(row[0])
+    return gen if gen >= 1 else 1
+
+
 def spans_lance_dir(lance_dir: Path, corpus_id: str) -> Path:
-    return corpus_dir(lance_dir, corpus_id) / "lance"
+    """Published Lance directory for the live span generation."""
+    return spans_generation_dir(
+        corpus_dir(lance_dir, corpus_id),
+        _spans_gen_from_disk(lance_dir, corpus_id),
+    )
 
 
 def parse_cache_dir(lance_dir: Path, corpus_id: str) -> Path:
@@ -670,7 +711,9 @@ def _verify_binding(
             if "source_key" not in set(table.schema.names):
                 raise CorpusError("span identity is incompatible")
     if table is None and published:
-        raise CorpusError("span table is missing")
+        # Rebuild stages an empty generation; the spans table appears on first flush.
+        if staging is None or not allow_drift:
+            raise CorpusError("span table is missing")
     if staging is None:
         if recorded > 0 and lance_version != recorded:
             raise CorpusError("span table version does not match")
@@ -686,13 +729,24 @@ def _verify_binding(
     return {root_id: Path(path) for root_id, path in roots.items()}
 
 
+def _active_spans_gen(con: sqlite3.Connection) -> int:
+    try:
+        _revision, gen, _version = read_active_state(con)
+    except SchemaError as exc:
+        raise CorpusError("corpus state is missing") from exc
+    if gen < 1:
+        raise CorpusError("corpus state is invalid")
+    return gen
+
+
 def _published_path(settings: Settings, corpus_id: str, con: sqlite3.Connection) -> Path:
-    """During replacement, the old SQLite revision still names the saved directory."""
-    path = spans_lance_dir(settings.lance_dir, corpus_id)
-    row = con.execute("SELECT revision FROM active_state WHERE one = 1").fetchone()
-    if row is None:
-        raise CorpusError("corpus state is missing")
-    previous = path.with_name(f".previous-{row[0]}")
+    """During incremental replacement, the old SQLite revision still names the saved directory."""
+    try:
+        revision, gen, _version = read_active_state(con)
+    except SchemaError as exc:
+        raise CorpusError("corpus state is missing") from exc
+    path = spans_generation_dir(corpus_dir(settings.lance_dir, corpus_id), gen)
+    previous = path.with_name(f".previous-{revision}")
     return previous if previous.exists() else path
 
 
@@ -706,17 +760,7 @@ def _sync_path(path: Path) -> None:
 
 def _fsync_lance(path: Path) -> None:
     """Any traversal or sync failure aborts publication."""
-    def fail(error: OSError) -> None:
-        raise error
-
-    directories = []
-    for directory, children, files in path.walk(on_error=fail):
-        directories.append(directory)
-        for name in files:
-            _sync_path(directory / name)
-    for directory in reversed(directories):
-        _sync_path(directory)
-    _sync_path(path.parent)
+    fsync_tree(path)
 
 
 def init_corpus(settings: Settings, *, rebuild: bool = False) -> str:
@@ -780,7 +824,7 @@ def init_corpus(settings: Settings, *, rebuild: bool = False) -> str:
             raise
         finally:
             con.close()
-        ensure_corpus_dir(spans_lance_dir(lance_dir, corpus_id))
+        ensure_generation(corpus_dir(lance_dir, corpus_id), 1)
         collections = dict(registry["collections"]) if registry is not None else {}
         collections[collection] = corpus_id
         _atomic_write_json(
@@ -892,18 +936,55 @@ class CorpusStore:
         }
         self._staging: Path | None = None
         self._allow_drift = False
+        self._rebuild = False
+        self._publish_gen: int | None = None
+        self._rebuild_rows: list[dict[str, Any]] = []
+        self._rebuild_dim = 0
         self._lock = threading.RLock()
         self._db: lancedb.DBConnection | None = None
         self._table: lancedb.table.Table | None = None
         self._fts_ready = False
         self._span_writes = 0
         self._revision = self._read_revision()
+        self._spans_gen = _active_spans_gen(con)
+        self._writer_owner: int | None = None
 
     def _read_revision(self) -> int:
         row = self._con.execute(
             "SELECT revision FROM active_state WHERE one = 1"
         ).fetchone()
         return int(row[0]) if row is not None else 0
+
+    def _corpus_root(self) -> Path:
+        return corpus_dir(self.settings.lance_dir, self.corpus_id)
+
+    def _grace_min(self) -> int:
+        return int(
+            getattr(self.settings, "lance_cleanup_grace_min", DEFAULT_CLEANUP_GRACE_MIN)
+        )
+
+    def _rebuild_headroom(self) -> int:
+        return int(
+            getattr(
+                self.settings,
+                "lance_rebuild_headroom_bytes",
+                DEFAULT_REBUILD_HEADROOM_BYTES,
+            )
+        )
+
+    def _disk_full(self, error: BaseException) -> None:
+        if is_disk_full(error):
+            raise CorpusError("disk exhausted during rebuild") from error
+
+    def _claim_writer(self) -> None:
+        self._writer_owner = threading.get_ident()
+
+    def _release_writer(self) -> None:
+        if self._writer_owner == threading.get_ident():
+            self._writer_owner = None
+
+    def _owns_writer(self) -> bool:
+        return self._writer_owner == threading.get_ident()
 
     def rebind(self, settings: Settings) -> None:
         if self._staging is not None:
@@ -922,12 +1003,14 @@ class CorpusStore:
             require_roots=self._require_roots,
         )
         revision = self._read_revision()
+        gen = _active_spans_gen(self._con)
         path = self._staging or _published_path(settings, self.corpus_id, self._con)
-        if revision != self._revision or self.path != path:
+        if revision != self._revision or gen != self._spans_gen or self.path != path:
             self._db = None
             self._table = None
             self._fts_ready = False
             self._revision = revision
+            self._spans_gen = gen
         self.settings = settings
         self.path = path
         self._roots = roots
@@ -947,63 +1030,165 @@ class CorpusStore:
         self._con.close()
         self._table = self._db = None
 
+    def _sweep_generations(self, *, immediate: bool = False) -> None:
+        sweep_generations(
+            self._corpus_root(),
+            _active_spans_gen(self._con),
+            grace_min=self._grace_min(),
+            immediate=immediate,
+        )
+
+    def purge_retired_generations(self) -> list[int]:
+        """Delete every span generation except the live one."""
+        if not self._require_roots:
+            raise CorpusError("corpus handle is read-only")
+        self._revalidate()
+        try:
+            with corpus_writer_lock(self._corpus_root()):
+                self._revalidate()
+                return sweep_generations(
+                    self._corpus_root(),
+                    self._spans_gen,
+                    grace_min=self._grace_min(),
+                    immediate=True,
+                )
+        except WriterBusyError as exc:
+            raise CorpusError("corpus writer is busy") from exc
+
     @contextmanager
-    def ingest_session(self, settings: Settings, *, rebuild: bool) -> Iterator[None]:
+    def ingest_session(
+        self,
+        settings: Settings,
+        *,
+        rebuild: bool,
+        after_commit=None,
+    ) -> Iterator[None]:
         """Keep in-progress Lance changes private until the SQLite commit."""
         with self._lock:
             original = self.settings
-            live = spans_lance_dir(settings.lance_dir, self.corpus_id)
             if not self._require_roots:
                 raise CorpusError("corpus handle is read-only")
-            self._con.execute("BEGIN IMMEDIATE")
+            self._bind(settings, allow_drift=rebuild)
             try:
-                self._bind(settings, allow_drift=rebuild)
-                if self.path != live:
-                    raise CorpusError("interrupted publication requires recovery")
-                previous = live.with_name(f".previous-{self._revision}")
-                self._allow_drift = rebuild
-                with tempfile.TemporaryDirectory(dir=live.parent, prefix=".ingest-") as tmp:
-                    staged = Path(tmp) / "lance"
+                lock = corpus_writer_lock(self._corpus_root())
+                lock.__enter__()
+            except WriterBusyError as exc:
+                raise CorpusError("corpus writer is busy") from exc
+            self._claim_writer()
+            committed = False
+            staged_rebuild_gen: int | None = None
+            try:
+                self._sweep_generations()
+                live_gen = _active_spans_gen(self._con)
+                live = spans_generation_dir(
+                    corpus_dir(settings.lance_dir, self.corpus_id), live_gen
+                )
+                self._con.execute("BEGIN IMMEDIATE")
+                try:
+                    self._bind(settings, allow_drift=rebuild)
+                    if not rebuild and self.path != live:
+                        raise CorpusError("interrupted publication requires recovery")
+                    previous = live.with_name(f".previous-{self._revision}")
+                    self._allow_drift = rebuild
+                    self._rebuild = rebuild
+                    self._rebuild_rows = []
+                    self._rebuild_dim = 0
                     if rebuild:
-                        staged.mkdir()
-                        os.chmod(staged, 0o700)
+                        try:
+                            disk_preflight(
+                                corpus_dir(settings.lance_dir, self.corpus_id),
+                                live_gen,
+                                headroom_bytes=self._rebuild_headroom(),
+                            )
+                        except RebuildError as exc:
+                            raise CorpusError(str(exc)) from exc
+                        next_gen = live_gen + 1
+                        staged_rebuild_gen = next_gen
+                        drop_generation(
+                            corpus_dir(settings.lance_dir, self.corpus_id), next_gen
+                        )
+                        staged = ensure_generation(
+                            corpus_dir(settings.lance_dir, self.corpus_id), next_gen
+                        )
+                        self._publish_gen = next_gen
+                        self.path = self._staging = staged
+                        self._db = self._table = None
+                        self._fts_ready = False
+                        yield
+                        self.finalize_ingest()
+                        self._db = self._table = None
+                        gen_root = generation_root(self._corpus_root(), next_gen)
+                        try:
+                            chmod_private_tree(gen_root)
+                            fsync_tree(gen_root)
+                        except Exception as exc:
+                            self._disk_full(exc)
+                            raise
+                        try:
+                            self._con.execute("COMMIT")
+                            committed = True
+                        except BaseException:
+                            if self._con.in_transaction:
+                                self._con.execute("ROLLBACK")
+                            raise
+                        mark_retired(self._corpus_root(), live_gen)
+                        self._sweep_generations()
                     else:
-                        if not live.is_dir() or live.is_symlink():
-                            raise CorpusError("span table is missing")
-                        shutil.copytree(live, staged, symlinks=True)
-                    self.path = self._staging = staged
+                        with tempfile.TemporaryDirectory(
+                            dir=live.parent, prefix=".ingest-"
+                        ) as tmp:
+                            staged = Path(tmp) / "lance"
+                            if not live.is_dir() or live.is_symlink():
+                                raise CorpusError("span table is missing")
+                            shutil.copytree(live, staged, symlinks=True)
+                            self.path = self._staging = staged
+                            self._db = self._table = None
+                            self._fts_ready = False
+                            yield
+                            self.finalize_ingest()
+                            self._db = self._table = None
+                            chmod_private_tree(staged)
+                            live.rename(previous)
+                            try:
+                                _sync_path(live.parent)
+                                staged.rename(live)
+                                _sync_path(live.parent)
+                                self._con.execute("COMMIT")
+                                committed = True
+                            except BaseException:
+                                if self._con.in_transaction:
+                                    if live.exists():
+                                        live.rename(staged)
+                                    previous.rename(live)
+                                raise
+                        shutil.rmtree(previous)
+                except BaseException:
+                    if self._con.in_transaction:
+                        self._con.execute("ROLLBACK")
+                        self.settings = original
+                    if rebuild and not committed and staged_rebuild_gen is not None:
+                        drop_generation(self._corpus_root(), staged_rebuild_gen)
+                    raise
+                finally:
+                    self._staging = None
+                    self._allow_drift = False
+                    self._rebuild = False
+                    self._publish_gen = None
+                    self._rebuild_rows = []
+                    self._rebuild_dim = 0
+                    self.path = _published_path(
+                        self.settings, self.corpus_id, self._con
+                    )
                     self._db = self._table = None
+                    self._revision = self._read_revision()
+                    self._spans_gen = _active_spans_gen(self._con)
                     self._fts_ready = False
-                    yield
-                    self.finalize_ingest()
-                    self._db = self._table = None
-                    chmod_private_tree(staged)
-                    live.rename(previous)
-                    try:
-                        _sync_path(live.parent)
-                        staged.rename(live)
-                        _sync_path(live.parent)
-                        self._con.execute("COMMIT")
-                    except BaseException:
-                        if self._con.in_transaction:
-                            if live.exists():
-                                live.rename(staged)
-                            previous.rename(live)
-                        raise
-                shutil.rmtree(previous)
-            except BaseException:
-                if self._con.in_transaction:
-                    self._con.execute("ROLLBACK")
-                    self.settings = original
-                raise
+                    self._span_writes = 0
+                if committed and after_commit is not None:
+                    after_commit()
             finally:
-                self._staging = None
-                self._allow_drift = False
-                self.path = _published_path(self.settings, self.corpus_id, self._con)
-                self._db = self._table = None
-                self._revision = self._read_revision()
-                self._fts_ready = False
-                self._span_writes = 0
+                self._release_writer()
+                lock.__exit__(None, None, None)
 
     def _connect(self) -> lancedb.DBConnection:
         if self._db is None:
@@ -1052,35 +1237,104 @@ class CorpusStore:
             hits.append(_row_to_hit(row, self._host_path(key), **scores))
         return hits
 
+    def _buffered_ids(self) -> set[str]:
+        return {str(row["id"]) for row in self._rebuild_rows}
+
+    def _flush_rebuild_buffer(self, *, force: bool = False) -> None:
+        if not self._rebuild_rows:
+            return
+        from grain.store.lifecycle import REBUILD_BATCH_SIZE
+
+        if not force and len(self._rebuild_rows) < REBUILD_BATCH_SIZE:
+            return
+        by_id: dict[str, dict[str, Any]] = {}
+        for row in self._rebuild_rows:
+            by_id[str(row["id"])] = row
+        rows = list(by_id.values())
+        dim = self._rebuild_dim
+        schema = span_schema(dim, identity="source_key")
+        try:
+            tbl = self._open_table()
+            if tbl is None:
+                first = rows[:REBUILD_BATCH_SIZE]
+                rest = rows[REBUILD_BATCH_SIZE:]
+                self._table = self._connect().create_table(
+                    self.table_name, data=first, schema=schema
+                )
+                if rest:
+                    add_span_rows(self._table, rest, schema)
+            else:
+                existing = lance_existing_ids(tbl, [str(row["id"]) for row in rows])
+                if existing:
+                    lance_delete_ids(tbl, list(existing))
+                    self._table = None
+                    tbl = self._open_table()
+                    if tbl is None:
+                        raise CorpusError("span table is missing")
+                add_span_rows(tbl, rows, schema)
+        except Exception as exc:
+            self._disk_full(exc)
+            raise
+        self._rebuild_rows = []
+        self._table = None
+        self._fts_ready = False
+
     def count(self) -> int:
         self._revalidate()
         tbl = self._open_table()
-        if tbl is None:
-            return 0
-        return int(tbl.count_rows())
+        stored = 0 if tbl is None else int(tbl.count_rows())
+        buffered = self._buffered_ids()
+        if tbl is None or not buffered:
+            return stored + len(buffered)
+        return stored + len(buffered - lance_existing_ids(tbl, list(buffered)))
 
     def existing_ids(self, ids: Sequence[str]) -> set[str]:
         self._revalidate()
+        wanted = {str(cid) for cid in ids}
+        found = wanted & self._buffered_ids()
+        remaining = [cid for cid in ids if str(cid) not in found]
         tbl = self._open_table()
-        if tbl is None or not ids:
-            return set()
-        return lance_existing_ids(tbl, ids)
+        if tbl is not None and remaining:
+            found.update(lance_existing_ids(tbl, remaining))
+        return found
 
     def ids_for_source(self, source: str) -> list[str]:
         self._revalidate()
-        tbl = self._open_table()
-        if tbl is None:
-            return []
         key = self._key_for(source)
-        return lance_ids_where(tbl, "source_key", key)
+        found = [
+            str(row["id"])
+            for row in self._rebuild_rows
+            if str(row.get("source_key") or "") == key
+        ]
+        seen = set(found)
+        tbl = self._open_table()
+        if tbl is not None:
+            for cid in lance_ids_where(tbl, "source_key", key):
+                if cid not in seen:
+                    found.append(cid)
+                    seen.add(cid)
+        return found
 
     def spans_for_source(self, source: str) -> list[dict[str, Any]]:
         self._revalidate()
-        tbl = self._open_table()
-        if tbl is None or not source:
+        if not source:
             return []
         key = self._key_for(source)
-        rows = lance_rows_where(tbl, "source_key", key, self._span_select(tbl))
+        rows = [
+            row
+            for row in self._rebuild_rows
+            if str(row.get("source_key") or "") == key
+        ]
+        seen = {str(row.get("id") or "") for row in rows}
+        tbl = self._open_table()
+        if tbl is not None:
+            for row in lance_rows_where(tbl, "source_key", key, self._span_select(tbl)):
+                cid = str(row.get("id") or "")
+                if cid not in seen:
+                    rows.append(row)
+                    seen.add(cid)
+        elif not rows:
+            return []
         hits = self._hits(rows)
         hits.sort(
             key=lambda hit: (
@@ -1101,22 +1355,36 @@ class CorpusStore:
     def iter_spans(self) -> Iterable[dict[str, Any]]:
         with self._lock:
             self._revalidate()
-            tbl = self._open_table()
-            if tbl is None or tbl.count_rows() == 0:
-                return
-            cols = [
-                c
-                for c in ("id", "text", "source_key", "page", "ordinal", "role", "headings")
-                if c in set(tbl.schema.names)
-            ]
-            if "id" not in cols or "text" not in cols:
-                return
             rows: list[dict[str, Any]] = []
-            for batch in tbl.search().select(cols).to_batches():
-                for row in batch.to_pylist():
-                    key = str(row.get("source_key") or "")
-                    row["source"] = self._host_path(key) if key else ""
-                    rows.append(row)
+            buffered = self._buffered_ids()
+            for row in self._rebuild_rows:
+                item = dict(row)
+                key = str(item.get("source_key") or "")
+                item["source"] = self._host_path(key) if key else ""
+                rows.append(item)
+            tbl = self._open_table()
+            if tbl is not None and tbl.count_rows() > 0:
+                cols = [
+                    c
+                    for c in (
+                        "id",
+                        "text",
+                        "source_key",
+                        "page",
+                        "ordinal",
+                        "role",
+                        "headings",
+                    )
+                    if c in set(tbl.schema.names)
+                ]
+                if "id" in cols and "text" in cols:
+                    for batch in tbl.search().select(cols).to_batches():
+                        for row in batch.to_pylist():
+                            if str(row.get("id") or "") in buffered:
+                                continue
+                            key = str(row.get("source_key") or "")
+                            row["source"] = self._host_path(key) if key else ""
+                            rows.append(row)
         yield from rows
 
     def _ensure_document(self, source_key: str) -> None:
@@ -1171,7 +1439,21 @@ class CorpusStore:
                     "vector": [float(x) for x in vec],
                 }
             )
-        if tbl is None:
+        if self._rebuild:
+            by_id: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                by_id[str(row["id"])] = row
+            rows = list(by_id.values())
+            if self._rebuild_dim not in {0, dim}:
+                raise ValueError("span vector dimension does not match the stored schema")
+            self._rebuild_dim = dim
+            incoming = {str(row["id"]) for row in rows}
+            self._rebuild_rows = [
+                row for row in self._rebuild_rows if str(row["id"]) not in incoming
+            ]
+            self._rebuild_rows.extend(rows)
+            self._flush_rebuild_buffer()
+        elif tbl is None:
             self._table = self._connect().create_table(
                 self.table_name, data=rows, schema=span_schema(dim, identity="source_key")
             )
@@ -1201,8 +1483,7 @@ class CorpusStore:
             with self.ingest_session(self.settings, rebuild=False):
                 return self.refresh_span_metadata(chunks)
         self._ensure_writable()
-        tbl = self._open_table()
-        if tbl is None or not chunks:
+        if not chunks:
             return set()
         desired = {
             str(chunk["id"]): (
@@ -1211,8 +1492,20 @@ class CorpusStore:
             )
             for chunk in chunks
         }
-        ids = list(desired)
         found: set[str] = set()
+        if self._rebuild_rows:
+            for row in self._rebuild_rows:
+                cid = str(row.get("id") or "")
+                if cid not in desired:
+                    continue
+                found.add(cid)
+                role, headings = desired[cid]
+                row["role"] = role
+                row["headings"] = list(headings)
+        tbl = self._open_table()
+        if tbl is None:
+            return found
+        ids = [cid for cid in desired if cid not in found]
         grouped: dict[tuple[str, tuple[str, ...]], list[str]] = {}
         for start in range(0, len(ids), _IN_BATCH_SIZE):
             batch = ids[start : start + _IN_BATCH_SIZE]
@@ -1249,8 +1542,13 @@ class CorpusStore:
                 self.delete_ids(ids)
             return
         self._ensure_writable()
-        tbl = self._open_table()
         unique = list(dict.fromkeys(str(cid) for cid in ids))
+        drop = set(unique)
+        if drop and self._rebuild_rows:
+            self._rebuild_rows = [
+                row for row in self._rebuild_rows if str(row.get("id") or "") not in drop
+            ]
+        tbl = self._open_table()
         if tbl is not None and unique:
             lance_delete_ids(tbl, unique)
         self.delete_needles_for_ids(unique)
@@ -1292,6 +1590,13 @@ class CorpusStore:
         self._revalidate()
         tbl = self._open_table()
         if tbl is None or k <= 0 or not query.strip() or tbl.count_rows() == 0:
+            return []
+        if not table_has_fts(tbl):
+            warnings.warn(
+                "span FTS index is missing; using vector and needle search",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             return []
         try:
             rows = lance_fts_rows(tbl, query, k=k, select=self._span_select(tbl))
@@ -1695,6 +2000,72 @@ class CorpusStore:
         self._con.execute("DELETE FROM needles")
         self._bump_revision()
 
+    @contextmanager
+    def hold_writer_lock(self) -> Iterator[None]:
+        if not self._require_roots:
+            raise CorpusError("corpus handle is read-only")
+        self._revalidate()
+        try:
+            with corpus_writer_lock(self._corpus_root()):
+                self._claim_writer()
+                try:
+                    yield
+                finally:
+                    self._release_writer()
+        except WriterBusyError as exc:
+            raise CorpusError("corpus writer is busy") from exc
+
+    def replace_needles(
+        self,
+        needles: Sequence[Needle],
+        phrases: Sequence[str],
+        *,
+        overrides=None,
+    ) -> int:
+        """Replace needles and applied phrases in one SQLite transaction."""
+        if not self._require_roots:
+            raise CorpusError("corpus handle is read-only")
+        self._revalidate()
+
+        def publish() -> int:
+            self._revalidate()
+            rows = []
+            for needle in needles:
+                if not needle.key or not needle.span_id:
+                    continue
+                payload = needle.to_row()
+                payload["source_key"] = self._key_for(needle.source)
+                rows.append(payload)
+            cleaned = sorted(
+                {normalize_needle(p) for p in phrases if normalize_needle(p)}
+            )
+            self._con.execute("BEGIN IMMEDIATE")
+            try:
+                if overrides is not None:
+                    from grain.needles.review import write_overrides_rows
+
+                    write_overrides_rows(self._con, overrides)
+                written = replace_sqlite_needles(self._con, rows, cleaned)
+                self._bump_revision()
+                self._con.execute("COMMIT")
+            except Exception:
+                if self._con.in_transaction:
+                    self._con.execute("ROLLBACK")
+                raise
+            return written
+
+        if self._owns_writer():
+            return publish()
+        try:
+            with corpus_writer_lock(self._corpus_root()):
+                self._claim_writer()
+                try:
+                    return publish()
+                finally:
+                    self._release_writer()
+        except WriterBusyError as exc:
+            raise CorpusError("corpus writer is busy") from exc
+
     def delete_source(self, source: str) -> None:
         from grain.structure import delete_sidecars_for_source
 
@@ -1705,29 +2076,34 @@ class CorpusStore:
         self._ensure_writable()
         key = self._key_for(source)
         host = self._host_path(key)
+        if self._rebuild_rows:
+            self._rebuild_rows = [
+                row
+                for row in self._rebuild_rows
+                if str(row.get("source_key") or "") != key
+            ]
         tbl = self._open_table()
         if tbl is not None:
             tbl.delete(f"source_key = {_sql_quote(key)}")
         self._con.execute("DELETE FROM documents WHERE source_key = ?", (key,))
-        delete_sidecars_for_source(
-            self.settings.lance_dir,
-            host,
-            corpus_id=self.corpus_id,
-            settings=self.settings,
-            con=self._con,
-        )
-        delete_sidecars_for_source(
-            self.settings.lance_dir,
-            source,
-            corpus_id=self.corpus_id,
-            settings=self.settings,
-            con=self._con,
-        )
+        if not self._rebuild:
+            delete_sidecars_for_source(
+                self.settings.lance_dir,
+                host,
+                corpus_id=self.corpus_id,
+                settings=self.settings,
+                con=self._con,
+            )
+            delete_sidecars_for_source(
+                self.settings.lance_dir,
+                source,
+                corpus_id=self.corpus_id,
+                settings=self.settings,
+                con=self._con,
+            )
         self._bump_revision()
 
     def rebuild(self) -> None:
-        from grain.structure import delete_structure_sidecars
-
         if self._staging is None:
             with self.ingest_session(self.settings, rebuild=True):
                 self.rebuild()
@@ -1744,7 +2120,9 @@ class CorpusStore:
         self._con.execute(
             "UPDATE active_state SET spans_lance_version = 0 WHERE one = 1"
         )
-        delete_structure_sidecars(self.settings.lance_dir, corpus_id=self.corpus_id)
+        self._rebuild_rows = []
+        self._rebuild_dim = 0
+        self._table = None
         self._bump_revision()
 
     def _optimize_table(self, tbl: lancedb.table.Table | None) -> None:
@@ -1772,13 +2150,42 @@ class CorpusStore:
         except Exception:
             pass
 
-    def _index_scalar(self, tbl: lancedb.table.Table, column: str) -> None:
+    def _index_scalar(
+        self, tbl: lancedb.table.Table, column: str, *, required: bool = False
+    ) -> None:
         try:
             from lancedb.index import BTree
 
             tbl.create_index(column, config=BTree(), replace=True)
         except Exception:
+            if required:
+                raise
             pass
+
+    def _validate_rebuild(self, tbl: lancedb.table.Table | None) -> None:
+        stored = 0 if tbl is None else int(tbl.count_rows())
+        expected = int(
+            self._con.execute(
+                "SELECT COALESCE(SUM(chunk_count), 0) FROM documents"
+            ).fetchone()[0]
+        )
+        if stored != expected:
+            raise CorpusError("rebuild span count does not match documents")
+        if stored == 0:
+            return
+        if tbl is None:
+            raise CorpusError("span table is missing")
+        sample = tbl.search().select(["id", "vector", "text"]).limit(1).to_list()
+        if not sample or not sample[0].get("id"):
+            raise CorpusError("rebuild sample query failed")
+        vector = sample[0].get("vector")
+        if not vector:
+            raise CorpusError("rebuild sample query failed")
+        hits = lance_vector_rows(
+            tbl, list(vector), k=min(8, stored), select=["id"]
+        )
+        if str(sample[0]["id"]) not in {str(hit.get("id") or "") for hit in hits}:
+            raise CorpusError("rebuild sample query failed")
 
     def finalize_ingest(self) -> None:
         if self._staging is None:
@@ -1786,36 +2193,57 @@ class CorpusStore:
                 pass
             return
         self._ensure_writable()
+        if self._rebuild:
+            self._flush_rebuild_buffer(force=True)
         tbl = self._open_table()
         version = 0
-        if tbl is not None and tbl.count_rows() > 0:
-            self._optimize_table(tbl)
-            self._table = None
-            tbl = self._open_table()
-        if tbl is not None and tbl.count_rows() > 0:
-            tbl.create_index(
-                "text",
-                config=FTS(with_position=True, lower_case=True, remove_stop_words=True),
-                replace=True,
-            )
-            self._index_scalar(tbl, "id")
-            self._index_scalar(tbl, "source_key")
-            self._fts_ready = True
-            self._optimize_table(tbl)
-        elif tbl is not None:
-            for index in tbl.list_indices():
-                tbl.drop_index(index.name)
-            self._optimize_table(tbl)
-            self._fts_ready = False
+        try:
+            if tbl is not None and tbl.count_rows() > 0:
+                self._optimize_table(tbl)
+                self._table = None
+                tbl = self._open_table()
+            if tbl is not None and tbl.count_rows() > 0:
+                tbl.create_index(
+                    "text",
+                    config=FTS(with_position=True, lower_case=True, remove_stop_words=True),
+                    replace=True,
+                )
+                self._index_scalar(tbl, "id", required=self._rebuild)
+                self._index_scalar(tbl, "source_key", required=self._rebuild)
+                self._fts_ready = True
+                self._optimize_table(tbl)
+            elif tbl is not None:
+                for index in tbl.list_indices():
+                    tbl.drop_index(index.name)
+                self._optimize_table(tbl)
+                self._fts_ready = False
+        except Exception as exc:
+            if self._rebuild:
+                self._disk_full(exc)
+            raise
         if tbl is not None:
             version = int(tbl.version)
             self._span_writes = 0
             self._table = None
-        _fsync_lance(self.path)
-        self._con.execute(
-            "UPDATE active_state SET spans_lance_version = ? WHERE one = 1",
-            (version,),
-        )
+        tbl = self._open_table()
+        if tbl is not None:
+            version = int(tbl.version)
+        if self._rebuild:
+            try:
+                self._validate_rebuild(tbl)
+            except Exception as exc:
+                self._disk_full(exc)
+                raise
+            self._con.execute(
+                "UPDATE active_state SET spans_lance_version = ?, spans_gen = ? WHERE one = 1",
+                (version, int(self._publish_gen or (self._spans_gen + 1))),
+            )
+        else:
+            _fsync_lance(self.path)
+            self._con.execute(
+                "UPDATE active_state SET spans_lance_version = ? WHERE one = 1",
+                (version,),
+            )
         self._bump_revision()
 
     def checkout_latest(self) -> None:

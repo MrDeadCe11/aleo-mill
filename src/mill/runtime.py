@@ -389,6 +389,9 @@ class Mill:
             on_status=on_status,
             on_progress=on_progress,
         )
+        checkout = getattr(self.store, "checkout_latest", None)
+        if callable(checkout):
+            checkout()
         self.refresh_needle_cache()
         return stats
 

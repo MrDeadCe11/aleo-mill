@@ -47,6 +47,8 @@ DEFAULT_RETRIEVE_MAX_PER_SOURCE = 3
 DEFAULT_LLM_TEMPERATURE = 0.1
 DEFAULT_LLM_MAX_TOKENS = 512
 DEFAULT_PDF_READER_FALLBACK = "pypdf"
+DEFAULT_LANCE_CLEANUP_GRACE_MIN = 10
+DEFAULT_LANCE_REBUILD_HEADROOM_BYTES = 64 * 1024 * 1024
 # Short list for optional discovery — never a 10k–65k port scan.
 COMMON_CHAT_PORTS = (8888, 8000, 8080, 11434, 1234, 5000)
 
@@ -110,6 +112,8 @@ class Settings:
     role_penalty_noise: float = DEFAULT_ROLE_PENALTY_NOISE
     expand_max_chars: int = DEFAULT_EXPAND_MAX_CHARS
     llm_allow_remote: bool = False
+    lance_cleanup_grace_min: int = DEFAULT_LANCE_CLEANUP_GRACE_MIN
+    lance_rebuild_headroom_bytes: int = DEFAULT_LANCE_REBUILD_HEADROOM_BYTES
 
     @property
     def store_dir(self) -> Path:
@@ -523,6 +527,16 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
           validate_fn=_validate_nonempty),
     _spec("CORPUS_ID", "corpus_id", "paths", "Corpus id", "str", "",
           gui_section="paths", reload_runtime=True),
+    _spec("LANCE_CLEANUP_GRACE_MIN", "lance_cleanup_grace_min", "paths",
+          "Retired span generation grace (minutes)", "int",
+          str(DEFAULT_LANCE_CLEANUP_GRACE_MIN), gui_section="paths",
+          reload_runtime=True,
+          validate_fn=lambda v: _validate_int(v, minimum=0)),
+    _spec("LANCE_REBUILD_HEADROOM_BYTES", "lance_rebuild_headroom_bytes", "paths",
+          "Rebuild disk headroom (bytes)", "int",
+          str(DEFAULT_LANCE_REBUILD_HEADROOM_BYTES), gui_section="paths",
+          reload_runtime=True,
+          validate_fn=lambda v: _validate_int(v, minimum=0)),
     _spec("TOP_K", "top_k", "retrieval", "TOP_K (recall pool)", "int", str(DEFAULT_TOP_K),
           gui_section="query_scoring", reset_tuning=True,
           validate_fn=lambda v: _validate_int(v, minimum=1)),
@@ -618,6 +632,8 @@ _LOAD_CLAMP_MIN = {
     "ingest_max_file_bytes": 0,
     "reader_timeout_s": 0,
     "expand_max_chars": 0,
+    "lance_cleanup_grace_min": 0,
+    "lance_rebuild_headroom_bytes": 0,
 }
 
 

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from typing import Any
+import warnings
 
 import lancedb
-from lancedb.index import FTS
 
 from grain.store.table import _IN_BATCH_SIZE, _sql_quote
+
 
 def span_schema(dim: int, *, identity: str = "source"):
     """Explicit Lance `spans` schema. `dim` is the embedding width, not inferred later."""
@@ -100,6 +101,34 @@ def lance_select_columns(tbl: lancedb.table.Table, identity: str) -> list[str]:
         if c in names
     ]
     return cols or ["id", "text", identity, "page", "ordinal"]
+
+
+def table_has_fts(tbl: lancedb.table.Table) -> bool:
+    """True when the spans table already has an FTS index. Never builds one."""
+    try:
+        indices = tbl.list_indices()
+    except Exception:
+        return False
+    return any(
+        getattr(idx, "index_type", "") == "FTS"
+        or "text" in (getattr(idx, "columns", None) or [])
+        for idx in indices
+    )
+
+
+def add_span_rows(tbl: lancedb.table.Table, rows: Sequence[dict[str, Any]], schema) -> None:
+    """Append bounded Arrow batches. One Lance version per call, not per row."""
+    import pyarrow as pa
+
+    from grain.store.lifecycle import REBUILD_BATCH_SIZE
+
+    if not rows:
+        return
+    batches = (
+        pa.RecordBatch.from_pylist(list(rows[start : start + REBUILD_BATCH_SIZE]), schema=schema)
+        for start in range(0, len(rows), REBUILD_BATCH_SIZE)
+    )
+    tbl.add(pa.RecordBatchReader.from_batches(schema, batches))
 
 
 def lance_existing_ids(tbl: lancedb.table.Table, ids: Sequence[str]) -> set[str]:
@@ -424,28 +453,6 @@ class SpansMixin:
         lance_delete_ids(tbl, ids)
         self.delete_needles_for_ids(ids)
 
-    def _ensure_fts(self, tbl: lancedb.table.Table) -> None:
-        if self._fts_ready:
-            return
-        try:
-            indices = tbl.list_indices()
-            if any(
-                getattr(idx, "index_type", "") == "FTS"
-                or "text" in (getattr(idx, "columns", None) or [])
-                for idx in indices
-            ):
-                self._fts_ready = True
-                return
-        except Exception:
-            pass
-        if tbl.count_rows() > 0:
-            tbl.create_index(
-                "text",
-                config=FTS(with_position=True, lower_case=True, remove_stop_words=True),
-                replace=True,
-            )
-            self._fts_ready = True
-
     def vector_search(
         self,
         qvec: list[float],
@@ -473,7 +480,13 @@ class SpansMixin:
         tbl = self._open_table()
         if tbl is None or k <= 0 or not query.strip() or tbl.count_rows() == 0:
             return []
-        self._ensure_fts(tbl)
+        if not table_has_fts(tbl):
+            warnings.warn(
+                "span FTS index is missing; using vector and needle search",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return []
         try:
             rows = lance_fts_rows(tbl, query, k=k, select=self._span_select(tbl))
         except Exception:

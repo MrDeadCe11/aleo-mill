@@ -6,6 +6,7 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from grain.needles import (
     NeedleOverrides,
@@ -285,6 +286,65 @@ class NeedleReviewTests(unittest.TestCase):
             save_overrides_state(settings, loaded)
             again = load_overrides(settings)
             self.assertIn("lock-out", again.include[0]["aliases"])
+
+    def test_apply_needles_bumps_revision_and_commits_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            activate(settings.language_packs, settings.context_packs)
+            store = _seed_store(settings)
+            try:
+                before = int(
+                    store._con.execute(
+                        "SELECT revision FROM active_state WHERE one = 1"
+                    ).fetchone()[0]
+                )
+                overrides = NeedleOverrides(
+                    include=[
+                        {
+                            "raw": "Bay 4",
+                            "key": "bay 4",
+                            "kind": "custom",
+                            "aliases": [],
+                        }
+                    ],
+                    exclude={"unit-99a"},
+                )
+                stats = apply_needles(store, settings, overrides=overrides)
+                self.assertGreater(stats["needles_written"], 0)
+                after = int(
+                    store._con.execute(
+                        "SELECT revision FROM active_state WHERE one = 1"
+                    ).fetchone()[0]
+                )
+                self.assertGreater(after, before)
+                loaded = load_overrides(settings)
+                self.assertEqual(loaded.include[0]["key"], "bay 4")
+                self.assertIn("unit-99a", loaded.exclude)
+            finally:
+                store.close()
+
+    def test_apply_needles_rolls_back_overrides_with_the_transaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            activate(settings.language_packs, settings.context_packs)
+            store = _seed_store(settings)
+            try:
+                before = load_overrides(settings)
+                with patch(
+                    "grain.store.corpus.replace_sqlite_needles",
+                    side_effect=RuntimeError("boom"),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        apply_needles(
+                            store,
+                            settings,
+                            overrides=NeedleOverrides(exclude={"lockout"}),
+                        )
+                after = load_overrides(settings)
+                self.assertEqual(after.exclude, before.exclude)
+                self.assertEqual(after.include, before.include)
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

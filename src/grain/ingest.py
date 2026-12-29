@@ -39,6 +39,7 @@ from grain.structure import (
     delete_sidecars_for_source,
     drop_orphan_active_sidecars,
     drop_stale_write_temps,
+    drop_unreferenced_parse_cache,
     read_active_sidecar_payload,
     structure_root,
     write_active_sidecar,
@@ -859,6 +860,8 @@ class Ingestor:
         )
 
     def _drop_sidecars(self, source: str) -> None:
+        if getattr(self.store, "_rebuild", False):
+            return
         delete_sidecars_for_source(
             self.settings.lance_dir,
             source,
@@ -923,12 +926,33 @@ class Ingestor:
         files = corpus_files(self.settings.raw_docs_dir, self.paths, strict=True)
         if self._store is None:
             self._store = open_store_for_write(self.settings, rebuild=rebuild)
+
+        def after_commit() -> None:
+            if self.paths:
+                return
+            drop_orphan_active_sidecars(self.settings, files)
+            drop_stale_write_temps(structure_root(self.settings), max_age_s=0)
+            listing = getattr(self.store, "list_document_index", None)
+            if rebuild and callable(listing):
+                keep = {
+                    str(row.get("parse_cache_key") or "")
+                    for row in listing()
+                    if str(row.get("parse_cache_key") or "")
+                }
+                drop_unreferenced_parse_cache(self.settings, keep)
+
         with corpus_scratch(self.settings):
             if isinstance(self.store, CorpusStore):
-                with self.store.ingest_session(self.settings, rebuild=rebuild):
-                    return self._index_files(files, rebuild, on_status, on_progress)
-            written = self._index_files(files, rebuild, on_status, on_progress)
-            self.store.finalize_ingest()
+                with self.store.ingest_session(
+                    self.settings, rebuild=rebuild, after_commit=after_commit
+                ):
+                    written = self._index_files(
+                        files, rebuild, on_status, on_progress
+                    )
+            else:
+                written = self._index_files(files, rebuild, on_status, on_progress)
+                self.store.finalize_ingest()
+                after_commit()
             return written
 
     def _index_files(self, files, rebuild, on_status, on_progress) -> int:
@@ -984,14 +1008,12 @@ class Ingestor:
                 manifest=manifest,
                 review=review,
                 need_heading_backfill=need_heading_backfill,
+                rebuild=rebuild,
                 on_status=on_status,
                 on_progress=on_progress,
             )
         finally:
             unload_readers()
-        if not self.paths:
-            drop_orphan_active_sidecars(self.settings, files)
-            drop_stale_write_temps(structure_root(self.settings), max_age_s=0)
         self.store.write_stamp(self._stamp)
         return written
 
@@ -1002,6 +1024,7 @@ class Ingestor:
         manifest: dict[str, FileManifest],
         review,
         need_heading_backfill: bool,
+        rebuild: bool = False,
         on_status: Callable[[str], None] | None = None,
         on_progress: ProgressFn | None = None,
     ) -> int:
@@ -1135,7 +1158,7 @@ class Ingestor:
             sidecar: dict = {}
             self._active_sha256 = sha256
             self._active_cache_key = ""
-            if prefer_matches:
+            if prefer_matches and not rebuild:
                 sidecar = read_active_sidecar_payload(self.settings, source)
                 if sidecar and str(sidecar.get("sha256") or "") not in {"", sha256}:
                     sidecar = {}

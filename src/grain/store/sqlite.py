@@ -254,6 +254,16 @@ def user_version(con: sqlite3.Connection) -> int:
     return int(row[0]) if row is not None else 0
 
 
+def read_active_state(con: sqlite3.Connection) -> tuple[int, int, int]:
+    """Return `(revision, spans_gen, spans_lance_version)` from `active_state`."""
+    row = con.execute(
+        "SELECT revision, spans_gen, spans_lance_version FROM active_state WHERE one = 1"
+    ).fetchone()
+    if row is None:
+        raise SchemaError("corpus state is missing")
+    return int(row[0]), int(row[1]), int(row[2])
+
+
 def _checked_version(con: sqlite3.Connection, latest: int) -> int:
     """Read both parts of the schema check in the caller's transaction."""
     current = user_version(con)

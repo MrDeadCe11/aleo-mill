@@ -78,10 +78,11 @@ class StructureSidecarTests(unittest.TestCase):
             leftover = shadow_dir / f"{'a' * 64}-docling-deadbeef.json"
             leftover.write_text("{}", encoding="utf-8")
             store.rebuild()
-            self.assertFalse(active_sidecar_path(settings, doc).is_file())
-            self.assertFalse(leftover.is_file())
+            self.assertTrue(active_sidecar_path(settings, doc).is_file())
+            self.assertTrue(leftover.is_file())
             self.assertGreaterEqual(ingestor.run(rebuild=False), 1)
             self.assertTrue(active_sidecar_path(settings, doc).is_file())
+            self.assertFalse(leftover.is_file())
 
             store.delete_source(str(doc.resolve()))
             self.assertFalse(active_sidecar_path(settings, doc).is_file())

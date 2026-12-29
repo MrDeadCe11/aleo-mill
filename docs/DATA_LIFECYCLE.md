@@ -26,7 +26,9 @@ Every file Mill or a library it calls can leave on disk: where it lives, what it
 
 | Artifact | Sensitivity | Document removal (full ingest) | Archive clear |
 | --- | --- | --- | --- |
-| Lance spans table and FTS index | Content | Logical deletion; physical cleanup is best effort | Not touched |
+| Lance spans table and FTS index (`generations/spans_g<N>/lance`) | Content | Logical deletion; physical cleanup is best effort | Not touched |
+| Retired span generations | Content | Kept for `LANCE_CLEANUP_GRACE_MIN`, then deleted on a later write | Not touched |
+| `corpora/<id>/writer.lock` | Metadata | Not per document | Not touched |
 | `corpora/registry.json` | Metadata | Not per document | Not touched |
 | `corpora/<id>/state.db` documents, stamp, roots | Metadata | Row deleted | Not touched |
 | `corpora/<id>/state.db` needles | Content | Rows deleted | Not touched |
@@ -50,11 +52,11 @@ Every file Mill or a library it calls can leave on disk: where it lives, what it
 
 ## Index (new corpora under `LANCE_DIR/corpora/<id>/`)
 
-`open_store` binds a corpus through `registry.json` or `CORPUS_ID`, opens an existing `state.db` without creating or migrating it, and reads only the Lance `spans` table. Documents, needles, roots and the stamp live in SQLite. Span rows store `source_key` (`default:<posix_rel_path>`), not a host path. Host paths are resolved through `corpus_roots` at OS boundaries. Unbound legacy four-table Lance indexes, unknown schema versions, missing or incomplete stamps, missing span tables, unpublished Lance versions and remapped roots fail closed with a non-sensitive diagnostic. Rejected queries are not written to the run log. Ingest copies the published Lance directory to a private staging tree, writes there, fsyncs the staged files and directories, then replaces the live Lance directory and records `spans_lance_version` in the same SQLite commit. A failed fsync or publication leaves the previous revision readable. A missing `registry.json` with leftover corpus directories fails closed.
+`open_store` binds a corpus through `registry.json` or `CORPUS_ID`, opens an existing `state.db` without creating or migrating it, and reads only the Lance `spans` table. Documents, needles, roots and the stamp live in SQLite. Span rows store `source_key` (`default:<posix_rel_path>`), not a host path. Host paths are resolved through `corpus_roots` at OS boundaries. Unbound legacy four-table Lance indexes, unknown schema versions, missing or incomplete stamps, missing span tables, unpublished Lance versions and remapped roots fail closed with a non-sensitive diagnostic. Rejected queries are not written to the run log. Live spans sit at `corpora/<id>/generations/spans_g<N>/lance` for `active_state.spans_gen`. Readers reopen that directory when `spans_gen` or the revision advances. Incremental ingest still copies the live generation to a private staging tree, writes there, fsyncs, then replaces that generation and records `spans_lance_version` in the same SQLite commit. A full rebuild stages `spans_g<N+1>`, writes bounded Arrow batches, builds FTS and scalar indexes, fsyncs the new generation, then publishes `spans_gen=N+1` in one SQLite commit. A failed fsync or a crash before that commit leaves `spans_g<N>` live. The next writer sweeps an abandoned `spans_g<N+1>`. Retired generations stay for `LANCE_CLEANUP_GRACE_MIN` (default 10 minutes). Search never builds FTS or scalar indexes; a missing FTS index warns and falls back to vector plus SQLite needle search. `needles apply` holds `writer.lock`, loads needle policy, reads spans, and replaces `needle_overrides` (when supplied), `needles`, and `needle_phrases` in one SQLite transaction. It does not write Lance. Rebuild disk preflight uses 1.2× the live generation plus `LANCE_REBUILD_HEADROOM_BYTES`. Writers take `corpora/<id>/writer.lock`. A missing `registry.json` with leftover corpus directories fails closed.
 
 Direct `LanceStore(path, collection)` still opens the legacy four-table layout used by older tests. Production ingest and query do not.
 
-**Versions and cleanup.** Deleting a row removes it from the current logical view. Older versions, fragments and index files can still contain its data. `finalize_ingest` attempts cleanup on the spans table; the spans table also gets an optimization attempt every 200 span writes. `_optimize_table` requests zero-age cleanup with `delete_unverified=True`, retries without that option, then tries compaction alone. It suppresses errors at every step. Even a successful ingest does not guarantee physical removal. `rebuild()` drops the spans table and clears SQLite document and needle rows, not a secure erase. One retained version in the synthetic baseline is an observation, not a retention guarantee.
+**Versions and cleanup.** Deleting a row removes it from the current logical view. Older versions, fragments and index files can still contain its data. `finalize_ingest` attempts cleanup on the spans table; the spans table also gets an optimization attempt every 200 span writes. `_optimize_table` requests zero-age cleanup with `delete_unverified=True`, retries without that option, then tries compaction alone. It suppresses errors at every step. Even a successful ingest does not guarantee physical removal. `rebuild()` stages a new span generation and clears SQLite document and needle rows, not a secure erase. The previous generation stays until the cleanup grace expires. One retained version in the synthetic baseline is an observation, not a retention guarantee.
 
 ### Spans table (`spans`)
 
@@ -62,7 +64,7 @@ Direct `LanceStore(path, collection)` still opens the legacy four-table layout u
 - **Sensitivity:** Content.
 - **Retention:** until the source changes, is removed or the index is rebuilt.
 - **Document removal:** `delete_source` deletes the current rows. Old copies may persist as described above.
-- **FTS index:** inverted index of chunk text inside the table directory. Rebuilt with `replace=True` at every finalize. `lexical_search` builds it lazily at query time if missing (`_ensure_fts`); that query-time version is not compacted until the next ingest.
+- **FTS index:** inverted index of chunk text inside the table directory. Rebuilt with `replace=True` at every finalize. Readers never build FTS or scalar indexes. If FTS is missing, `lexical_search` warns and returns no lexical hits.
 
 ### `state.db` documents and stamp
 
@@ -92,7 +94,7 @@ All four tables are opened by `LanceStore` in `src/grain/store/`. Permissions ar
 - **Sensitivity:** Content.
 - **Retention:** until the source changes, is removed or the index is rebuilt.
 - **Document removal:** `delete_source` deletes the current rows. Old copies may persist as described above.
-- **FTS index:** inverted index of chunk text inside the table directory. Rebuilt with `replace=True` at every finalize. `lexical_search` builds it lazily at query time if missing (`_ensure_fts`); that query-time version is not compacted until the next ingest.
+- **FTS index:** inverted index of chunk text inside the table directory. Rebuilt with `replace=True` at every finalize. Readers never build FTS at query time. If FTS is missing, `lexical_search` warns and returns no lexical hits.
 
 ### `corpus__files` manifest
 
@@ -122,8 +124,8 @@ All four tables are opened by `LanceStore` in `src/grain/store/`. Permissions ar
 - **Location:** `corpora/<id>/parse_cache/<doc_sha256>-<reader_id>-<parse_cfg_hash>.json`, written atomically by `write_active_sidecar`. `documents.parse_cache_key` records the file stem. The parse config hash includes the reader config hash and, when set, that source's page prefers.
 - **Contents:** `"schema_version": 1` and the Mill document: source path, reader, every item's text, headings, locator, bbox and provenance. Review preference, tags and notes stay in `state.db`.
 - **Sensitivity:** Content. **Permissions:** `0600`.
-- **Retention:** content-addressed, so a rename with the same bytes reuses the cache. Rewritten on re-index; removed by `rebuild()` and by the orphan sweep at the end of every full ingest.
-- **Document removal:** `delete_sidecars_for_source` and `rebuild()` touch only the bound corpus. A content-addressed cache file stays while another `ok` or `duplicate` document row in that corpus still uses the same hash, including after `skip_index` of a duplicate. Otherwise it is deleted while the file is still present, or by the orphan sweep after the last copy of that hash leaves the root. A rename keeps the cache because the hash is unchanged. Lookup uses `documents.parse_cache_key` only when that key still matches the current sha256, reader id, and parse config hash, then sha256 plus reader id plus the current parse config hash.
+- **Retention:** content-addressed, so a rename with the same bytes reuses the cache on incremental ingest. A rebuild re-reads sources and does not load `parse_cache`. Rewritten on re-index. A failed rebuild leaves the live cache in place. After a successful full ingest, the writer lock still held, the orphan sweep removes hashes absent from the scanned root, and a rebuild also drops parse-cache files whose stem is not a current `documents.parse_cache_key`.
+- **Document removal:** `delete_sidecars_for_source` touches only the bound corpus. During an uncommitted rebuild, delete and failed-read paths leave the live cache. A content-addressed cache file stays while another `ok` or `duplicate` document row in that corpus still uses the same hash, including after `skip_index` of a duplicate. Otherwise it is deleted while the file is still present, or by the orphan sweep after the last copy of that hash leaves the root. A rename keeps the cache because the hash is unchanged. Lookup uses `documents.parse_cache_key` only when that key still matches the current sha256, reader id, and parse config hash, then sha256 plus reader id plus the current parse config hash.
 - **Schema:** an unsupported `schema_version` fails closed.
 
 ### Compare cache
@@ -131,7 +133,7 @@ All four tables are opened by `LanceStore` in `src/grain/store/`. Permissions ar
 - **Location:** `corpora/<id>/compare_cache/<doc_sha256>-<reader_id>-<reader_cfg_hash>.json`, written by `compare_readers` (CLI `compare-readers`, GUI Compare, rebuild bakeoff).
 - **Contents:** as parse cache, plus source sha256, mtime, size and reader config hash.
 - **Sensitivity:** Content. **Permissions:** `0600`.
-- **Retention:** reused while current; wiped by `rebuild()` and regenerated by the bakeoff.
+- **Retention:** reused while current. A failed rebuild leaves the live cache in place. The orphan sweep at the end of a successful full ingest removes hashes absent from the scanned root. The bakeoff regenerates compare files as needed.
 - **Document removal:** deleted with the parse cache for that document hash.
 
 ### Atomic-write temps (`.<stem>.*.tmp`)

@@ -180,45 +180,50 @@ def load_overrides(path: Path | Settings | None = None) -> NeedleOverrides:
     return _overrides_from_yaml(Path(path))
 
 
+def write_overrides_rows(con, overrides: NeedleOverrides) -> None:
+    """Replace `needle_overrides` on an open connection. Caller owns the transaction."""
+    con.execute("DELETE FROM needle_overrides")
+    alias_rows: dict[str, tuple[str, str]] = {}
+    for item in overrides.include:
+        raw = str(item.get("raw") or item.get("key") or "").strip()
+        key = normalize_needle(str(item.get("key") or raw))
+        if not key:
+            continue
+        con.execute(
+            "INSERT OR REPLACE INTO needle_overrides (kind, key, raw, alias_of) "
+            "VALUES ('include', ?, ?, '')",
+            (key, raw or key),
+        )
+        for alias in item.get("aliases") or []:
+            alias_key = normalize_needle(str(alias))
+            if alias_key:
+                alias_rows[alias_key] = (str(alias), key)
+    for key in sorted(overrides.exclude):
+        norm = normalize_needle(key)
+        if norm:
+            con.execute(
+                "INSERT OR REPLACE INTO needle_overrides (kind, key, raw, alias_of) "
+                "VALUES ('exclude', ?, ?, '')",
+                (norm, key),
+            )
+    for alias, canonical in overrides.aliases.items():
+        alias_key = normalize_needle(alias)
+        canon = normalize_needle(canonical)
+        if alias_key and canon:
+            alias_rows[alias_key] = (alias, canon)
+    for alias_key, (raw, canon) in alias_rows.items():
+        con.execute(
+            "INSERT OR REPLACE INTO needle_overrides (kind, key, raw, alias_of) "
+            "VALUES ('alias', ?, ?, ?)",
+            (alias_key, raw, canon),
+        )
+
+
 def save_overrides_state(settings: Settings, overrides: NeedleOverrides) -> Path:
     with open_corpus_state(settings, write=True) as con:
         con.execute("BEGIN IMMEDIATE")
         try:
-            con.execute("DELETE FROM needle_overrides")
-            alias_rows: dict[str, tuple[str, str]] = {}
-            for item in overrides.include:
-                raw = str(item.get("raw") or item.get("key") or "").strip()
-                key = normalize_needle(str(item.get("key") or raw))
-                if not key:
-                    continue
-                con.execute(
-                    "INSERT OR REPLACE INTO needle_overrides (kind, key, raw, alias_of) "
-                    "VALUES ('include', ?, ?, '')",
-                    (key, raw or key),
-                )
-                for alias in item.get("aliases") or []:
-                    alias_key = normalize_needle(str(alias))
-                    if alias_key:
-                        alias_rows[alias_key] = (str(alias), key)
-            for key in sorted(overrides.exclude):
-                norm = normalize_needle(key)
-                if norm:
-                    con.execute(
-                        "INSERT OR REPLACE INTO needle_overrides (kind, key, raw, alias_of) "
-                        "VALUES ('exclude', ?, ?, '')",
-                        (norm, key),
-                    )
-            for alias, canonical in overrides.aliases.items():
-                alias_key = normalize_needle(alias)
-                canon = normalize_needle(canonical)
-                if alias_key and canon:
-                    alias_rows[alias_key] = (alias, canon)
-            for alias_key, (raw, canon) in alias_rows.items():
-                con.execute(
-                    "INSERT OR REPLACE INTO needle_overrides (kind, key, raw, alias_of) "
-                    "VALUES ('alias', ?, ?, ?)",
-                    (alias_key, raw, canon),
-                )
+            write_overrides_rows(con, overrides)
             con.execute("COMMIT")
         except Exception:
             con.execute("ROLLBACK")
@@ -583,55 +588,67 @@ def apply_needles(
         getattr(settings, "language_packs", ("en",)),
         getattr(settings, "context_packs", ("base",)),
     )
-    policy = load_needle_policy(
-        settings, overrides=overrides, discovered=discovered
-    )
-    if overrides is not None:
-        save_overrides_state(settings, overrides)
 
-    store.clear_needles()
+    def collect(active_policy) -> tuple[list[Needle], int]:
+        collected: list[Needle] = []
+        span_count = 0
+        total_spans = max(store.count(), 1)
+        from mill.progress import notify
 
-    batch: list[Needle] = []
-    written = 0
-    span_count = 0
-    total_spans = max(store.count(), 1)
-    from mill.progress import notify
-
-    for row in store.iter_spans():
-        span_count += 1
-        if span_count == 1 or span_count == total_spans or span_count % 50 == 0:
-            notify(
-                on_status,
-                on_progress,
-                current=span_count,
-                total=total_spans,
-                message=f"Applying needles {span_count} of {total_spans}",
-                stage="Needles apply",
+        for row in store.iter_spans():
+            span_count += 1
+            if span_count == 1 or span_count == total_spans or span_count % 50 == 0:
+                notify(
+                    on_status,
+                    on_progress,
+                    current=span_count,
+                    total=total_spans,
+                    message=f"Applying needles {span_count} of {total_spans}",
+                    stage="Needles apply",
+                )
+            role = str(row.get("role") or "body")
+            if role in _SKIP_ROLES:
+                continue
+            text = str(row.get("text") or "")
+            if not text.strip():
+                continue
+            collected.extend(
+                needles_for_span(
+                    text,
+                    span_id=str(row.get("id") or ""),
+                    source=str(row.get("source") or ""),
+                    policy=active_policy,
+                )
             )
-        role = str(row.get("role") or "body")
-        if role in _SKIP_ROLES:
-            continue
-        text = str(row.get("text") or "")
-        if not text.strip():
-            continue
-        batch.extend(
-            needles_for_span(
-                text,
-                span_id=str(row.get("id") or ""),
-                source=str(row.get("source") or ""),
-                policy=policy,
+        return collected, span_count
+
+    hold = getattr(type(store), "hold_writer_lock", None)
+    replace = getattr(type(store), "replace_needles", None)
+    if callable(hold) and callable(replace):
+        with store.hold_writer_lock():
+            policy = load_needle_policy(
+                settings, overrides=overrides, discovered=discovered
             )
+            collected, span_count = collect(policy)
+            written = int(
+                store.replace_needles(
+                    collected,
+                    sorted(policy.phrase_keys),
+                    overrides=overrides,
+                )
+                or 0
+            )
+    else:
+        policy = load_needle_policy(
+            settings, overrides=overrides, discovered=discovered
         )
-        if len(batch) >= 500:
-            written += store.upsert_needles(batch)
-            batch = []
-
-    if batch:
-        written += store.upsert_needles(batch)
-
-    store.commit_needles()
-
-    save_applied_phrases(settings, sorted(policy.phrase_keys))
+        if overrides is not None:
+            save_overrides_state(settings, overrides)
+        collected, span_count = collect(policy)
+        store.clear_needles()
+        written = store.upsert_needles(collected) if collected else 0
+        store.commit_needles()
+        save_applied_phrases(settings, sorted(policy.phrase_keys))
     return {
         "spans": span_count,
         "needles_written": written,
