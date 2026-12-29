@@ -117,13 +117,99 @@ def corpus_runs_dir(lance_dir: Path, corpus_id: str) -> Path:
     return corpus_dir(lance_dir, corpus_id) / "runs"
 
 
+PRIVATE_FILE_MODE = 0o600
+PRIVATE_DIR_MODE = 0o700
+PRIVATE_UMASK = 0o077
+
+
+def apply_private_umask() -> None:
+    os.umask(PRIVATE_UMASK)
+
+
 def ensure_corpus_dir(path: Path, *, mode: int = 0o700) -> Path:
     path.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path, mode)
-    except OSError:
-        pass
+    os.chmod(path, mode)
     return path
+
+
+def chmod_owner_only(path: Path) -> None:
+    """Set owner-only mode on a regular file or directory. Skip missing paths."""
+    if path.is_symlink() or not path.exists():
+        return
+    mode = PRIVATE_DIR_MODE if path.is_dir() else PRIVATE_FILE_MODE
+    os.chmod(path, mode)
+
+
+def chmod_private_tree(root: Path) -> None:
+    """Apply owner-only modes to `root` and descendants. Skip symlinks."""
+    for path in iter_private_paths(root):
+        chmod_owner_only(path)
+
+
+def _mode_bits(path: Path) -> int:
+    return path.stat().st_mode & 0o777
+
+
+def iter_private_paths(root: Path) -> Iterator[Path]:
+    """Yield `root` and its descendants without following symlinks."""
+    if root.is_symlink() or not root.exists():
+        return
+    yield root
+    if not root.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        kept: list[str] = []
+        for name in dirnames:
+            child = base / name
+            if child.is_symlink():
+                continue
+            kept.append(name)
+            yield child
+        dirnames[:] = kept
+        for name in filenames:
+            child = base / name
+            if child.is_symlink():
+                continue
+            yield child
+
+
+def permission_issues(paths: Iterable[Path]) -> list[tuple[Path, int, int]]:
+    """Return `(path, actual, expected)` for modes that are not owner-only."""
+    issues: list[tuple[Path, int, int]] = []
+    seen: set[Path] = set()
+    for path in paths:
+        key = Path(path)
+        if key in seen or key.is_symlink() or not key.exists():
+            continue
+        seen.add(key)
+        actual = _mode_bits(key)
+        expected = PRIVATE_DIR_MODE if key.is_dir() else PRIVATE_FILE_MODE
+        if actual & 0o077:
+            issues.append((key, actual, expected))
+    return issues
+
+
+def check_private_permissions(
+    settings: Settings,
+    *,
+    dotenv_path: Path | None = None,
+    fix: bool = False,
+) -> list[tuple[Path, int, int]]:
+    """Report corpus-state, export, and `.env` modes. Repair only when `fix`."""
+    targets: list[Path] = []
+    lance = Path(settings.lance_dir)
+    if lance.exists() and not lance.is_symlink():
+        targets.extend(iter_private_paths(lance))
+    env_path = Path(dotenv_path) if dotenv_path is not None else None
+    if env_path is not None and env_path.exists() and not env_path.is_symlink():
+        targets.append(env_path)
+    issues = permission_issues(targets)
+    if not fix:
+        return issues
+    for path, _actual, _expected in issues:
+        chmod_owner_only(path)
+    return permission_issues(targets)
 
 
 def bound_corpus_id(settings: Settings) -> str | None:
@@ -141,6 +227,22 @@ def ensure_corpus(settings: Settings) -> str:
         return existing
     _root_available(settings.raw_docs_dir)
     return init_corpus(settings)
+
+
+def bound_corpus_roots(settings: Settings) -> dict[str, Path]:
+    """Return bound `corpus_roots` when a corpus exists, else configured roots."""
+    lance_dir = getattr(settings, "lance_dir", None)
+    if lance_dir is None:
+        return configured_roots(settings)
+    try:
+        corpus_id = resolve_corpus_id(settings)
+    except (CorpusError, AttributeError, TypeError, OSError):
+        return configured_roots(settings)
+    con = open_state_db_existing(state_db_path(Path(lance_dir), corpus_id))
+    try:
+        return _read_roots(con)
+    finally:
+        con.close()
 
 
 @contextmanager
@@ -619,6 +721,8 @@ def init_corpus(settings: Settings, *, rebuild: bool = False) -> str:
     target = corpus_dir(lance_dir, corpus_id)
     if target.exists():
         raise CorpusError("corpus id is already present")
+    ensure_corpus_dir(Path(lance_dir))
+    ensure_corpus_dir(parent)
     target.mkdir(parents=True, exist_ok=False)
     try:
         os.chmod(target, 0o700)
@@ -651,7 +755,7 @@ def init_corpus(settings: Settings, *, rebuild: bool = False) -> str:
             raise
         finally:
             con.close()
-        spans_lance_dir(lance_dir, corpus_id).mkdir(parents=True, exist_ok=True)
+        ensure_corpus_dir(spans_lance_dir(lance_dir, corpus_id))
         collections = dict(registry["collections"]) if registry is not None else {}
         collections[collection] = corpus_id
         _atomic_write_json(
@@ -816,6 +920,7 @@ class CorpusStore:
                     staged = Path(tmp) / "lance"
                     if rebuild:
                         staged.mkdir()
+                        os.chmod(staged, 0o700)
                     else:
                         if not live.is_dir() or live.is_symlink():
                             raise CorpusError("span table is missing")
@@ -826,6 +931,7 @@ class CorpusStore:
                     yield
                     self.finalize_ingest()
                     self._db = self._table = None
+                    chmod_private_tree(staged)
                     live.rename(previous)
                     try:
                         _sync_path(live.parent)

@@ -11,10 +11,12 @@ Tabs:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import queue
 import re
 import shutil
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -23,6 +25,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from app.lifecycle import open_mill
 from app.open_doc import open_corpus_doc
+from grain.hygiene import is_hidden_or_lockfile, resolve_under_root
 from grain.ingest import corpus_coverage_for, format_coverage
 from grain.packs import available_contexts, available_languages
 from grain.readers import (
@@ -31,6 +34,7 @@ from grain.readers import (
     list_readers,
     reader_state,
 )
+from grain.store.corpus import apply_private_umask
 from mill.config import (
     CONFIG_SPECS,
     GUI_SECTIONS,
@@ -73,67 +77,263 @@ def _parse_drop_paths(data: str) -> list[Path]:
     return out
 
 
-def _supported_files_under(path: Path) -> list[Path]:
+def _lexists(path: Path) -> bool:
+    return os.path.lexists(path)
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _copy_regular_file(src: Path, dest: Path) -> str:
+    """Copy `src` to `dest` and return the SHA-256 of the bytes written."""
+    if src.is_symlink() or not src.is_file():
+        raise OSError("import source is not a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(src, flags)
+    digest = hashlib.sha256()
+    try:
+        with os.fdopen(fd, "rb") as inf, dest.open("wb") as out:
+            while True:
+                chunk = inf.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+    except Exception:
+        try:
+            dest.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    shutil.copystat(src, dest, follow_symlinks=False)
+    return digest.hexdigest()
+
+
+def _hidden_name(path: Path) -> bool:
+    name = path.name
+    if name.startswith("~$") or name.startswith("."):
+        return True
+    return name in {".DS_Store", "Thumbs.db", "desktop.ini"}
+
+
+def _is_importable_file(path: Path, *, root: Path | None = None) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        return False
+    if root is None:
+        return not _hidden_name(path)
+    return not is_hidden_or_lockfile(path, root=root)
+
+
+def _supported_files_under(path: Path, *, corpus_root: Path | None = None) -> list[Path]:
+    if path.is_symlink():
+        return []
     if path.is_file():
-        return [path] if path.suffix.lower() in SUPPORTED_EXTENSIONS else []
+        return [path] if _is_importable_file(path, root=corpus_root) else []
     if not path.is_dir():
         return []
     found: list[Path] = []
-    for child in path.rglob("*"):
-        if child.is_file() and child.suffix.lower() in SUPPORTED_EXTENSIONS:
-            found.append(child)
+    walk_root = corpus_root if corpus_root is not None else path
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        base = Path(dirpath)
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if not name.startswith(".") and not (base / name).is_symlink()
+        ]
+        for name in filenames:
+            child = base / name
+            if resolve_under_root(child, walk_root) is None:
+                continue
+            if corpus_root is not None and resolve_under_root(child, corpus_root) is None:
+                continue
+            if _is_importable_file(child, root=walk_root):
+                found.append(child)
     return sorted(found)
 
 
 def _unique_dest(root: Path, name: str) -> Path:
     dest = root / name
-    if not dest.exists():
+    if not _lexists(dest):
         return dest
     n = 2
     while True:
         candidate = root / f"{name}-{n}"
-        if not candidate.exists():
+        if not _lexists(candidate):
             return candidate
         n += 1
 
 
-def import_paths_into_corpus(raw_docs_dir: Path, sources: list[Path]) -> list[Path]:
-    """Copy dropped files/folders into `raw_docs_dir`; return new file paths.
+def _unique_file_dest(dest_dir: Path, name: str) -> Path:
+    dest = dest_dir / name
+    if not _lexists(dest):
+        return dest
+    stem = Path(name).stem
+    suffix = Path(name).suffix
+    n = 2
+    while True:
+        candidate = dest_dir / f"{stem}-{n}{suffix}"
+        if not _lexists(candidate):
+            return candidate
+        n += 1
 
-    Paths already under the corpus root are returned as-is (no copy).
+
+def _reject_symlink_parents(dest: Path, root: Path) -> None:
+    current = dest.parent
+    root_resolved = root.resolve()
+    while True:
+        if current.is_symlink():
+            raise ValueError("import destination parent is a symlink")
+        try:
+            if current.resolve() == root_resolved:
+                return
+        except OSError as exc:
+            raise ValueError("import destination is unavailable") from exc
+        if current == current.parent:
+            raise ValueError("import destination is outside the corpus")
+        current = current.parent
+
+
+def _contained_dest(dest: Path, root: Path) -> Path:
+    _reject_symlink_parents(dest, root)
+    if dest.is_symlink():
+        raise ValueError("import destination is a symlink")
+    resolved = resolve_under_root(dest, root)
+    if resolved is None:
+        raise ValueError("import destination is outside the corpus")
+    return dest
+
+
+def _ensure_contained_dir(path: Path, root: Path) -> Path:
+    if path.is_symlink():
+        raise ValueError("import destination parent is a symlink")
+    if _lexists(path) and not path.is_dir():
+        raise ValueError("import destination parent is not a directory")
+    if not path.exists():
+        _reject_symlink_parents(path, root)
+        path.mkdir(parents=True, exist_ok=False)
+    return _contained_dest(path, root)
+
+
+def _lexical_under(path: Path, root: Path) -> bool:
+    try:
+        Path(os.path.abspath(path)).relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _publish_staged(staged: Path, dest: Path) -> None:
+    os.link(staged, dest)
+    staged.unlink()
+
+
+def _under_root(path: Path, root: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(root)
+    except (OSError, ValueError):
+        return False
+
+
+def import_paths_into_corpus(raw_docs_dir: Path, sources: list[Path]) -> list[Path]:
+    """Copy dropped files/folders into `raw_docs_dir`; return corpus file paths.
+
+    Paths already under the corpus root are returned as-is (no copy). Hidden
+    files, lockfiles, symlinks and unsupported types are skipped. Copies land
+    in a staging directory, reuse a matching hash from this drop or the dest
+    path, and publish without overwriting a different file.
     """
-    root = raw_docs_dir.resolve()
+    root = raw_docs_dir.expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
+    hashes: dict[str, Path] = {}
     imported: list[Path] = []
+    pending: list[tuple[Path, Path]] = []
 
     for src in sources:
-        src = src.expanduser().resolve()
-        if not src.exists():
+        src = src.expanduser()
+        if src.is_symlink() or not src.exists():
             continue
-        try:
-            under = src.is_relative_to(root)
-        except AttributeError:  # pragma: no cover
-            under = str(src).startswith(str(root) + os.sep) or src == root
-        if under:
-            imported.extend(_supported_files_under(src))
+        if _lexical_under(src, root):
+            if not _under_root(src, root):
+                continue
+            imported.extend(path.resolve() for path in _supported_files_under(src, corpus_root=root))
             continue
         if src.is_dir():
-            dest = _unique_dest(root, src.name)
-            shutil.copytree(src, dest)
-            imported.extend(_supported_files_under(dest))
-        elif src.is_file() and src.suffix.lower() in SUPPORTED_EXTENSIONS:
-            dest_dir = root / "_dropped"
-            dest_dir.mkdir(parents=True, exist_ok=True)
+            if _hidden_name(src):
+                continue
+            dest_root = _contained_dest(_unique_dest(root, src.name), root)
+            for child in _supported_files_under(src, corpus_root=None):
+                rel = child.relative_to(src)
+                if _lexical_under(child, root):
+                    continue
+                pending.append((child, dest_root / rel))
+        elif _is_importable_file(src):
+            dest_dir = _ensure_contained_dir(root / "_dropped", root)
             dest = dest_dir / src.name
-            if dest.exists():
-                stem, suf = src.stem, src.suffix
-                n = 2
-                while dest.exists():
-                    dest = dest_dir / f"{stem}-{n}{suf}"
-                    n += 1
-            shutil.copy2(src, dest)
-            imported.append(dest)
-    # Dedupe while preserving order
+            if dest.is_symlink():
+                dest = _unique_file_dest(dest_dir, src.name)
+            dest = _contained_dest(dest, root)
+            pending.append((src, dest))
+
+    if pending:
+        staging = Path(tempfile.mkdtemp(prefix=".import-", dir=root))
+        published: list[Path] = []
+        try:
+            os.chmod(staging, 0o700)
+            staged_files: list[tuple[Path, Path, str]] = []
+            for index, (src, dest) in enumerate(pending):
+                staged = staging / f"{index}-{src.name}"
+                digest = _copy_regular_file(src, staged)
+                if digest in hashes:
+                    staged.unlink()
+                    continue
+                hashes[digest] = staged
+                staged_files.append((staged, dest, digest))
+            for staged, dest, digest in staged_files:
+                publish = dest
+                if _lexists(publish):
+                    if (
+                        publish.is_file()
+                        and not publish.is_symlink()
+                        and _file_sha256(publish) == digest
+                    ):
+                        hashes[digest] = publish.resolve()
+                        imported.append(publish.resolve())
+                        continue
+                    publish = _unique_file_dest(publish.parent, publish.name)
+                _ensure_contained_dir(publish.parent, root)
+                _contained_dest(publish, root)
+                try:
+                    _publish_staged(staged, publish)
+                except FileExistsError:
+                    publish = _contained_dest(
+                        _unique_file_dest(publish.parent, publish.name), root
+                    )
+                    _publish_staged(staged, publish)
+                resolved = publish.resolve()
+                hashes[digest] = resolved
+                imported.append(resolved)
+                published.append(resolved)
+        except Exception:
+            for path in published:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            raise
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
     seen: set[Path] = set()
     out: list[Path] = []
     for path in imported:
@@ -146,6 +346,7 @@ def import_paths_into_corpus(raw_docs_dir: Path, sources: list[Path]) -> list[Pa
 
 
 def main() -> None:
+    apply_private_umask()
     root: tk.Tk
     if _HAS_DND and TkinterDnD is not None:
         root = TkinterDnD.Tk()
@@ -983,7 +1184,7 @@ def main() -> None:
             return
         try:
             imported = import_paths_into_corpus(mill.settings.raw_docs_dir, sources)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             messagebox.showerror("Import failed", str(exc), parent=root)
             return
         if not imported:

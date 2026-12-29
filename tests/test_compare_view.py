@@ -151,5 +151,33 @@ class CompareReviewQueueTests(unittest.TestCase):
         self.assertEqual(self.pane._scope_var.get(), "No row selected.")
 
 
+class ComparePreviewPathTests(unittest.TestCase):
+    def test_preview_resolves_source_key_inside_corpus(self) -> None:
+        from app.compare_view import preview_corpus_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _temp_settings(Path(tmp))
+            pdf = settings.raw_docs_dir / "alpha.pdf"
+            synthetic_pdf(pdf)
+            self.assertEqual(
+                preview_corpus_path("default:alpha.pdf", settings),
+                pdf.resolve(),
+            )
+            self.assertEqual(
+                preview_corpus_path(str(pdf), settings),
+                pdf.resolve(),
+            )
+
+    def test_preview_rejects_path_outside_corpus(self) -> None:
+        from app.compare_view import preview_corpus_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _temp_settings(Path(tmp))
+            outside = Path(tmp) / "secret.pdf"
+            synthetic_pdf(outside)
+            with self.assertRaises(FileNotFoundError):
+                preview_corpus_path(str(outside), settings)
+
+
 if __name__ == "__main__":
     unittest.main()

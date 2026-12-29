@@ -35,6 +35,7 @@ from grain.store.corpus import (
     bound_corpus_id,
     compare_cache_dir,
     ensure_corpus_dir,
+    chmod_owner_only,
     reports_dir,
     resolve_corpus_id,
 )
@@ -1163,6 +1164,7 @@ def _compare_readers(
     with out.open("w", encoding="utf-8") as fh:
         for row in rows:
             fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+    chmod_owner_only(out)
 
     if llm:
         from grain.readers.shortlist import shortlist_readers, stamp_compare_report

@@ -11,6 +11,11 @@ data/runs/
 .idea/
 .vscode/
 
-# Seed PDFs are re-fetched via scripts/fetch_seed_docs.py
-data/raw/**/*.pdf
-data/raw/**/*.docx
+# Corpus documents stay local. Keep only the seed placeholders.
+data/raw/**
+!data/raw/custom/
+!data/raw/custom/README.md
+!data/raw/niosh/
+!data/raw/niosh/.gitkeep
+!data/raw/osha/
+!data/raw/osha/.gitkeep

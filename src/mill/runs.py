@@ -6,6 +6,7 @@ Mill writes Run records. Proof grades them later. No API keys, no full settings.
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -67,9 +68,11 @@ def append_run(
             raise RuntimeError("query logs require a bound corpus")
         directory = corpus_runs_directory(settings)
     directory.mkdir(parents=True, exist_ok=True)
+    os.chmod(directory, 0o700)
     day = datetime.now(timezone.utc).strftime("%Y%m%d")
     path = directory / f"{day}.jsonl"
     line = json.dumps(record, ensure_ascii=False, default=str)
     with path.open("a", encoding="utf-8") as fh:
         fh.write(line + "\n")
+    os.chmod(path, 0o600)
     return path

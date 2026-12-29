@@ -314,6 +314,7 @@ def connect_sqlite(
         os.chmod(target, 0o600)
         _chmod_sidecars(target)
         _enable_wal(con)
+        _chmod_sidecars(target)
     except Exception:
         con.close()
         raise
@@ -422,6 +423,8 @@ def open_state_db_existing(
             raise SchemaError(f"journal_mode is {mode!r}, expected 'wal'")
         con.execute("PRAGMA synchronous=FULL")
         con.execute("PRAGMA foreign_keys=ON")
+        os.chmod(target, 0o600)
+        _chmod_sidecars(target)
     except Exception:
         con.close()
         raise

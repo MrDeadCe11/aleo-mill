@@ -12,6 +12,7 @@
   aleo-mill compare-readers [--readers IDS] [--timeout SEC] [--from-sidecars] [--rebuild] [--llm]
   aleo-mill review status|list|shortlist|set|clear|import|export
   aleo-mill models install|verify|list|prune|export|import
+  aleo-mill maintenance check-perms [--fix]
   aleo-mill gui
 """
 
@@ -29,6 +30,7 @@ from app.open_doc import document_uri, osc8_link
 from grain.ingest import corpus_coverage_for, format_coverage
 from grain.retrieve import format_context, passage_label
 from grain.spans import hits_to_span_refs, to_span, to_span_ref
+from grain.store.corpus import apply_private_umask, check_private_permissions, chmod_owner_only
 from mill.config import (
     CONFIG_SPECS,
     default_dotenv_path,
@@ -51,6 +53,11 @@ app = typer.Typer(
     no_args_is_help=True,
     help="Aleo Mill — local grain-to-flour corpus digester",
 )
+
+
+@app.callback()
+def _cli_entry() -> None:
+    apply_private_umask()
 
 
 def _status_err(text: str) -> None:
@@ -866,6 +873,7 @@ def review_export_cmd(
 
     settings = load_settings()
     out = save_review(load_review(settings), path)
+    chmod_owner_only(Path(out))
     typer.echo(f"Exported review -> {out}")
 
 
@@ -893,6 +901,7 @@ def needles_export_cmd(
 
     settings = load_settings()
     out = save_overrides_yaml(load_overrides(settings), path)
+    chmod_owner_only(Path(out))
     typer.echo(f"Exported overrides -> {out}")
 
 
@@ -1204,6 +1213,38 @@ def models_import_cmd(
         if c.notice:
             typer.echo(c.notice)
         typer.echo(f"{c.name}: {'already installed' if reused else 'installed'} {path}")
+
+
+maintenance_app = typer.Typer(
+    add_completion=False,
+    no_args_is_help=True,
+    help="Inspect or repair owner-only modes on Mill files.",
+)
+app.add_typer(maintenance_app, name="maintenance")
+
+
+@maintenance_app.command("check-perms")
+def maintenance_check_perms(
+    fix: bool = typer.Option(False, "--fix", help="Repair reported modes."),
+) -> None:
+    """Report owner-only modes. `--fix` repairs them."""
+    settings = load_settings()
+    issues = check_private_permissions(
+        settings, dotenv_path=default_dotenv_path(), fix=False
+    )
+    if not issues:
+        typer.echo("permissions: ok")
+        return
+    for path, actual, expected in issues:
+        typer.echo(f"{oct(actual)} {path} expected {oct(expected)}")
+    if not fix:
+        raise typer.Exit(code=1)
+    remaining = check_private_permissions(
+        settings, dotenv_path=default_dotenv_path(), fix=True
+    )
+    typer.echo(f"repaired: {len(issues) - len(remaining)}")
+    if remaining:
+        raise typer.Exit(code=1)
 
 
 @app.command("gui")

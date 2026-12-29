@@ -14,7 +14,7 @@ Every file Mill or a library it calls can leave on disk: where it lives, what it
 
 ## Facts that apply everywhere
 
-- **Permissions:** product code never calls `chmod` or `umask`. Files written by `atomic_write_text` (`src/grain/structure.py`) are `0600` because `mkstemp` creates them that way. Everything else follows the process umask, typically `0644` files and `0755` directories.
+- **Permissions:** CLI and GUI set `umask 077` at entry. Corpus directories are `0700`. SQLite opens, Lance publication, compare reports, run logs, exports, parse-cache temps, and `.env` writes set owner-only modes (`0600` files, `0700` dirs). `aleo-mill maintenance check-perms` reports paths with group or other bits; `--fix` sets `0600`/`0700`. Raw documents keep their source modes.
 - **Encryption:** none in Mill. Full-disk encryption is a deployment requirement.
 - **Only a full ingest reconciles missing documents.** `Ingestor.run` without `paths` checks for deleted sources. Targeted ingest, including GUI import, can replace or remove indexed content for selected sources but does not reconcile other missing files.
 - **Archive clear:** no run-log archive, export or clear exists yet. Phase 4 adds it. "Archive clear" below states what the planned clear must touch; today no code path clears anything.
@@ -183,16 +183,16 @@ Curation lives in the bound corpus `state.db`. Sibling-root YAML and tracked `co
 
 ### `.env`
 
-- **Location:** `ROOT/.env`, rewritten non-atomically by `save_env_values` (CLI `config set`, `config reset`, GUI save).
+- **Location:** `ROOT/.env`, rewritten by `save_env_values` via a `0600` temp file and `os.replace` (CLI `config set`, `config reset`, GUI save).
 - **Contents:** `KEY=VALUE` settings. The GUI writes every visible field from the loaded settings, so shell overrides get persisted; it excludes `OPENAI_API_KEY`. CLI `config set OPENAI_API_KEY=…` writes the key.
 - **Loading:** read on every `load_settings` call without exporting to the process environment. Shell variables win over the file. Reader knobs (`READERS`, `PDF_READER_FALLBACK`, `ALLOW_EXTERNAL_CALLS`, `DOCLING_ARTIFACTS_PATH`, `UNSTRUCTURED_*`, `MINERU_*`) use the same lookup. CLI `config set`/`config reset` write only the file. GUI save keeps a shell-set key in a session override instead of writing the process environment.
 - **Sensitivity:** Secret when a key is set; otherwise settings and local paths.
-- **Permissions:** umask default for a new file. A crash mid-write can truncate it.
+- **Permissions:** `0600` after `save_env_values`. A crash leaves the previous file in place.
 - **LLM endpoint:** `OPENAI_BASE_URL` must be `http`/`https` without `user:pass@`. Its host must be `localhost` or a loopback IP unless `LLM_ALLOW_REMOTE=true`, with no DNS lookup. Probes and the chat client ignore proxy and netrc environment variables and do not follow redirects. `OPENAI_API_KEY` goes only to the configured URL. A port found by discovery, or an unsaved URL in GUI **Test LLM**, is probed without it. **Test LLM** applies the form's `LLM_ALLOW_REMOTE` checkbox. Changing the URL, key, model or `LLM_ALLOW_REMOTE` drops the cached chat client.
 
 ### Raw documents and GUI imports
 
-- **Location:** `RAW_DOCS_DIR`. GUI import copies folders to `RAW_DOCS_DIR/<name>` (`copytree`, including unsupported and hidden files) and single files to `RAW_DOCS_DIR/_dropped/`. `scripts/fetch_seed_docs.py` downloads public OSHA/NIOSH PDFs to `data/raw/{osha,niosh}/`.
+- **Location:** `RAW_DOCS_DIR`. GUI import copies supported files one by one into a hidden staging directory, hashes each file while copying, skips hidden files, lockfiles, symlinks and unsupported types, reuses a matching hash from the same drop or the destination path, and publishes without overwriting a different file. Folders land under `RAW_DOCS_DIR/<name>/` and single files under `RAW_DOCS_DIR/_dropped/`. Destination parents that are symlinks are rejected. `scripts/fetch_seed_docs.py` downloads public OSHA/NIOSH PDFs to `data/raw/{osha,niosh}/`.
 - **Sensitivity:** Content. **Permissions:** source modes are preserved.
 - **Retention:** permanent; Mill never deletes raw documents. Removal is manual and reconciled by the next full ingest.
 

@@ -44,6 +44,11 @@ def _settings(tmp: Path) -> Settings:
 class CliTests(unittest.TestCase):
     def setUp(self) -> None:
         self.runner = CliRunner()
+        self._umask = os.umask(0o022)
+        os.umask(self._umask)
+
+    def tearDown(self) -> None:
+        os.umask(self._umask)
 
     def test_doctor_llm_free_by_default(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -624,6 +629,79 @@ class CliTests(unittest.TestCase):
             exported_overrides = load_overrides(needles_out)
             self.assertEqual(exported_overrides.include[0]["key"], "loto")
             self.assertIn("lock-out", exported_overrides.include[0]["aliases"])
+            self.assertEqual(review_out.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(needles_out.stat().st_mode & 0o777, 0o600)
+
+    def test_cli_sets_private_umask(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            with patch("app.cli.load_settings", return_value=settings):
+                result = self.runner.invoke(app, ["readers"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        current = os.umask(self._umask)
+        os.umask(current)
+        self.assertEqual(current, 0o077)
+
+    def test_check_perms_reports_without_repair_then_fix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lance = root / "lance"
+            lance.mkdir()
+            os.chmod(lance, 0o755)
+            state = lance / "state.db"
+            state.write_bytes(b"db")
+            os.chmod(state, 0o644)
+            wal = lance / "state.db-wal"
+            wal.write_bytes(b"wal")
+            os.chmod(wal, 0o644)
+            shm = lance / "state.db-shm"
+            shm.write_bytes(b"shm")
+            os.chmod(shm, 0o644)
+            env = root / "synthetic.env"
+            env.write_text("TOP_K=5\n", encoding="utf-8")
+            os.chmod(env, 0o644)
+            settings = replace(_settings(root), lance_dir=lance)
+            with (
+                patch("app.cli.load_settings", return_value=settings),
+                patch("app.cli.default_dotenv_path", return_value=env),
+            ):
+                reported = self.runner.invoke(app, ["maintenance", "check-perms"])
+                self.assertEqual(reported.exit_code, 1, reported.output)
+                self.assertIn(str(state), reported.output)
+                self.assertEqual(state.stat().st_mode & 0o777, 0o644)
+                self.assertEqual(wal.stat().st_mode & 0o777, 0o644)
+                self.assertEqual(shm.stat().st_mode & 0o777, 0o644)
+                self.assertEqual(env.stat().st_mode & 0o777, 0o644)
+                repaired = self.runner.invoke(
+                    app, ["maintenance", "check-perms", "--fix"]
+                )
+            self.assertEqual(repaired.exit_code, 0, repaired.output)
+            self.assertEqual(lance.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(state.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(wal.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(shm.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+
+    def test_check_perms_leaves_owner_only_strict_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lance = root / "lance"
+            lance.mkdir()
+            os.chmod(lance, 0o700)
+            strict = lance / "strict.db"
+            strict.write_bytes(b"db")
+            os.chmod(strict, 0o400)
+            env = root / "synthetic.env"
+            env.write_text("TOP_K=5\n", encoding="utf-8")
+            os.chmod(env, 0o600)
+            settings = replace(_settings(root), lance_dir=lance)
+            with (
+                patch("app.cli.load_settings", return_value=settings),
+                patch("app.cli.default_dotenv_path", return_value=env),
+            ):
+                reported = self.runner.invoke(app, ["maintenance", "check-perms"])
+            self.assertEqual(reported.exit_code, 0, reported.output)
+            self.assertEqual(strict.stat().st_mode & 0o777, 0o400)
 
 
 if __name__ == "__main__":

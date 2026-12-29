@@ -238,6 +238,11 @@ class ConfigTests(unittest.TestCase):
             save_env_values({"TOP_K": "9"}, dotenv_path=env_path)
             text = env_path.read_text(encoding="utf-8")
             self.assertEqual(text.strip().splitlines(), ["TOP_K=9"])
+            self.assertEqual(env_path.stat().st_mode & 0o777, 0o600)
+            linked = Path(tmp) / "linked.env"
+            linked.symlink_to(env_path)
+            with self.assertRaises(ValueError):
+                save_env_values({"TOP_K": "3"}, dotenv_path=linked)
             with patch.dict(os.environ, {}, clear=True):
                 settings = load_settings(dotenv_path=env_path)
             self.assertEqual(settings.top_k, 9)

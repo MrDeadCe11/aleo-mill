@@ -18,6 +18,7 @@ import ipaddress
 import math
 import os
 import re
+import tempfile
 import httpx
 import yaml
 from dotenv import dotenv_values
@@ -206,6 +207,8 @@ def save_env_values(
 ) -> Path:
     """Update or append KEY=VALUE lines in `.env` while preserving comments/other keys."""
     path = dotenv_path or default_dotenv_path()
+    if path.is_symlink():
+        raise ValueError("dotenv path is a symlink")
     existing = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
     remaining = dict(updates)
     last_index: dict[str, int] = {}
@@ -228,7 +231,26 @@ def save_env_values(
             out.append(line)
     for key, val in remaining.items():
         out.append(_format_dotenv_assignment(key, val))
-    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    if path.is_symlink():
+        raise ValueError("dotenv path is a symlink")
+    body = "\n".join(out) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".env.", dir=path.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        raise
     return path
 
 

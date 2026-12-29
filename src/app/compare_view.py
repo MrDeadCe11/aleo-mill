@@ -40,6 +40,7 @@ from grain.readers.review import (
     set_page_review,
     suggestion_for_row,
 )
+from app.open_doc import corpus_doc_path
 from mill.config import Settings
 from grain.compare import latest_diff_report
 
@@ -56,12 +57,21 @@ _ZOOM_STEPS = (75, 100, 130, 165, 200, 250)
 
 
 def _display_source(source: str, raw_docs_dir: Path | None) -> str:
+    if ":" in source and not Path(source).is_absolute():
+        _root_id, _sep, rel = source.partition(":")
+        if rel:
+            return rel
     if raw_docs_dir is not None:
         try:
             return Path(source).resolve().relative_to(raw_docs_dir.resolve()).as_posix()
         except ValueError:
             pass
     return Path(source).name or source
+
+
+def preview_corpus_path(source: str, settings: Settings) -> Path:
+    """Resolve a report source through corpus roots and contain it under the raw root."""
+    return corpus_doc_path(source, settings.raw_docs_dir, settings=settings)
 
 
 def _pick_default_pair(
@@ -729,7 +739,11 @@ class CompareReviewPane:
         source = str(row.get("source") or "")
         if prev_source != source:
             self._sidecar_docs.clear()
-        self._pdf_total_pages = pdf_page_count(source)
+        try:
+            preview = preview_corpus_path(source, self._get_settings())
+        except FileNotFoundError:
+            preview = None
+        self._pdf_total_pages = pdf_page_count(preview) if preview is not None else 0
         if row.get("page") is not None:
             self._pdf_page = int(row["page"])
         else:
@@ -804,6 +818,19 @@ class CompareReviewPane:
             )
             return
 
+        try:
+            preview = preview_corpus_path(source, self._get_settings())
+        except FileNotFoundError:
+            self._pdf_page_var.set("No PDF")
+            self._pdf_canvas.create_text(
+                16,
+                16,
+                anchor="nw",
+                fill="#cccccc",
+                text=f"PDF preview unavailable:\n{source}",
+            )
+            return
+
         page = max(1, min(total, self._pdf_page))
         self._pdf_page = page
         self._pdf_page_var.set(f"Page {page} / {total}")
@@ -819,11 +846,11 @@ class CompareReviewPane:
             return
 
         dpi = 140 if self._pdf_fit_width else self._pdf_dpi
-        cache_key = (source, page, dpi)
+        cache_key = (str(preview), page, dpi)
         cached = self._png_cache.get(cache_key)
         if cached is None:
             try:
-                cached = render_pdf_page_png(source, page, dpi=dpi)
+                cached = render_pdf_page_png(preview, page, dpi=dpi)
             except Exception as exc:
                 self._pdf_canvas.create_text(
                     16,
@@ -873,8 +900,12 @@ class CompareReviewPane:
         settings = self._get_settings()
         row = self._current_row
         source = str(row.get("source") or "")
+        try:
+            source = str(preview_corpus_path(source, settings))
+        except FileNotFoundError:
+            source = ""
         samples = row.get("samples") or {}
-        src_metrics = self._metrics_by_source.get(source) or {}
+        src_metrics = self._metrics_by_source.get(str(row.get("source") or "")) or {}
 
         reader_ids: list[str] = []
         for rid in self._pdf_reader_ids():
@@ -901,6 +932,8 @@ class CompareReviewPane:
             cache_key = (rid, source)
             if cache_key in self._sidecar_docs:
                 self._sidecar_docs.move_to_end(cache_key)
+            elif not source:
+                self._sidecar_docs[cache_key] = None
             else:
                 self._sidecar_docs[cache_key] = load_sidecar_document(
                     settings, rid, source
@@ -910,7 +943,7 @@ class CompareReviewPane:
             views[rid] = load_sidecar_view(
                 settings,
                 rid,
-                source,
+                source or str(row.get("source") or ""),
                 page=int(view_page) if view_page is not None else None,
                 fallback_sample=fallback,
                 error=err,
