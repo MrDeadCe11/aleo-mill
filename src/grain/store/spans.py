@@ -13,10 +13,13 @@ from grain.store.table import _IN_BATCH_SIZE, _sql_quote
 _SELECT_COLUMNS = ["id", "text", "source", "page", "ordinal", "role", "headings"]
 
 
-def _span_schema(rows: Sequence[dict[str, Any]]):
+def span_schema(dim: int):
+    """Explicit Lance `spans` schema. `dim` is the embedding width, not inferred later."""
     import pyarrow as pa
 
-    dim = len(rows[0]["vector"]) if rows else 1
+    width = int(dim)
+    if width <= 0:
+        raise ValueError(f"span vector dimension must be positive, got {dim!r}")
     return pa.schema(
         [
             pa.field("id", pa.string()),
@@ -26,7 +29,7 @@ def _span_schema(rows: Sequence[dict[str, Any]]):
             pa.field("ordinal", pa.int64()),
             pa.field("role", pa.string()),
             pa.field("headings", pa.list_(pa.string())),
-            pa.field("vector", pa.list_(pa.float32(), dim)),
+            pa.field("vector", pa.list_(pa.float32(), width)),
         ]
     )
 
@@ -183,8 +186,18 @@ class SpansMixin:
         chunks: Sequence[dict[str, Any]],
         vectors: Sequence[list[float]],
     ) -> int:
+        if len(chunks) != len(vectors):
+            raise ValueError("expected one vector per span")
         if not chunks:
             return 0
+        widths = {len(vector) for vector in vectors}
+        if len(widths) != 1 or 0 in widths:
+            raise ValueError("span vectors must have one common positive dimension")
+        (dim,) = widths
+        tbl = self._open_table()
+        if tbl is not None and tbl.schema.field("vector").type.list_size != dim:
+            raise ValueError("span vector dimension does not match the stored schema")
+
         rows = [
             {
                 "id": str(chunk["id"]),
@@ -196,12 +209,11 @@ class SpansMixin:
                 "headings": _normalize_headings(chunk.get("headings")),
                 "vector": [float(x) for x in vec],
             }
-            for chunk, vec in zip(chunks, vectors)
+            for chunk, vec in zip(chunks, vectors, strict=True)
         ]
-        tbl = self._open_table()
         if tbl is None:
             self._table = self._connect().create_table(
-                self.table_name, data=rows, schema=_span_schema(rows)
+                self.table_name, data=rows, schema=span_schema(dim)
             )
             self._fts_ready = False
         else:
@@ -216,16 +228,18 @@ class SpansMixin:
             self._note_span_write(tbl)
         return len(rows)
 
-    def spans_have_headings(self) -> bool:
-        tbl = self._open_table()
-        if tbl is None:
-            return True
-        return "headings" in set(tbl.schema.names)
+    def needs_heading_backfill(self) -> bool:
+        """True when stored spans lack headings and files must be re-read.
 
-    def ensure_span_columns(self) -> None:
+        Adds missing `role`/`headings` columns on existing Lance tables. Empty
+        stores do not need a backfill.
+        """
         tbl = self._open_table()
-        if tbl is not None:
-            self._ensure_span_columns(tbl)
+        if tbl is None or tbl.count_rows() == 0:
+            return False
+        missing = "headings" not in set(tbl.schema.names)
+        self._ensure_span_columns(tbl)
+        return missing
 
     def refresh_span_metadata(self, chunks: Sequence[dict[str, Any]]) -> set[str]:
         """Return existing IDs and update their changed role/headings, without vectors."""

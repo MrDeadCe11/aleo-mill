@@ -367,9 +367,7 @@ class Mill:
         """Raw hybrid retrieval hits (vector + FTS + needles), before filter/rerank."""
         from grain.retrieve import retrieve
 
-        checkout = getattr(self.store, "checkout_latest", None)
-        if callable(checkout):
-            checkout()
+        self.store.checkout_latest()
         query_settings = (
             self.settings
             if min_cosine is None
@@ -407,9 +405,7 @@ class Mill:
         """Primary Mill contract: retrieve → filter → rerank → [opt-in LLM] → QueryResult."""
         from mill.pipeline import run_query
 
-        checkout = getattr(self.store, "checkout_latest", None)
-        if callable(checkout):
-            checkout()
+        self.store.checkout_latest()
         query_settings = apply_query_overrides(
             self.settings,
             min_cosine=min_cosine,
@@ -451,9 +447,7 @@ class Mill:
         if not ids:
             return []
         store = self.ensure_store()
-        checkout = getattr(store, "checkout_latest", None)
-        if callable(checkout):
-            checkout()
+        store.checkout_latest()
         hits = store.resolve(ids)
         if include_bbox:
             from grain.bbox import attach_bboxes

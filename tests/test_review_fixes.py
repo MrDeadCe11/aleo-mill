@@ -233,7 +233,7 @@ class ReviewFixTests(unittest.TestCase):
             )
             self.assertGreater(ingestor.run(rebuild=True), 0)
             reads.clear()
-            store.spans_have_headings = lambda: False  # type: ignore[method-assign]
+            store.needs_heading_backfill = lambda: True  # type: ignore[method-assign]
             ingestor.run()
             self.assertEqual(sorted(reads), ["a.txt", "b.txt"])
 

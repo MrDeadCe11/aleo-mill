@@ -17,6 +17,7 @@ from grain.needles import (
     needles_for_chunks,
     write_discovered,
 )
+from grain.packs import activate, active
 from grain.retrieve import retrieve
 from grain.store import LanceStore
 from mill.config import Settings
@@ -102,6 +103,10 @@ def _seed_store(store: LanceStore) -> None:
 
 
 class NeedleReviewTests(unittest.TestCase):
+    def setUp(self) -> None:
+        previous = active()
+        self.addCleanup(activate, previous.language_ids, previous.context_ids)
+
     def test_load_overrides_include_exclude_aliases(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "needles.yaml"
@@ -134,6 +139,7 @@ class NeedleReviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             settings = _settings(root)
+            activate(settings.language_packs, settings.context_packs)
             store = LanceStore(settings.lance_dir, settings.collection_name)
             _seed_store(store)
 
@@ -154,6 +160,7 @@ class NeedleReviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             settings = _settings(root)
+            activate(settings.language_packs, settings.context_packs)
             store = LanceStore(settings.lance_dir, settings.collection_name)
             _seed_store(store)
 
@@ -220,6 +227,7 @@ class NeedleReviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             settings = _settings(root)
+            activate(settings.language_packs, settings.context_packs)
             store = LanceStore(settings.lance_dir, settings.collection_name)
             _seed_store(store)
             candidates = discover_needles(store, min_df=2, max_df_fraction=0.9)

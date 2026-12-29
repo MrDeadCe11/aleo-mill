@@ -35,7 +35,8 @@ class NeedlesMixin:
         )
         return written
 
-    def index_needles_key(self) -> None:
+    def commit_needles(self) -> None:
+        """Finish a needle write batch: index `key` and compact the table."""
         self._maybe_index_needles_key()
         needles = self._open_needles()
         if needles is not None:

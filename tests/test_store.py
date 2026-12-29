@@ -410,6 +410,107 @@ class LanceStoreTests(unittest.TestCase):
             self.assertIsNone(store.get_manifest("/docs/a.txt"))
             self.assertEqual(store.list_sources(), {Path("/docs/copy.txt")})
 
+    def test_upsert_uses_explicit_span_schema(self):
+        from grain.store.spans import span_schema
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LanceStore(Path(tmp) / "lance", "corpus")
+            store.upsert(
+                [
+                    {
+                        "id": "s1",
+                        "chunk": "Lockout tagout.",
+                        "path": "/docs/a.txt",
+                        "page_number": 1,
+                        "ordinal": 0,
+                    }
+                ],
+                [[0.0, 1.0, 0.0]],
+            )
+            table = store._open_table()
+            self.assertIsNotNone(table)
+            assert table is not None
+            expected = span_schema(3)
+            self.assertEqual(table.schema.names, expected.names)
+            vector = table.schema.field("vector")
+            self.assertEqual(vector.type.list_size, 3)
+
+    def test_invalid_vector_batches_leave_schema_and_rows_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LanceStore(Path(tmp) / "lance", "corpus")
+            chunk = {
+                "id": "a", "chunk": "first", "path": "a.txt", "page_number": 1, "ordinal": 0
+            }
+            chunks = [chunk, {**chunk, "id": "b", "ordinal": 1}]
+            for vectors in (
+                [[1.0]], [[1.0], [2.0], [3.0]], [[], []],
+                [[1.0], [1.0, 2.0]], [[1.0, 2.0], [1.0]],
+            ):
+                with self.subTest(vectors=vectors), self.assertRaises(ValueError):
+                    store.upsert(chunks, vectors)
+                self.assertIsNone(store._open_table())
+
+            store.upsert([chunk], [[1.0, 2.0]])
+            table = store._open_table()
+            assert table is not None
+            version = table.version
+            with self.assertRaisesRegex(ValueError, "dimension"):
+                store.upsert([{**chunk, "chunk": "replacement"}], [[1.0]])
+            self.assertEqual(table.version, version)
+            self.assertEqual(store.resolve(["a"])[0]["text"], "first")
+
+    def test_needs_heading_backfill_adds_missing_columns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LanceStore(Path(tmp) / "lance", "corpus")
+            self.assertFalse(store.needs_heading_backfill())
+            store.upsert(
+                [
+                    {
+                        "id": "s1",
+                        "chunk": "Lockout tagout.",
+                        "path": "/docs/a.txt",
+                        "page_number": 1,
+                        "ordinal": 0,
+                        "headings": ["Safety"],
+                    }
+                ],
+                [[1.0, 0.0]],
+            )
+            self.assertFalse(store.needs_heading_backfill())
+            table = store._open_table()
+            assert table is not None
+            table.drop_columns(["headings"])
+            store._table = None
+            self.assertTrue(store.needs_heading_backfill())
+            table = store._open_table()
+            assert table is not None
+            self.assertIn("headings", set(table.schema.names))
+            self.assertEqual(store.resolve(["s1"])[0]["headings"], [])
+
+    def test_commit_needles_indexes_after_apply_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LanceStore(Path(tmp) / "lance", "corpus")
+            store.upsert(
+                [
+                    {
+                        "id": "s1",
+                        "chunk": "Bay 4 lockout.",
+                        "path": "/docs/a.txt",
+                        "page_number": 1,
+                        "ordinal": 0,
+                    }
+                ],
+                [[1.0, 0.0]],
+            )
+            from grain.needles.model import Needle
+
+            store.upsert_needles(
+                [Needle(key="bay 4", raw="Bay 4", kind="custom", span_id="s1", source="/docs/a.txt")]
+            )
+            store.commit_needles()
+            hits = store.needle_search(["bay 4"], limit=5)
+            self.assertEqual([hit["id"] for hit in hits], ["s1"])
+
 
 if __name__ == "__main__":
     unittest.main()

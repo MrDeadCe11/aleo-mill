@@ -958,13 +958,7 @@ class Ingestor:
             return 0 if (stat.st_mtime, stat.st_size) == (entry.mtime, entry.size) else 1
 
         files.sort(key=ingest_priority)
-        need_heading_backfill = False
-        checker = getattr(self.store, "spans_have_headings", None)
-        if self.store.count() > 0:
-            need_heading_backfill = callable(checker) and not bool(checker())
-            ensurer = getattr(self.store, "ensure_span_columns", None)
-            if callable(ensurer):
-                ensurer()
+        need_heading_backfill = self.store.needs_heading_backfill()
         written = 0
         try:
             written = self._run_files(

@@ -7,10 +7,17 @@ Empty headings are a no-op. Default resolve does not call this.
 from __future__ import annotations
 
 from collections import deque
-from typing import Any
+from collections.abc import Sequence
+from typing import Any, Protocol
 
 _JOIN = "\n\n"
 _JOIN_LEN = len(_JOIN)
+
+
+class SpanWindowReader(Protocol):
+    """Same-source span lookup used by heading-window expansion."""
+
+    def spans_for_source(self, source: str) -> Sequence[dict[str, Any]]: ...
 
 # Derived default when EXPAND_MAX_CHARS is 0.
 EXPAND_BUDGET_MULTIPLIER = 4
@@ -125,12 +132,11 @@ def expand_hit(
 
 def expand_hits(
     hits: list[dict[str, Any]],
-    store: Any,
+    store: SpanWindowReader,
     *,
     budget: int,
 ) -> list[dict[str, Any]]:
-    """Expand each hit against same-source spans. Missing lookup is a no-op."""
-    getter = getattr(store, "spans_for_source", None)
+    """Expand each hit against same-source spans."""
     cache: dict[str, list[dict[str, Any]]] = {}
     out: list[dict[str, Any]] = []
     for hit in hits:
@@ -138,10 +144,12 @@ def expand_hits(
             out.append(_noop(hit))
             continue
         source = _source_of(hit)
-        if not callable(getter) or not source:
+        if not source:
             out.append(_noop(hit))
             continue
         if source not in cache:
-            cache[source] = sorted(list(getter(source) or []), key=_locus)
+            cache[source] = sorted(
+                list(store.spans_for_source(source) or []), key=_locus
+            )
         out.append(expand_hit(hit, cache[source], budget=budget, _ordered=True))
     return out

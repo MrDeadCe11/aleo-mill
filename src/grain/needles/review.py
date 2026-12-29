@@ -495,9 +495,7 @@ def apply_needles(
     if batch:
         written += store.upsert_needles(batch)
 
-    indexer = getattr(store, "index_needles_key", None)
-    if callable(indexer):
-        indexer()
+    store.commit_needles()
 
     save_applied_phrases(settings, sorted(policy.phrase_keys))
     return {
