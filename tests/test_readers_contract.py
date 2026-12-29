@@ -262,7 +262,8 @@ class _ToolProbe(OptionalPdfReader):
 def _alive(pid: int) -> bool:
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # Gone before the open, or reaped between the open and the read.
         return False
     return stat.rsplit(")", 1)[1].split()[0] != "Z"
 
@@ -357,6 +358,15 @@ class WorkerIsolationTests(unittest.TestCase):
         doc, _seen, pdf = self._read("spawn_ok", 20)
         self.assertIsInstance(doc, MillDocument)
         self._assert_reaped(pdf)
+
+    def test_alive_is_false_when_the_process_is_reaped_during_the_read(self):
+        import os
+        from unittest.mock import patch
+
+        gone = ProcessLookupError(3, "No such process")
+        with patch.object(Path, "read_text", side_effect=gone):
+            self.assertFalse(_alive(1))
+        self.assertTrue(_alive(os.getpid()))
 
     def test_worker_descendants_killed_after_failure(self):
         error, _seen, pdf = self._read("spawn_fail", 20)
