@@ -1,0 +1,414 @@
+"""Lance `spans` table: schema, reads, writes, and search."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+import lancedb
+from lancedb.index import FTS
+
+from grain.store.table import _IN_BATCH_SIZE, _sql_quote
+
+_SELECT_COLUMNS = ["id", "text", "source", "page", "ordinal", "role", "headings"]
+
+
+def _span_schema(rows: Sequence[dict[str, Any]]):
+    import pyarrow as pa
+
+    dim = len(rows[0]["vector"]) if rows else 1
+    return pa.schema(
+        [
+            pa.field("id", pa.string()),
+            pa.field("text", pa.string()),
+            pa.field("source", pa.string()),
+            pa.field("page", pa.int64()),
+            pa.field("ordinal", pa.int64()),
+            pa.field("role", pa.string()),
+            pa.field("headings", pa.list_(pa.string())),
+            pa.field("vector", pa.list_(pa.float32(), dim)),
+        ]
+    )
+
+
+def _normalize_headings(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        return [text] if text else []
+    try:
+        items = list(raw)
+    except TypeError:
+        return []
+    out: list[str] = []
+    for item in items:
+        text = str(item or "").strip()
+        if text:
+            out.append(text)
+    return out
+
+
+def _row_to_hit(
+    row: dict[str, Any],
+    *,
+    distance: float | None = None,
+    cosine: float | None = None,
+    bm25: float | None = None,
+) -> dict[str, Any]:
+    headings = _normalize_headings(row.get("headings"))
+    hit: dict[str, Any] = {
+        "id": str(row["id"]),
+        "text": str(row.get("text") or ""),
+        "headings": headings,
+        "metadata": {
+            "source": str(row.get("source") or ""),
+            "page": int(row.get("page", 0)),
+            "ordinal": int(row.get("ordinal", 0)),
+            "role": str(row.get("role") or "body"),
+            "headings": headings,
+        },
+        "distance": distance,
+    }
+    if cosine is not None:
+        hit["cosine"] = cosine
+    if bm25 is not None:
+        hit["bm25"] = bm25
+    return hit
+
+
+class SpansMixin:
+    def _span_select(self, tbl: lancedb.table.Table) -> list[str]:
+        names = set(tbl.schema.names)
+        cols = [c for c in _SELECT_COLUMNS if c in names]
+        return cols or ["id", "text", "source", "page", "ordinal"]
+
+    def count(self) -> int:
+        tbl = self._open_table()
+        if tbl is None:
+            return 0
+        return int(tbl.count_rows())
+
+    def existing_ids(self, ids: Sequence[str]) -> set[str]:
+        tbl = self._open_table()
+        if tbl is None or not ids:
+            return set()
+        found: set[str] = set()
+        unique = list(dict.fromkeys(str(cid) for cid in ids))
+        for start in range(0, len(unique), _IN_BATCH_SIZE):
+            batch = unique[start : start + _IN_BATCH_SIZE]
+            quoted = ", ".join(_sql_quote(cid) for cid in batch)
+            rows = tbl.search().where(f"id IN ({quoted})").select(["id"]).to_list()
+            found.update(str(r["id"]) for r in rows)
+        return found
+
+    def ids_for_source(self, source: str) -> list[str]:
+        tbl = self._open_table()
+        if tbl is None:
+            return []
+        rows = (
+            tbl.search()
+            .where(f"source = {_sql_quote(source)}")
+            .select(["id"])
+            .to_list()
+        )
+        return [str(r["id"]) for r in rows]
+
+    def spans_for_source(self, source: str) -> list[dict[str, Any]]:
+        """Full spans for one source, ordered by page then ordinal."""
+        tbl = self._open_table()
+        if tbl is None or not source:
+            return []
+        keys = [source]
+        try:
+            from grain.spans import normalize_source
+
+            norm = normalize_source(source)
+            if norm not in keys:
+                keys.append(norm)
+        except Exception:
+            pass
+        rows: list[dict[str, Any]] = []
+        select_cols = self._span_select(tbl)
+        seen: set[str] = set()
+        for key in keys:
+            found = (
+                tbl.search()
+                .where(f"source = {_sql_quote(key)}")
+                .select(select_cols)
+                .to_list()
+            )
+            for row in found:
+                cid = str(row.get("id") or "")
+                if not cid or cid in seen or not row.get("text"):
+                    continue
+                seen.add(cid)
+                rows.append(row)
+            if rows:
+                break
+        hits = [_row_to_hit(row, distance=None) for row in rows]
+        hits.sort(
+            key=lambda hit: (
+                int((hit.get("metadata") or {}).get("page") or 0),
+                int((hit.get("metadata") or {}).get("ordinal") or 0),
+                str(hit.get("id") or ""),
+            )
+        )
+        return hits
+
+    def _note_span_write(self, tbl: lancedb.table.Table | None) -> None:
+        self._span_writes += 1
+        if self._span_writes >= 200 and tbl is not None:
+            self._optimize_table(tbl)
+            self._span_writes = 0
+            self._table = None
+
+    def iter_spans(self) -> Iterable[dict[str, Any]]:
+        """Yield span rows needed for needle discover/apply (no vectors)."""
+        tbl = self._open_table()
+        if tbl is None or tbl.count_rows() == 0:
+            return
+        cols = [
+            c
+            for c in ("id", "text", "source", "page", "ordinal", "role", "headings")
+            if c in set(tbl.schema.names)
+        ]
+        if "id" not in cols or "text" not in cols:
+            return
+        for batch in tbl.search().select(cols).to_batches():
+            yield from batch.to_pylist()
+
+    def upsert(
+        self,
+        chunks: Sequence[dict[str, Any]],
+        vectors: Sequence[list[float]],
+    ) -> int:
+        if not chunks:
+            return 0
+        rows = [
+            {
+                "id": str(chunk["id"]),
+                "text": str(chunk["chunk"]),
+                "source": str(chunk["path"]),
+                "page": int(chunk["page_number"]),
+                "ordinal": int(chunk["ordinal"]),
+                "role": str(chunk.get("role") or "body"),
+                "headings": _normalize_headings(chunk.get("headings")),
+                "vector": [float(x) for x in vec],
+            }
+            for chunk, vec in zip(chunks, vectors)
+        ]
+        tbl = self._open_table()
+        if tbl is None:
+            self._table = self._connect().create_table(
+                self.table_name, data=rows, schema=_span_schema(rows)
+            )
+            self._fts_ready = False
+        else:
+            tbl = self._ensure_span_columns(tbl)
+            (
+                tbl.merge_insert("id")
+                .when_matched_update_all()
+                .when_not_matched_insert_all()
+                .execute(rows)
+            )
+            self._fts_ready = False
+            self._note_span_write(tbl)
+        return len(rows)
+
+    def spans_have_headings(self) -> bool:
+        tbl = self._open_table()
+        if tbl is None:
+            return True
+        return "headings" in set(tbl.schema.names)
+
+    def ensure_span_columns(self) -> None:
+        tbl = self._open_table()
+        if tbl is not None:
+            self._ensure_span_columns(tbl)
+
+    def refresh_span_metadata(self, chunks: Sequence[dict[str, Any]]) -> set[str]:
+        """Return existing IDs and update their changed role/headings, without vectors."""
+        tbl = self._open_table()
+        if tbl is None or not chunks:
+            return set()
+        tbl = self._ensure_span_columns(tbl)
+        desired = {
+            str(chunk["id"]): (
+                str(chunk.get("role") or "body"),
+                tuple(_normalize_headings(chunk.get("headings"))),
+            )
+            for chunk in chunks
+        }
+        ids = list(desired)
+        found: set[str] = set()
+        grouped: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+        for start in range(0, len(ids), _IN_BATCH_SIZE):
+            batch = ids[start : start + _IN_BATCH_SIZE]
+            quoted = ", ".join(_sql_quote(cid) for cid in batch)
+            rows = (
+                tbl.search()
+                .where(f"id IN ({quoted})")
+                .select(["id", "role", "headings"])
+                .to_list()
+            )
+            for row in rows:
+                cid = str(row["id"])
+                found.add(cid)
+                prior = (
+                    str(row.get("role") or "body"),
+                    tuple(_normalize_headings(row.get("headings"))),
+                )
+                if prior != desired[cid]:
+                    grouped.setdefault(desired[cid], []).append(cid)
+        for (role, headings), changed in grouped.items():
+            for start in range(0, len(changed), _IN_BATCH_SIZE):
+                batch = changed[start : start + _IN_BATCH_SIZE]
+                quoted = ", ".join(_sql_quote(cid) for cid in batch)
+                tbl.update(
+                    where=f"id IN ({quoted})",
+                    values={"role": role, "headings": list(headings)},
+                )
+                self._note_span_write(tbl)
+        return found
+
+    def _ensure_span_columns(self, tbl: lancedb.table.Table) -> lancedb.table.Table:
+        names = set(tbl.schema.names)
+        transforms: dict[str, str] = {}
+        if "role" not in names:
+            transforms["role"] = "'body'"
+        if "headings" not in names:
+            # Lance SQL can't cast directly to a list. Slice a typed list to empty.
+            transforms["headings"] = "array_slice(make_array(CAST('' AS STRING)), 1, 0)"
+        if not transforms:
+            return tbl
+        tbl.add_columns(transforms)
+        self._table = None
+        opened = self._open_table()
+        return opened if opened is not None else tbl
+
+    def delete_ids(self, ids: Sequence[str]) -> None:
+        tbl = self._open_table()
+        if tbl is None or not ids:
+            self.delete_needles_for_ids(ids)
+            return
+        unique = list(dict.fromkeys(str(cid) for cid in ids))
+        for start in range(0, len(unique), _IN_BATCH_SIZE):
+            batch = unique[start : start + _IN_BATCH_SIZE]
+            quoted = ", ".join(_sql_quote(cid) for cid in batch)
+            tbl.delete(f"id IN ({quoted})")
+        self.delete_needles_for_ids(unique)
+
+    def _ensure_fts(self, tbl: lancedb.table.Table) -> None:
+        if self._fts_ready:
+            return
+        try:
+            indices = tbl.list_indices()
+            if any(
+                getattr(idx, "index_type", "") == "FTS"
+                or "text" in (getattr(idx, "columns", None) or [])
+                for idx in indices
+            ):
+                self._fts_ready = True
+                return
+        except Exception:
+            pass
+        if tbl.count_rows() > 0:
+            tbl.create_index(
+                "text",
+                config=FTS(with_position=True, lower_case=True, remove_stop_words=True),
+                replace=True,
+            )
+            self._fts_ready = True
+
+    def vector_search(
+        self,
+        qvec: list[float],
+        *,
+        k: int,
+        min_cosine: float,
+    ) -> list[dict[str, Any]]:
+        tbl = self._open_table()
+        if tbl is None or k <= 0 or tbl.count_rows() == 0:
+            return []
+        rows = (
+            tbl.search(qvec)
+            .metric("cosine")
+            .select([*self._span_select(tbl), "_distance"])
+            .limit(k)
+            .to_list()
+        )
+        hits: list[dict[str, Any]] = []
+        for row in rows:
+            text = row.get("text") or ""
+            dist = row.get("_distance")
+            if not text or dist is None:
+                continue
+            cosine = 1.0 - float(dist)
+            if cosine < min_cosine:
+                continue
+            hits.append(_row_to_hit(row, distance=float(dist), cosine=cosine))
+        return hits
+
+    def lexical_search(self, query: str, *, k: int) -> list[dict[str, Any]]:
+        tbl = self._open_table()
+        if tbl is None or k <= 0 or not query.strip() or tbl.count_rows() == 0:
+            return []
+        self._ensure_fts(tbl)
+        try:
+            rows = (
+                tbl.search(query, query_type="fts")
+                .select([*self._span_select(tbl), "_score"])
+                .limit(k)
+                .to_list()
+            )
+        except Exception:
+            return []
+        hits: list[dict[str, Any]] = []
+        for row in rows:
+            if not row.get("text"):
+                continue
+            score = row.get("_score")
+            hits.append(
+                _row_to_hit(
+                    row,
+                    distance=None,
+                    bm25=float(score) if score is not None else 0.0,
+                )
+            )
+        return hits
+
+    def exact_search(self, token: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        tbl = self._open_table()
+        if tbl is None or not token or limit <= 0 or tbl.count_rows() == 0:
+            return []
+        rows = (
+            tbl.search()
+            .where(f"strpos(text, {_sql_quote(token)}) > 0")
+            .select(self._span_select(tbl))
+            .limit(limit)
+            .to_list()
+        )
+        return [_row_to_hit(row, distance=None) for row in rows if row.get("text")]
+
+    def resolve(self, ids: Sequence[str]) -> list[dict[str, Any]]:
+        tbl = self._open_table()
+        if tbl is None or not ids:
+            return []
+        wanted = list(dict.fromkeys(str(cid) for cid in ids))
+        by_id: dict[str, dict[str, Any]] = {}
+        select_cols = self._span_select(tbl)
+        for start in range(0, len(wanted), _IN_BATCH_SIZE):
+            batch = wanted[start : start + _IN_BATCH_SIZE]
+            quoted = ", ".join(_sql_quote(cid) for cid in batch)
+            rows = (
+                tbl.search()
+                .where(f"id IN ({quoted})")
+                .select(select_cols)
+                .to_list()
+            )
+            for row in rows:
+                cid = str(row.get("id") or "")
+                if cid and row.get("text"):
+                    by_id[cid] = _row_to_hit(row, distance=None)
+        return [by_id[cid] for cid in wanted if cid in by_id]
