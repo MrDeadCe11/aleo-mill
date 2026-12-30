@@ -218,7 +218,7 @@ class GenerationTests(unittest.TestCase):
             _write_docs(settings, 1)
             writer = open_store_for_write(settings)
             Ingestor(settings, embeddings=_FakeEmbeddings(), store=writer).run()
-            table = writer._open_table()
+            table = writer._open_head_table()
             assert table is not None
             for index in table.list_indices():
                 table.drop_index(index.name)

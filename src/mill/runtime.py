@@ -551,15 +551,93 @@ class Mill:
         if store is None:
             store = open_store_for_write(self._settings, rebuild=rebuild)
         self._store = store
-        written = ingest(
-            self.settings,
-            rebuild=rebuild,
+        if rebuild:
+            written = ingest(
+                self.settings,
+                rebuild=True,
+                paths=paths,
+                on_status=on_status,
+                on_progress=on_progress,
+                embeddings=self.embeddings,
+                store=store,
+            )
+            self.reset_index_handle()
+            return written
+        return self.ingest_changes(
             paths=paths,
             on_status=on_status,
             on_progress=on_progress,
+        )
+
+    def ingest_changes(
+        self,
+        batch=None,
+        *,
+        paths=None,
+        on_status: StatusFn | None = None,
+        on_progress: ProgressFn | None = None,
+    ) -> int:
+        """Apply a ChangeBatch, targeted paths, or a full-root reconciliation diff."""
+        from grain.changes import (
+            batch_from_paths,
+            batch_from_reconciliation,
+            ingest_changes,
+            plan_reconciliation,
+        )
+        from grain.store import open_store_for_write
+        from grain.store.corpus import CorpusStore
+
+        store = self._store
+        if store is not None:
+            try:
+                _rebind_store(store, self._settings)
+            except Exception:
+                store = None
+                self._store = None
+        if store is None or not isinstance(store, CorpusStore) or not store._require_roots:
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    pass
+            store = open_store_for_write(self._settings)
+        self._store = store
+        if batch is None:
+            if paths:
+                batch = batch_from_paths(self.settings, store, list(paths))
+                reconcile = False
+            else:
+                recon = plan_reconciliation(self.settings, store=store)
+                batch = batch_from_reconciliation(self.settings, store, recon)
+                reconcile = True
+        else:
+            reconcile = False
+        return ingest_changes(
+            self.settings,
+            batch,
             embeddings=self.embeddings,
             store=store,
+            on_status=on_status,
+            on_progress=on_progress,
+            reconcile=reconcile,
         )
-        if rebuild:
-            self.reset_index_handle()
-        return written
+
+    def relocate_root(self, new_path, *, root_id: str = "default") -> None:
+        """Update `corpus_roots` after a mount move. Zero re-parse and re-embed."""
+        from pathlib import Path
+
+        from grain.store.corpus import open_corpus_store
+
+        store = open_corpus_store(
+            self._settings, require_roots=False, writable=True
+        )
+        try:
+            relocate = getattr(store, "relocate_root", None)
+            if not callable(relocate):
+                raise RuntimeError("corpus root relocation is unavailable")
+            relocate(root_id, Path(new_path))
+        finally:
+            store.close()
+        self._store = None
+        if root_id == "default":
+            self._settings = replace(self._settings, raw_docs_dir=Path(new_path))

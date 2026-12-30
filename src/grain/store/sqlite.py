@@ -264,6 +264,16 @@ def read_active_state(con: sqlite3.Connection) -> tuple[int, int, int]:
     return int(row[0]), int(row[1]), int(row[2])
 
 
+def read_pending_ops(con: sqlite3.Connection) -> tuple[int, int] | None:
+    """Return `(spans_gen, committed_lance_version)` when a write is unpublished."""
+    row = con.execute(
+        "SELECT spans_gen, committed_lance_version FROM pending_ops WHERE one = 1"
+    ).fetchone()
+    if row is None:
+        return None
+    return int(row[0]), int(row[1])
+
+
 def _checked_version(con: sqlite3.Connection, latest: int) -> int:
     """Read both parts of the schema check in the caller's transaction."""
     current = user_version(con)

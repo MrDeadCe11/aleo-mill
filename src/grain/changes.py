@@ -7,6 +7,7 @@ and needles, and parse-cache blobs independently, and does not mutate storage.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,15 +19,21 @@ from grain.store.corpus import (
     DEFAULT_ROOT_ID,
     CorpusError,
     CorpusStore,
+    corpus_stamp,
     make_source_key,
     open_corpus_store,
+    open_store_for_write,
     parse_source_key,
+    path_to_source_key,
     resolve_corpus_id,
     root_identity,
+    source_key_to_path,
 )
 from grain.store.manifest import (
     MANIFEST_STATUS_DUPLICATE,
+    MANIFEST_STATUS_FAILED,
     MANIFEST_STATUS_OK,
+    MANIFEST_STATUS_SKIPPED,
 )
 from grain.structure import list_parse_cache_blobs, reusable_parse_cache_key
 from mill.config import Settings
@@ -584,3 +591,163 @@ def plan_reconciliation(
 def apply_change_batch(settings: Settings, batch: ChangeBatch) -> ChangePlan:
     """2G seam: plan only. Empty batches return without scanning or writing."""
     return plan_changes(settings, batch)
+
+
+def batch_from_paths(
+    settings: Settings,
+    store: CorpusStore,
+    paths: list[Path] | tuple[Path, ...],
+) -> ChangeBatch:
+    """Build a targeted ChangeBatch from host paths. Missing indexed files are removes."""
+    ops: list[ChangeOp] = []
+    seen: set[str] = set()
+    for raw in paths:
+        path = Path(raw)
+        host = path if path.is_absolute() else Path(settings.raw_docs_dir) / path
+        key = path_to_source_key(host, store._roots)
+        if key in seen:
+            continue
+        seen.add(key)
+        row = store.document_row(key)
+        if not host.is_file():
+            if row is None:
+                raise ChangeError("change target is not a regular corpus file")
+            ops.append(ChangeOp(CHANGE_REMOVE, key))
+            continue
+        ops.append(ChangeOp(CHANGE_ADD if row is None else CHANGE_EDIT, key))
+    return ChangeBatch(corpus_id=store.corpus_id, root_id=DEFAULT_ROOT_ID, ops=tuple(ops))
+
+
+def batch_from_reconciliation(
+    settings: Settings,
+    store: CorpusStore,
+    plan: ReconciliationPlan,
+) -> ChangeBatch:
+    """Turn a verified full-root diff into add/edit/remove ops."""
+    if plan.uncertainty:
+        raise ChangeError(plan.uncertainty)
+    ops: list[ChangeOp] = []
+    review = load_review(settings)
+    stamp = json.dumps(corpus_stamp(settings, review), sort_keys=True)
+    removed = set(plan.prune)
+    remove_by_hash: dict[str, list[str]] = {}
+    add_by_hash: dict[str, list[str]] = {}
+    for key in plan.prune:
+        row = store.document_row(key)
+        digest = str(row.get("sha256") or "") if row is not None else ""
+        if digest:
+            remove_by_hash.setdefault(digest, []).append(key)
+    for key in plan.missing_documents:
+        host = source_key_to_path(key, store._roots)
+        try:
+            digest, _mtime, _size = file_fingerprint(host)
+        except OSError as exc:
+            raise ChangeError("change target is unreadable") from exc
+        if digest:
+            add_by_hash.setdefault(digest, []).append(key)
+    renamed_from: set[str] = set()
+    renamed_to: set[str] = set()
+    for digest, olds in remove_by_hash.items():
+        news = add_by_hash.get(digest) or []
+        if len(olds) == 1 and len(news) == 1:
+            ops.append(ChangeOp(CHANGE_RENAME, olds[0], news[0]))
+            renamed_from.add(olds[0])
+            renamed_to.add(news[0])
+    for key in plan.prune:
+        if key not in renamed_from:
+            ops.append(ChangeOp(CHANGE_REMOVE, key))
+    for key in plan.missing_documents:
+        if key not in renamed_to:
+            ops.append(ChangeOp(CHANGE_ADD, key))
+    scanned = set(plan.scanned)
+    known = {op.source_key for op in ops} | {op.new_key for op in ops if op.new_key}
+    for key in plan.scanned:
+        if key in plan.missing_documents or key in known:
+            continue
+        entry = store.get_manifest(key)
+        if entry is None:
+            continue
+        host = source_key_to_path(key, store._roots)
+        try:
+            sha256, _mtime, _size = file_fingerprint(host)
+        except OSError as exc:
+            raise ChangeError("change target is unreadable") from exc
+        file_review = file_review_for(
+            review, host, raw_docs_dir=settings.raw_docs_dir
+        )
+        want_skip = file_review is not None and file_review.skip_index
+        want_prefer = str(file_review.prefer or "") if file_review is not None else ""
+        want_tags = ",".join(file_review.tags) if file_review is not None else ""
+        status = str(entry.status or "")
+        unchanged = (
+            sha256 == str(entry.sha256 or "")
+            and str(entry.stamp or "") == stamp
+            and str(entry.review_tags or "") == want_tags
+        )
+        if want_skip:
+            if unchanged and status == MANIFEST_STATUS_SKIPPED:
+                continue
+        elif (
+            unchanged
+            and status in {MANIFEST_STATUS_OK, MANIFEST_STATUS_DUPLICATE}
+            and (not want_prefer or str(entry.reader or "") == want_prefer)
+        ):
+            continue
+        elif unchanged and status == MANIFEST_STATUS_FAILED:
+            continue
+        ops.append(ChangeOp(CHANGE_EDIT, key))
+        known.add(key)
+    for key in (
+        *plan.orphan_spans,
+        *plan.span_mismatches,
+        *plan.orphan_needles,
+        *plan.needle_mismatches,
+    ):
+        if key in known:
+            continue
+        if key in scanned:
+            ops.append(ChangeOp(CHANGE_EDIT, key))
+            known.add(key)
+        elif key not in removed:
+            ops.append(ChangeOp(CHANGE_REMOVE, key))
+            known.add(key)
+    return ChangeBatch(corpus_id=plan.corpus_id, root_id=plan.root_id, ops=tuple(ops))
+
+
+def ingest_changes(
+    settings: Settings,
+    batch: ChangeBatch,
+    *,
+    embeddings=None,
+    store: CorpusStore | None = None,
+    on_status=None,
+    on_progress=None,
+    reconcile: bool = False,
+) -> int:
+    """Apply a ChangeBatch through the incremental writer. Empty batches do not scan."""
+    from grain.ingest import Ingestor
+
+    plan = plan_changes(settings, batch, store=store)
+    if not plan.ops:
+        return 0
+    close = False
+    writer = store
+    if writer is not None and not getattr(writer, "_require_roots", False):
+        writer = None
+    if writer is None:
+        writer = open_store_for_write(settings)
+        close = True
+    try:
+        ingestor = Ingestor(
+            settings,
+            embeddings=embeddings,
+            store=writer,
+            plan=plan,
+        )
+        ingestor._reconcile = reconcile
+        return ingestor.run(
+            rebuild=False, on_status=on_status, on_progress=on_progress
+        )
+    finally:
+        if close:
+            writer.close()

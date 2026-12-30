@@ -550,10 +550,13 @@ class Ingestor:
         reader: Callable[[Path], list[dict]] = read_document,
         embeddings: LocalEmbeddings | None = None,
         store: SpanStore | None = None,
+        plan=None,
     ):
         self.settings = settings
         _activate_packs(settings)
         self.paths = list(paths) if paths else []
+        self.plan = plan
+        self._reconcile = plan is None and not self.paths
         self.reader = reader
         self.embeddings = (
             embeddings if embeddings is not None else LocalEmbeddings(settings)
@@ -647,10 +650,21 @@ class Ingestor:
         fresh = [chunk for chunk in chunks if chunk["id"] not in existing]
         if not fresh:
             return 0
-        batch_size = max(1, int(self.settings.ingest_batch_size))
+        lookup = getattr(self.store, "vectors_for_texts", None)
+        reused: dict[str, list[float]] = {}
+        missing = [chunk["chunk"] for chunk in fresh]
+        if callable(lookup) and missing:
+            reused.update(lookup(missing))
+        pending = [chunk for chunk in fresh if chunk["chunk"] not in reused]
+        ready = [chunk for chunk in fresh if chunk["chunk"] in reused]
         written = 0
-        for start in range(0, len(fresh), batch_size):
-            batch = fresh[start : start + batch_size]
+        if ready:
+            written += self.store.upsert(
+                ready, [reused[chunk["chunk"]] for chunk in ready]
+            )
+        batch_size = max(1, int(self.settings.ingest_batch_size))
+        for start in range(0, len(pending), batch_size):
+            batch = pending[start : start + batch_size]
             vectors = self.embeddings.embed_documents(
                 [chunk["chunk"] for chunk in batch]
             )
@@ -862,6 +876,17 @@ class Ingestor:
     def _drop_sidecars(self, source: str) -> None:
         if getattr(self.store, "_rebuild", False):
             return
+        if getattr(self.store, "_incremental", False):
+            digest = ""
+            try:
+                digest, _mtime, _size = file_fingerprint(Path(source))
+            except OSError:
+                entry = self.store.get_manifest(source)
+                digest = str(entry.sha256 or "") if entry is not None else ""
+            defer = getattr(self.store, "_deferred_cache_hashes", None)
+            if digest and isinstance(defer, set):
+                defer.add(digest)
+            return
         delete_sidecars_for_source(
             self.settings.lance_dir,
             source,
@@ -923,23 +948,33 @@ class Ingestor:
     ) -> int:
         from grain.readers.timed import corpus_scratch
 
-        files = corpus_files(self.settings.raw_docs_dir, self.paths, strict=True)
+        if self.plan is not None and not self.plan.ops:
+            return 0
+        files = (
+            []
+            if self.plan is not None
+            else corpus_files(self.settings.raw_docs_dir, self.paths, strict=True)
+        )
         if self._store is None:
             self._store = open_store_for_write(self.settings, rebuild=rebuild)
 
         def after_commit() -> None:
-            if self.paths:
-                return
-            drop_orphan_active_sidecars(self.settings, files)
+            if self._reconcile:
+                keep = getattr(self.store, "list_sources", lambda: [])()
+                drop_orphan_active_sidecars(self.settings, keep)
+            else:
+                drop = getattr(self.store, "drop_deferred_cache", None)
+                if callable(drop):
+                    drop()
             drop_stale_write_temps(structure_root(self.settings), max_age_s=0)
             listing = getattr(self.store, "list_document_index", None)
             if rebuild and callable(listing):
-                keep = {
+                keep_keys = {
                     str(row.get("parse_cache_key") or "")
                     for row in listing()
                     if str(row.get("parse_cache_key") or "")
                 }
-                drop_unreferenced_parse_cache(self.settings, keep)
+                drop_unreferenced_parse_cache(self.settings, keep_keys)
 
         with corpus_scratch(self.settings):
             if isinstance(self.store, CorpusStore):
@@ -955,12 +990,69 @@ class Ingestor:
                 after_commit()
             return written
 
+    def _plan_paths(self, plan) -> list[Path]:
+        from grain.changes import CHANGE_REMOVE, CHANGE_RENAME, ChangeError
+        from grain.store.corpus import source_key_to_path
+
+        files: list[Path] = []
+        seen: set[str] = set()
+
+        def add_path(source_key: str) -> None:
+            host = source_key_to_path(source_key, self.store._roots)
+            key = str(host)
+            if key in seen:
+                return
+            seen.add(key)
+            files.append(host)
+
+        for op in plan.ops:
+            if op.kind == CHANGE_RENAME:
+                add_path(op.new_key)
+                for promo in op.promote:
+                    add_path(promo)
+                continue
+            if op.kind == CHANGE_REMOVE:
+                host = source_key_to_path(op.source_key, self.store._roots)
+                if host.exists():
+                    raise ChangeError("targeted deletion is not confirmed")
+                for promo in op.promote:
+                    add_path(promo)
+                continue
+            add_path(op.source_key)
+            for promo in op.promote:
+                add_path(promo)
+        return files
+
+    def _apply_plan(self, plan) -> list[Path]:
+        from grain.changes import CHANGE_REMOVE, CHANGE_RENAME
+        from grain.store.corpus import source_key_to_path
+
+        for op in plan.ops:
+            if op.kind == CHANGE_RENAME:
+                old_host = source_key_to_path(op.source_key, self.store._roots)
+                new_host = source_key_to_path(op.new_key, self.store._roots)
+                rekey = getattr(self.store, "rekey_source", None)
+                if callable(rekey):
+                    rekey(str(old_host), str(new_host))
+                continue
+            if op.kind == CHANGE_REMOVE:
+                host = source_key_to_path(op.source_key, self.store._roots)
+                if host.exists():
+                    from grain.changes import ChangeError
+
+                    raise ChangeError("targeted deletion is not confirmed")
+                self.store.delete_source(str(host))
+        return self._plan_paths(plan)
+
     def _index_files(self, files, rebuild, on_status, on_progress) -> int:
         from grain.readers.review import load_review
 
         self._needle_policy = None
         review = load_review(self.settings)
         self._stamp = json.dumps(corpus_stamp(self.settings, review), sort_keys=True)
+        if self.plan is not None:
+            files = self._plan_paths(self.plan)
+            self.paths = [str(path) for path in files]
         if self.reader is read_document:
             self._prepare_pdf_readers(files, review)
         drop_stale_write_temps(structure_root(self.settings))
@@ -971,7 +1063,10 @@ class Ingestor:
             )
         else:
             self._require_matching_stamp()
-        if self.paths:
+        if self.plan is not None:
+            files = self._apply_plan(self.plan)
+            self.paths = [str(path) for path in files]
+        if self.paths or self.plan is not None:
             manifest = {}
             for path in files:
                 entry = self.store.get_manifest(str(path))
@@ -1144,6 +1239,14 @@ class Ingestor:
                 continue
 
             existing = manifest.get(source)
+            if (
+                existing is not None
+                and existing.sha256
+                and existing.sha256 != sha256
+            ):
+                defer = getattr(self.store, "_deferred_cache_hashes", None)
+                if isinstance(defer, set):
+                    defer.add(existing.sha256)
             prefer_matches = (
                 not preferred_reader
                 or existing is None
@@ -1336,24 +1439,6 @@ class Ingestor:
                 )
                 continue
 
-            try:
-                wrote = self.sync_file(packaged) if packaged else 0
-                if not packaged:
-                    self._clear_source_content(source)
-                written += wrote
-            except Exception as exc:
-                self._mark_failed(
-                    source=source,
-                    sha256=sha256,
-                    mtime=mtime,
-                    size=size,
-                    error=f"upsert: {exc}",
-                    label=str(file),
-                    reader=reader_id,
-                    fallback_from=fallback_from,
-                )
-                continue
-
             if doc is None:
                 self._mark_failed(
                     source=source,
@@ -1375,6 +1460,24 @@ class Ingestor:
                     mtime=mtime,
                     size=size,
                     error=f"sidecar: {exc}",
+                    label=str(file),
+                    reader=reader_id,
+                    fallback_from=fallback_from,
+                )
+                continue
+
+            try:
+                wrote = self.sync_file(packaged) if packaged else 0
+                if not packaged:
+                    self._clear_source_content(source)
+                written += wrote
+            except Exception as exc:
+                self._mark_failed(
+                    source=source,
+                    sha256=sha256,
+                    mtime=mtime,
+                    size=size,
+                    error=f"upsert: {exc}",
                     label=str(file),
                     reader=reader_id,
                     fallback_from=fallback_from,

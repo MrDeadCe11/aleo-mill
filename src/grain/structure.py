@@ -614,6 +614,23 @@ def _corpus_root(lance_dir: Path, corpus_id: str | None) -> Path | None:
     return path if path.is_dir() else None
 
 
+def drop_cache_for_sha256(
+    lance_dir: Path,
+    sha256: str,
+    *,
+    corpus_id: str | None = None,
+    settings: Settings | None = None,
+) -> int:
+    """Drop parse and compare cache files for one content hash."""
+    bound = corpus_id or (bound_corpus_id(settings) if settings is not None else None)
+    corpus = _corpus_root(lance_dir, bound)
+    if corpus is None or not sha256:
+        return 0
+    removed = _delete_cache_for_sha(corpus / "parse_cache", sha256)
+    removed += _delete_cache_for_sha(corpus / "compare_cache", sha256)
+    return removed
+
+
 def _delete_cache_for_sha(directory: Path, sha256: str) -> int:
     if not directory.is_dir() or not sha256:
         return 0

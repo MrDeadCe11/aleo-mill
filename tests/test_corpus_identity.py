@@ -530,14 +530,16 @@ class CorpusIdentityTests(unittest.TestCase):
                 )
             finally:
                 con.close()
-            self.assertEqual(after, before)
             self.assertGreater(before, 0)
+            self.assertEqual(after, before)
             reopened = open_store(settings)
             self.assertGreater(reopened.count(), 0)
             self.assertIn(
                 SECRET,
                 reopened.resolve(reopened.ids_for_source(str(path.resolve())))[0]["text"],
             )
+            pending = reopened._con.execute("SELECT count(*) FROM pending_ops").fetchone()
+            self.assertEqual(int(pending[0]), 1)
 
     def test_unnormalized_source_key_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
