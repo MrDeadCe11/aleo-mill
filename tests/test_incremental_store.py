@@ -280,9 +280,10 @@ class IncrementalStoreTests(unittest.TestCase):
                     pass
 
                 if label == "before_lance":
-                    with patch.object(
-                        store,
-                        "upsert",
+                    # `pending_ops` is recorded at the first write, so crash
+                    # between that marker and the first Lance mutation.
+                    with patch(
+                        "grain.store.corpus.add_span_rows",
                         side_effect=Crash("crash before lance"),
                     ):
                         with self.assertRaises(Crash):
@@ -471,6 +472,8 @@ class IncrementalStoreTests(unittest.TestCase):
             writer = open_store_for_write(settings)
             try:
                 with writer.ingest_session(settings, rebuild=False):
+                    # Raw table writes bypass the store, which arms recovery.
+                    writer._arm_write()
                     tbl = writer._open_table()
                     assert tbl is not None
                     dim = tbl.schema.field("vector").type.list_size

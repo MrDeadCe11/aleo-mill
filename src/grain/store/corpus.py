@@ -17,13 +17,11 @@ import uuid
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import timedelta
 from pathlib import Path
 from typing import Any
 import warnings
 
 import lancedb
-from lancedb.index import FTS
 
 from grain.needles.model import Needle, normalize_needle
 from grain.store.lifecycle import (
@@ -37,7 +35,9 @@ from grain.store.lifecycle import (
     generation_root,
     is_disk_full,
     mark_retired,
+    record_retirement,
     spans_generation_dir,
+    start_retirement_clock,
     sweep_generations,
 )
 from grain.store.locking import WriterBusyError, corpus_writer_lock
@@ -72,7 +72,16 @@ from grain.store.sqlite import (
     read_pending_ops,
     user_version,
 )
-from grain.store.table import _IN_BATCH_SIZE, _sql_quote
+from grain.store.table import (
+    _IN_BATCH_SIZE,
+    _sql_quote,
+    build_indexes,
+    compact_and_prune,
+    compact_table,
+    indexes_healthy,
+    needs_compaction,
+    release_pinned_version,
+)
 from mill.config import Settings
 from mill.stamp import index_stamp_for
 from mill.version import INDEX_VERSION
@@ -959,6 +968,10 @@ class CorpusStore:
         self._span_writes = 0
         self._revision, self._spans_gen, self._spans_lance_version = read_active_state(con)
         self._writer_owner: int | None = None
+        self._pending_armed = False
+        self._session_version = 0
+        self._session_revision = 0
+        self._session_changes = 0
 
     def _read_revision(self) -> int:
         row = self._con.execute(
@@ -1018,9 +1031,12 @@ class CorpusStore:
                     self._table = None
             elif tbl is None:
                 raise CorpusError("span table is missing")
-            elif int(tbl.version) != version:
-                tbl.restore(version)
-                self._table = None
+            else:
+                release_pinned_version(tbl)
+                if int(tbl.version) != version:
+                    tbl.restore(version)
+                    self._table = None
+                chmod_private_tree(generation_root(self._corpus_root(), gen))
             _fsync_lance(generation_root(self._corpus_root(), gen))
         except Exception as exc:
             self._disk_full(exc)
@@ -1040,6 +1056,31 @@ class CorpusStore:
                 self._con.execute("ROLLBACK")
             raise
         self._db = self._table = None
+        if version > 0 and published != version:
+            record_retirement(generation_root(self._corpus_root(), gen), published)
+
+    def _arm_write(self) -> None:
+        """Durably record `pending_ops` before the first write of a session."""
+        if not self._incremental or self._pending_armed:
+            return
+        if self._con.total_changes != self._session_changes:
+            raise CorpusError("incremental write started before recovery was armed")
+        # The transaction is still empty, so ending it writes nothing.
+        self._con.execute("ROLLBACK")
+        self._con.execute(
+            "INSERT INTO pending_ops "
+            "(one, spans_gen, committed_lance_version) VALUES (1, ?, ?)",
+            (self._spans_gen, self._session_version),
+        )
+        self._pending_armed = True
+        self._con.execute("BEGIN IMMEDIATE")
+
+    def _write(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
+        self._arm_write()
+        return self._con.execute(sql, params)
+
+    def _exists(self, sql: str, params: Sequence[Any] = ()) -> bool:
+        return self._con.execute(sql, params).fetchone() is not None
 
     def rebind(self, settings: Settings) -> None:
         if self._staging is not None:
@@ -1098,6 +1139,30 @@ class CorpusStore:
             immediate=immediate,
         )
 
+    def _reclaim_expired(self) -> None:
+        from grain.store.maintenance import reclaim_expired
+
+        self._sweep_generations()
+        reclaim_expired(self)
+
+    def reclaim_expired(self) -> None:
+        """Recover interrupted writes and reclaim storage past the grace period."""
+        if not self._require_roots:
+            raise CorpusError("corpus handle is read-only")
+        self._revalidate()
+        try:
+            with corpus_writer_lock(self._corpus_root()):
+                self._recover_pending()
+                self._revalidate()
+                from grain.store.maintenance import sweep_orphan_parse_cache
+
+                self._reclaim_expired()
+                sweep_orphan_parse_cache(self)
+                self._revalidate()
+        except WriterBusyError:
+            # The active writer reclaims on its own pass.
+            return
+
     def purge_retired_generations(self) -> list[int]:
         """Delete every span generation except the live one."""
         if not self._require_roots:
@@ -1140,24 +1205,25 @@ class CorpusStore:
             staged_rebuild_gen: int | None = None
             try:
                 self._recover_pending()
-                self._sweep_generations()
+                if rebuild:
+                    # The outgoing generation is about to be replaced.
+                    self._sweep_generations()
+                else:
+                    self._reclaim_expired()
                 live_gen = _active_spans_gen(self._con)
                 live = spans_generation_dir(
                     corpus_dir(settings.lance_dir, self.corpus_id), live_gen
                 )
-                if not rebuild:
-                    _revision, gen, version = read_active_state(self._con)
-                    self._con.execute(
-                        "INSERT INTO pending_ops "
-                        "(one, spans_gen, committed_lance_version) VALUES (1, ?, ?)",
-                        (gen, version),
-                    )
                 self._con.execute("BEGIN IMMEDIATE")
                 try:
                     self._bind(settings, allow_drift=rebuild)
                     if not rebuild and self.path != live:
                         raise CorpusError("interrupted publication requires recovery")
                     self._allow_drift = rebuild
+                    self._pending_armed = False
+                    self._session_revision = self._revision
+                    self._session_version = self._spans_lance_version
+                    self._session_changes = self._con.total_changes
                     self._rebuild = rebuild
                     self._incremental = not rebuild
                     self._rebuild_rows = []
@@ -1192,6 +1258,9 @@ class CorpusStore:
                         try:
                             chmod_private_tree(gen_root)
                             fsync_tree(gen_root)
+                            # Start the clock early so a crash right after
+                            # COMMIT cannot expose the creation time.
+                            start_retirement_clock(self._corpus_root(), live_gen)
                         except Exception as exc:
                             self._disk_full(exc)
                             raise
@@ -1213,7 +1282,8 @@ class CorpusStore:
                         yield
                         self.finalize_ingest()
                         self._db = self._table = None
-                        self._con.execute("DELETE FROM pending_ops")
+                        if self._pending_armed:
+                            self._con.execute("DELETE FROM pending_ops")
                         try:
                             self._con.execute("COMMIT")
                             committed = True
@@ -1221,6 +1291,12 @@ class CorpusStore:
                             if self._con.in_transaction:
                                 self._con.execute("ROLLBACK")
                             raise
+                        published = read_active_state(self._con)[2]
+                        if published > 1 and published != self._session_version:
+                            record_retirement(
+                                generation_root(self._corpus_root(), live_gen),
+                                published,
+                            )
                 except BaseException:
                     if self._con.in_transaction:
                         self._con.execute("ROLLBACK")
@@ -1246,9 +1322,13 @@ class CorpusStore:
                     )
                     self._fts_ready = False
                     self._span_writes = 0
+                    self._pending_armed = False
                 if committed and after_commit is not None:
                     after_commit()
                 self._deferred_cache_hashes = set()
+                if committed and self._grace_min() <= 0:
+                    self._reclaim_expired()
+                    self._bind(self.settings, allow_drift=rebuild)
             finally:
                 self._release_writer()
                 lock.__exit__(None, None, None)
@@ -1337,8 +1417,12 @@ class CorpusStore:
         drop.update(str(row["id"]) for row in rows)
         try:
             tbl = self._open_table()
-            if drop and tbl is not None:
-                lance_delete_ids(tbl, list(drop))
+            # Lance commits a new version even when a delete matches nothing.
+            present = lance_existing_ids(tbl, list(drop)) if drop and tbl is not None else set()
+            if present or rows:
+                self._arm_write()
+            if present and tbl is not None:
+                lance_delete_ids(tbl, sorted(present))
                 self._table = None
                 tbl = self._open_table()
             if rows:
@@ -1481,7 +1565,9 @@ class CorpusStore:
         yield from rows
 
     def _ensure_document(self, source_key: str) -> None:
-        self._con.execute(
+        if self._exists("SELECT 1 FROM documents WHERE source_key = ?", (source_key,)):
+            return
+        self._write(
             "INSERT OR IGNORE INTO documents "
             "(source_key, sha256, mtime, size, status) VALUES (?, '', 0, 0, 'ok')",
             (source_key,),
@@ -1561,10 +1647,11 @@ class CorpusStore:
             )
             self._fts_ready = False
             self._note_span_write(tbl)
-        self._con.execute(
-            "UPDATE corpus_meta SET embedding_dim = ? WHERE one = 1",
-            (dim,),
-        )
+        if stored_dim != dim:
+            self._write(
+                "UPDATE corpus_meta SET embedding_dim = ? WHERE one = 1",
+                (dim,),
+            )
         self._bump_revision()
         return len(rows)
 
@@ -1617,6 +1704,8 @@ class CorpusStore:
                 )
                 if prior != desired[cid]:
                     grouped.setdefault(desired[cid], []).append(cid)
+        if grouped:
+            self._arm_write()
         for (role, headings), changed in grouped.items():
             for start in range(0, len(changed), _IN_BATCH_SIZE):
                 batch = changed[start : start + _IN_BATCH_SIZE]
@@ -1636,6 +1725,7 @@ class CorpusStore:
         self._ensure_writable()
         unique = list(dict.fromkeys(str(cid) for cid in ids))
         drop = set(unique)
+        present = self.existing_ids(unique) if unique else set()
         if drop and self._rebuild_rows:
             self._rebuild_rows = [
                 row for row in self._rebuild_rows if str(row.get("id") or "") not in drop
@@ -1646,8 +1736,10 @@ class CorpusStore:
             tbl = self._open_table()
             if tbl is not None and unique:
                 lance_delete_ids(tbl, unique)
+        before = self._con.total_changes
         self.delete_needles_for_ids(unique)
-        self._bump_revision()
+        if present or self._con.total_changes != before:
+            self._bump_revision()
 
     def vector_search(
         self,
@@ -1816,7 +1908,27 @@ class CorpusStore:
         duplicate_of = ""
         if entry.duplicate_of:
             duplicate_of = self._key_for(entry.duplicate_of)
-        self._con.execute(
+        values = (
+            key,
+            entry.sha256,
+            float(entry.mtime),
+            int(entry.size),
+            int(entry.chunk_count),
+            entry.doc_date,
+            entry.status,
+            duplicate_of,
+            entry.stamp,
+            entry.error,
+            entry.reader,
+            entry.fallback_from,
+            entry.review_tags,
+        )
+        current = self._con.execute(
+            self._DOCUMENT_SELECT + " WHERE source_key = ?", (key,)
+        ).fetchone()
+        if current is not None and tuple(current) == values:
+            return
+        self._write(
             "INSERT INTO documents ("
             "source_key, sha256, mtime, size, chunk_count, doc_date, status, "
             "duplicate_of, stamp, error, reader, fallback_from, parse_cache_key, review_tags"
@@ -1829,30 +1941,22 @@ class CorpusStore:
             "fallback_from=excluded.fallback_from, review_tags=excluded.review_tags, "
             "parse_cache_key=CASE WHEN excluded.parse_cache_key = '' "
             "THEN documents.parse_cache_key ELSE excluded.parse_cache_key END",
-            (
-                key,
-                entry.sha256,
-                float(entry.mtime),
-                int(entry.size),
-                int(entry.chunk_count),
-                entry.doc_date,
-                entry.status,
-                duplicate_of,
-                entry.stamp,
-                entry.error,
-                entry.reader,
-                entry.fallback_from,
-                entry.review_tags,
-            ),
+            values,
         )
         self._bump_revision()
 
     def set_parse_cache_key(self, source: str, cache_key: str) -> None:
         self._ensure_writable()
         key = self._key_for(source)
-        self._con.execute(
+        value = str(cache_key or "")
+        if not self._exists(
+            "SELECT 1 FROM documents WHERE source_key = ? AND parse_cache_key != ?",
+            (key, value),
+        ):
+            return
+        self._write(
             "UPDATE documents SET parse_cache_key = ? WHERE source_key = ?",
-            (str(cache_key or ""), key),
+            (value, key),
         )
         self._bump_revision()
 
@@ -1868,7 +1972,9 @@ class CorpusStore:
     def delete_manifest(self, source: str) -> None:
         self._ensure_writable()
         key = self._key_for(source)
-        self._con.execute("DELETE FROM documents WHERE source_key = ?", (key,))
+        if not self._exists("SELECT 1 FROM documents WHERE source_key = ?", (key,)):
+            return
+        self._write("DELETE FROM documents WHERE source_key = ?", (key,))
         self._bump_revision()
 
     def list_manifest(self) -> list[FileManifest]:
@@ -1986,9 +2092,15 @@ class CorpusStore:
 
     def write_stamp(self, stamp: str) -> None:
         self._ensure_writable()
-        self._con.execute(
+        values = (str(stamp), str(self.settings.embedding_model))
+        if self._exists(
+            "SELECT 1 FROM corpus_meta WHERE one = 1 AND stamp = ? AND embedding_model = ?",
+            values,
+        ):
+            return
+        self._write(
             "UPDATE corpus_meta SET stamp = ?, embedding_model = ? WHERE one = 1",
-            (str(stamp), str(self.settings.embedding_model)),
+            values,
         )
         self._bump_revision()
 
@@ -1997,13 +2109,33 @@ class CorpusStore:
         if not needles:
             return 0
         written = 0
+        changed = False
         for needle in needles:
             if not needle.key or not needle.span_id:
                 continue
             key = self._key_for(needle.source)
             self._ensure_document(key)
             row_id = needle.row_id()
-            self._con.execute(
+            values = (
+                row_id,
+                needle.key,
+                needle.raw,
+                needle.kind,
+                needle.span_id,
+                key,
+                1 if needle.is_alt else 0,
+                float(needle.confidence),
+            )
+            written += 1
+            current = self._con.execute(
+                "SELECT id, key, raw, kind, span_id, source_key, is_alt, confidence "
+                "FROM needles WHERE id = ?",
+                (row_id,),
+            ).fetchone()
+            if current is not None and tuple(current) == values:
+                continue
+            changed = True
+            self._write(
                 "INSERT INTO needles ("
                 "id, key, raw, kind, span_id, source_key, is_alt, confidence"
                 ") VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
@@ -2011,19 +2143,9 @@ class CorpusStore:
                 "key=excluded.key, raw=excluded.raw, kind=excluded.kind, "
                 "span_id=excluded.span_id, source_key=excluded.source_key, "
                 "is_alt=excluded.is_alt, confidence=excluded.confidence",
-                (
-                    row_id,
-                    needle.key,
-                    needle.raw,
-                    needle.kind,
-                    needle.span_id,
-                    key,
-                    1 if needle.is_alt else 0,
-                    float(needle.confidence),
-                ),
+                values,
             )
-            written += 1
-        if written:
+        if changed:
             self._bump_revision()
         return written
 
@@ -2033,7 +2155,9 @@ class CorpusStore:
     def delete_needles_for_source(self, source: str) -> None:
         self._ensure_writable()
         key = self._key_for(source)
-        self._con.execute("DELETE FROM needles WHERE source_key = ?", (key,))
+        if not self._exists("SELECT 1 FROM needles WHERE source_key = ? LIMIT 1", (key,)):
+            return
+        self._write("DELETE FROM needles WHERE source_key = ?", (key,))
         self._bump_revision()
 
     def delete_needles_for_ids(self, span_ids: Sequence[str]) -> None:
@@ -2044,7 +2168,12 @@ class CorpusStore:
         for start in range(0, len(unique), _IN_BATCH_SIZE):
             batch = unique[start : start + _IN_BATCH_SIZE]
             placeholders = ", ".join("?" for _ in batch)
-            self._con.execute(
+            if not self._exists(
+                f"SELECT 1 FROM needles WHERE span_id IN ({placeholders}) LIMIT 1",
+                batch,
+            ):
+                continue
+            self._write(
                 f"DELETE FROM needles WHERE span_id IN ({placeholders})",
                 batch,
             )
@@ -2092,7 +2221,9 @@ class CorpusStore:
 
     def clear_needles(self) -> None:
         self._ensure_writable()
-        self._con.execute("DELETE FROM needles")
+        if not self._exists("SELECT 1 FROM needles LIMIT 1"):
+            return
+        self._write("DELETE FROM needles")
         self._bump_revision()
 
     @contextmanager
@@ -2182,12 +2313,14 @@ class CorpusStore:
             "SELECT sha256 FROM documents WHERE source_key = ?",
             (key,),
         ).fetchone()
+        buffered = len(self._rebuild_rows)
         if self._rebuild_rows:
             self._rebuild_rows = [
                 row
                 for row in self._rebuild_rows
                 if str(row.get("source_key") or "") != key
             ]
+        removed = len(self._rebuild_rows) != buffered
         if self._buffering():
             prior = [
                 str(row["id"])
@@ -2197,12 +2330,16 @@ class CorpusStore:
             tbl = self._open_table()
             if tbl is not None:
                 prior.extend(lance_ids_where(tbl, "source_key", key))
+            removed = removed or any(cid not in self._span_deletes for cid in prior)
             self._span_deletes.update(prior)
         else:
             tbl = self._open_table()
             if tbl is not None:
                 tbl.delete(f"source_key = {_sql_quote(key)}")
-        self._con.execute("DELETE FROM documents WHERE source_key = ?", (key,))
+                removed = True
+        if prior_sha is not None:
+            self._write("DELETE FROM documents WHERE source_key = ?", (key,))
+            removed = True
         if self._incremental:
             digest = str(prior_sha[0] or "") if prior_sha is not None else ""
             if digest:
@@ -2222,7 +2359,8 @@ class CorpusStore:
                 settings=self.settings,
                 con=self._con,
             )
-        self._bump_revision()
+        if removed:
+            self._bump_revision()
 
     def drop_deferred_cache(self) -> None:
         """Drop deferred parse/compare cache after a successful incremental commit."""
@@ -2321,7 +2459,7 @@ class CorpusStore:
             (old_key,),
         ).fetchall()
         if old_doc is not None:
-            self._con.execute(
+            self._write(
                 "INSERT INTO documents ("
                 "source_key, sha256, mtime, size, chunk_count, doc_date, status, "
                 "duplicate_of, stamp, error, reader, fallback_from, parse_cache_key, "
@@ -2338,18 +2476,19 @@ class CorpusStore:
         for needle_id, key, raw, kind, old_span, is_alt, confidence in needles:
             new_span = id_map.get(str(old_span), str(old_span))
             new_id = f"{new_span}|{key}|{int(is_alt)}"
-            self._con.execute("DELETE FROM needles WHERE id = ?", (needle_id,))
-            self._con.execute(
+            self._write("DELETE FROM needles WHERE id = ?", (needle_id,))
+            self._write(
                 "INSERT INTO needles ("
                 "id, key, raw, kind, span_id, source_key, is_alt, confidence"
                 ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (new_id, key, raw, kind, new_span, new_key, int(is_alt), float(confidence)),
             )
         self.delete_source(old_source)
-        self._con.execute(
-            "UPDATE documents SET duplicate_of = ? WHERE duplicate_of = ?",
-            (new_key, old_key),
-        )
+        if self._exists("SELECT 1 FROM documents WHERE duplicate_of = ? LIMIT 1", (old_key,)):
+            self._write(
+                "UPDATE documents SET duplicate_of = ? WHERE duplicate_of = ?",
+                (new_key, old_key),
+            )
         if rewritten:
             if self._rebuild_dim == 0:
                 self._rebuild_dim = len(rewritten[0]["vector"])
@@ -2422,41 +2561,12 @@ class CorpusStore:
         self._bump_revision()
 
     def _optimize_table(self, tbl: lancedb.table.Table | None) -> None:
+        """Compact and prune a staged rebuild table, which no reader can see."""
         if tbl is None:
             return
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", UserWarning)
-                tbl.optimize(
-                    cleanup_older_than=timedelta(0),
-                    delete_unverified=True,
-                )
-            return
-        except Exception:
-            pass
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", UserWarning)
-                tbl.optimize(cleanup_older_than=timedelta(0))
-            return
-        except Exception:
-            pass
-        try:
-            tbl.compact_files()
-        except Exception:
-            pass
-
-    def _index_scalar(
-        self, tbl: lancedb.table.Table, column: str, *, required: bool = False
-    ) -> None:
-        try:
-            from lancedb.index import BTree
-
-            tbl.create_index(column, config=BTree(), replace=True)
-        except Exception:
-            if required:
-                raise
-            pass
+        if not self._rebuild:
+            raise CorpusError("immediate pruning is limited to a staged rebuild")
+        compact_and_prune(tbl)
 
     def _validate_rebuild(self, tbl: lancedb.table.Table | None) -> None:
         stored = 0 if tbl is None else int(tbl.count_rows())
@@ -2491,40 +2601,37 @@ class CorpusStore:
         self._ensure_writable()
         if self._buffering():
             self._flush_rebuild_buffer(force=True)
+        self._table = None
         tbl = self._open_table()
-        version = 0
+        version = 0 if tbl is None else int(tbl.version)
+        if self._incremental and version == self._session_version:
+            if tbl is None or indexes_healthy(tbl):
+                if (
+                    self._read_revision() == self._session_revision
+                    and self._pending_armed
+                ):
+                    self._bump_revision()
+                return
+        self._arm_write()
         try:
-            if tbl is not None and tbl.count_rows() > 0 and self._rebuild:
-                self._optimize_table(tbl)
-                self._table = None
-                tbl = self._open_table()
-            if tbl is not None and tbl.count_rows() > 0:
-                tbl.create_index(
-                    "text",
-                    config=FTS(with_position=True, lower_case=True, remove_stop_words=True),
-                    replace=True,
-                )
-                self._index_scalar(tbl, "id", required=self._rebuild or self._incremental)
-                self._index_scalar(
-                    tbl, "source_key", required=self._rebuild or self._incremental
-                )
-                self._fts_ready = True
+            if tbl is not None:
+                if tbl.count_rows() > 0:
+                    if self._rebuild:
+                        self._optimize_table(tbl)
+                    elif needs_compaction(tbl):
+                        compact_table(tbl)
+                    self._table = None
+                    tbl = self._open_table()
+                build_indexes(tbl)
+                self._fts_ready = tbl.count_rows() > 0
                 if self._rebuild:
                     self._optimize_table(tbl)
-            elif tbl is not None:
-                for index in tbl.list_indices():
-                    tbl.drop_index(index.name)
-                if self._rebuild:
-                    self._optimize_table(tbl)
-                self._fts_ready = False
         except Exception as exc:
             if self._rebuild or self._incremental:
                 self._disk_full(exc)
             raise
-        if tbl is not None:
-            version = int(tbl.version)
-            self._span_writes = 0
-            self._table = None
+        self._span_writes = 0
+        self._table = None
         tbl = self._open_table()
         if tbl is not None:
             version = int(tbl.version)
@@ -2591,7 +2698,7 @@ class CorpusStore:
         return found
 
     def _bump_revision(self) -> None:
-        self._con.execute(
+        self._write(
             "UPDATE active_state SET revision = revision + 1 WHERE one = 1"
         )
         self._revision = self._read_revision()

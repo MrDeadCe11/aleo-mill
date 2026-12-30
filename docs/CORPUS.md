@@ -17,7 +17,11 @@ in the same run. Unchanged files whose sidecar still matches stored span
 metadata are skipped without re-embedding. A missing or unreadable corpus directory aborts ingest; a
 successfully scanned empty directory clears the old entries and releases
 unused Lance data and search indexes. Targeted ingest does not reconcile
-unselected paths.
+unselected paths. An ingest with nothing to change writes nothing to the index.
+
+Deleted content leaves search results at once. Old copies on disk are reclaimed
+by a later ingest after `LANCE_CLEANUP_GRACE_MIN` (default 10 minutes). To
+reclaim them now, run `uv run aleo-mill maintenance purge`.
 
 ## Layout
 

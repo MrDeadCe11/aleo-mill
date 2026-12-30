@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 import re
 import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -15,6 +17,7 @@ DEFAULT_REBUILD_HEADROOM_BYTES = 64 * 1024 * 1024
 DEFAULT_CLEANUP_GRACE_MIN = 10
 _GEN_DIR_RE = re.compile(r"^spans_g([1-9][0-9]*)$")
 _PRIVATE_DIR = 0o700
+RETIREMENT_LOG = "retired_versions.json"
 
 
 class RebuildError(RuntimeError):
@@ -141,6 +144,11 @@ def fsync_tree(path: Path) -> None:
 
 def mark_retired(corpus_root: Path, gen: int) -> None:
     """Start the cleanup grace clock when a generation stops being live."""
+    start_retirement_clock(corpus_root, gen)
+
+
+def start_retirement_clock(corpus_root: Path, gen: int) -> None:
+    """Stamp `gen` with the current time; grace is measured from this stamp."""
     root = generation_root(corpus_root, gen)
     if root.is_dir() and not root.is_symlink():
         now = time.time()
@@ -185,3 +193,60 @@ def drop_generation(corpus_root: Path, gen: int) -> None:
     target = generation_root(corpus_root, gen)
     if target.exists() and not target.is_symlink():
         shutil.rmtree(target)
+
+
+# Each entry `(below, at)` says every Lance version < `below` stopped being
+# live no later than epoch second `at`. Entries ascend by `below`.
+
+
+def read_retirements(gen_root: Path) -> list[tuple[int, float]]:
+    """Return recorded retirements. An unreadable log restarts the grace clock."""
+    path = Path(gen_root) / RETIREMENT_LOG
+    if path.is_symlink():
+        raise OSError("retirement log is a symlink")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except ValueError:
+        return []
+    try:
+        entries = [(int(below), float(at)) for below, at in raw["retired"]]
+    except (KeyError, TypeError, ValueError):
+        return []
+    return sorted(entries)
+
+
+def write_retirements(gen_root: Path, entries: list[tuple[int, float]]) -> None:
+    path = Path(gen_root) / RETIREMENT_LOG
+    if not entries:
+        path.unlink(missing_ok=True)
+        return
+    fd, tmp_name = tempfile.mkstemp(prefix=".retired.", suffix=".tmp", dir=gen_root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"retired": [[below, at] for below, at in entries]}, handle)
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def record_retirement(gen_root: Path, head: int, *, now: float | None = None) -> list[tuple[int, float]]:
+    """Start the grace clock for every version older than the published `head`."""
+    entries = read_retirements(gen_root)
+    if entries and entries[-1][0] >= head:
+        return entries
+    at = time.time() if now is None else now
+    if entries:
+        at = max(at, entries[-1][1])
+    entries.append((int(head), at))
+    write_retirements(gen_root, entries)
+    return entries
+
+
+def retired_at(entries: list[tuple[int, float]], version: int) -> float | None:
+    for below, at in entries:
+        if version < below:
+            return at
+    return None

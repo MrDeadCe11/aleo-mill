@@ -486,6 +486,8 @@ class CorpusIdentityTests(unittest.TestCase):
                 )
             finally:
                 con.close()
+            # A no-op ingest writes nothing, so give the failing run real work.
+            _write_doc(settings, "second.txt", "Unpublished addition.")
             with patch(
                 "grain.store.corpus._fsync_lance",
                 side_effect=OSError("disk"),

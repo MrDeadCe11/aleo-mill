@@ -1037,6 +1037,7 @@ def _compare_readers(
         "kind": "report",
         "schema_version": REPORT_SCHEMA_VERSION,
         "ts": datetime.now(timezone.utc).isoformat(),
+        "root": str(Path(settings.raw_docs_dir).resolve()),
         "files": len(pdfs),
         "readers_raw": readers_raw,
         "readers_disable": disable_raw,

@@ -17,7 +17,7 @@ Every file Mill or a library it calls can leave on disk: where it lives, what it
 - **Permissions:** CLI and GUI set `umask 077` at entry. Corpus directories are `0700`. SQLite opens, Lance publication, compare reports, run logs, exports, parse-cache temps, and `.env` writes set owner-only modes (`0600` files, `0700` dirs). `aleo-mill maintenance check-perms` reports paths with group or other bits; `--fix` sets `0600`/`0700`. Raw documents keep their source modes.
 - **Encryption:** none in Mill. Full-disk encryption is a deployment requirement.
 - **Only a full ingest reconciles missing documents.** `Ingestor.run` without `paths` checks for deleted sources. Targeted ingest, including GUI import, can replace or remove indexed content for selected sources but does not reconcile other missing files. Targeted ingest looks up `documents` by `source_key` and `sha256` and does not scan the full documents table.
-- **`ChangeBatch` is the incremental write seam.** `grain.changes.plan_changes` validates `add` / `edit` / `remove` / `rename` on `source_key`s. `ingest_changes` applies a non-empty batch through the recoverable writer. An empty batch is a no-op and does not scan the root. Stale bindings, private corpus state, staging names, hidden or unsupported files, and symlink escapes are rejected. CLI and GUI incremental ingest, including a full-root scan, submit differences through that batch. A full scan is not a rebuild.
+- **`ChangeBatch` is the incremental write seam.** `grain.changes.plan_changes` validates `add` / `edit` / `remove` / `rename` on `source_key`s. `ingest_changes` applies a non-empty batch through the recoverable writer. An empty batch is a no-op and does not scan the root. When a full scan finds nothing to apply, it still recovers interrupted writes, repairs unhealthy indexes, reclaims expired storage, and drops orphaned parse cache. Stale bindings, private corpus state, staging names, hidden or unsupported files, and symlink escapes are rejected. CLI and GUI incremental ingest, including a full-root scan, submit differences through that batch. A full scan is not a rebuild.
 - **Reconciliation is a read-only plan.** `plan_reconciliation` compares a verified root scan with Lance `spans`, SQLite `documents` and `needles`, and `parse_cache` blobs independently. A populated `documents` table is not treated as proof that spans or needles match. An empty readable root may plan pruning. A missing mount, permission error, changed root identity, or partial scan suppresses pruning.
 - **Archive clear:** no run-log archive, export or clear exists yet. Phase 4 adds it. "Archive clear" below states what the planned clear must touch; today no code path clears anything.
 - **Console output:** diagnostics go to stdout or stderr. Query runs are recorded separately in JSONL, including errors.
@@ -26,16 +26,17 @@ Every file Mill or a library it calls can leave on disk: where it lives, what it
 
 | Artifact | Sensitivity | Document removal (full ingest) | Archive clear |
 | --- | --- | --- | --- |
-| Lance spans table and FTS index (`generations/spans_g<N>/lance`) | Content | Logical deletion; physical cleanup is best effort | Not touched |
-| Retired span generations | Content | Kept for `LANCE_CLEANUP_GRACE_MIN`, then deleted on a later write | Not touched |
+| Lance spans table and FTS index (`generations/spans_g<N>/lance`) | Content | Logical deletion at commit; old versions reclaimed after `LANCE_CLEANUP_GRACE_MIN` or by `maintenance purge` | Not touched |
+| Retired span generations | Content | Kept for `LANCE_CLEANUP_GRACE_MIN`, then deleted on a later ingest or by `maintenance purge` | Not touched |
+| `generations/spans_g<N>/retired_versions.json` | Public (version numbers and times) | Not per document | Not touched |
 | `corpora/<id>/writer.lock` | Metadata | Not per document | Not touched |
 | `corpora/registry.json` | Metadata | Not per document | Not touched |
-| `corpora/<id>/state.db` documents, stamp, roots | Metadata | Row deleted | Not touched |
-| `corpora/<id>/state.db` needles | Content | Rows deleted | Not touched |
+| `corpora/<id>/state.db` documents, stamp, roots | Metadata | Row deleted; WAL truncated after grace; `maintenance purge` vacuums | Not touched |
+| `corpora/<id>/state.db` needles | Content | Rows deleted; WAL truncated after grace; `maintenance purge` vacuums | Not touched |
 | Parse cache | Content | Deleted | Not touched |
 | Compare cache | Content | Deleted | Not touched |
 | Atomic-write temps | Content | Not tied to documents | Not touched |
-| Reader-diff reports | Content (samples) | **Kept** until the next compare | Not touched |
+| Reader-diff reports | Content (samples) | **Kept** until the next compare or `maintenance purge` | Not touched |
 | Run logs | Queries, metadata, potentially sensitive error text | **Kept** | Target of the Phase 4 clear |
 | Eval scorecards and audit reports | Queries, metadata | **Kept** | Not touched |
 | Needle overrides, discovered candidates, phrases (`state.db`) | Content (samples) | **Kept** | Not touched |
@@ -49,26 +50,30 @@ Every file Mill or a library it calls can leave on disk: where it lives, what it
 
 ## Index (new corpora under `LANCE_DIR/corpora/<id>/`)
 
-`open_store` binds a corpus through `registry.json` or `CORPUS_ID`, opens an existing `state.db` without creating or migrating it, and reads only the Lance `spans` table. Documents, needles, roots and the stamp live in SQLite. Span rows store `source_key` (`default:<posix_rel_path>`), not a host path. Host paths are resolved through `corpus_roots` at OS boundaries. A missing or unreadable registry, unknown schema versions, missing or incomplete stamps, missing span tables, unpublished Lance versions and remapped roots fail closed with a non-sensitive diagnostic. Rejected queries are not written to the run log. Live spans sit at `corpora/<id>/generations/spans_g<N>/lance` for `active_state.spans_gen`. Readers pin `active_state.spans_lance_version` and reopen when `spans_gen` or the revision advances. Incremental ingest records `pending_ops`, writes the live generation in bounded Arrow batches, refreshes FTS and scalar indexes without pruning versions, fsyncs the generation, then publishes `spans_lance_version` and clears `pending_ops` in one SQLite commit. A crash or failed fsync before that commit leaves the previous revision live; the next writer restores Lance to the recorded version, fsyncs, and publishes the restore version without bumping the logical revision. Identical parse-cache keys skip PDF reads. Identical embedding input reuses stored vectors, including after rename or ordinal shift. Moving a root mount updates `corpus_roots` only. A full rebuild stages `spans_g<N+1>`, writes bounded Arrow batches, builds FTS and scalar indexes, fsyncs the new generation, then publishes `spans_gen=N+1` in one SQLite commit. A failed fsync or a crash before that commit leaves `spans_g<N>` live. The next writer sweeps an abandoned `spans_g<N+1>`. Retired generations stay for `LANCE_CLEANUP_GRACE_MIN` (default 10 minutes). Search never builds FTS or scalar indexes; a missing FTS index warns and falls back to vector plus SQLite needle search. `needles apply` holds `writer.lock`, loads needle policy, reads spans, and replaces `needle_overrides` (when supplied), `needles`, and `needle_phrases` in one SQLite transaction. It does not write Lance. Rebuild disk preflight uses 1.2× the live generation plus `LANCE_REBUILD_HEADROOM_BYTES`. Writers take `corpora/<id>/writer.lock`. A missing `registry.json` with leftover corpus directories fails closed.
+`open_store` binds a corpus through `registry.json` or `CORPUS_ID`, opens an existing `state.db` without creating or migrating it, and reads only the Lance `spans` table. Documents, needles, roots and the stamp live in SQLite. Span rows store `source_key` (`default:<posix_rel_path>`), not a host path. Host paths are resolved through `corpus_roots` at OS boundaries. A missing or unreadable registry, unknown schema versions, missing or incomplete stamps, missing span tables, unpublished Lance versions and remapped roots fail closed with a non-sensitive diagnostic. Rejected queries are not written to the run log. Live spans sit at `corpora/<id>/generations/spans_g<N>/lance` for `active_state.spans_gen`. Readers pin `active_state.spans_lance_version` and reopen when `spans_gen` or the revision advances. Incremental ingest records `pending_ops` at its first write, writes the live generation in bounded Arrow batches, rebuilds FTS and scalar indexes only when spans changed or indexes are unhealthy, and does not prune versions before publishing. It fsyncs the generation, then publishes `spans_lance_version` and clears `pending_ops` in one SQLite commit. A crash or failed fsync before that commit leaves the previous revision live; the next writer restores Lance to the recorded version, fsyncs, and publishes the restore version without bumping the logical revision. Identical parse-cache keys skip PDF reads. Identical embedding input reuses stored vectors, including after rename or ordinal shift. Moving a root mount updates `corpus_roots` only. A full rebuild stages `spans_g<N+1>`, writes bounded Arrow batches, builds FTS and scalar indexes, fsyncs the new generation, then publishes `spans_gen=N+1` in one SQLite commit. A failed fsync or a crash before that commit leaves `spans_g<N>` live. The next writer sweeps an abandoned `spans_g<N+1>`. Retired generations stay for `LANCE_CLEANUP_GRACE_MIN` (default 10 minutes). Search never builds FTS or scalar indexes; a missing FTS index warns and falls back to vector plus SQLite needle search. `needles apply` holds `writer.lock`, loads needle policy, reads spans, and replaces `needle_overrides` (when supplied), `needles`, and `needle_phrases` in one SQLite transaction. It does not write Lance. Rebuild disk preflight uses 1.2× the live generation plus `LANCE_REBUILD_HEADROOM_BYTES`. Writers take `corpora/<id>/writer.lock`. A missing `registry.json` with leftover corpus directories fails closed.
 
 Storage is `CorpusStore` only: LanceDB holds `spans`, and SQLite WAL `state.db` holds documents, needles, roots and the stamp.
 
-**Versions and cleanup.** Deleting a row removes it from the current logical view. Older versions, fragments and index files can still contain its data. Incremental `finalize_ingest` refreshes FTS and scalar indexes and does not call `optimize()`, so the recorded rollback version stays available. Rebuild still attempts cleanup on the staged generation. `rebuild()` stages a new span generation and clears SQLite document and needle rows, not a secure erase. The previous generation stays until the cleanup grace expires. Physical Lance version reclamation is deferred to checkpoint 3D.
+**No-op ingest.** When nothing changed and the FTS and scalar indexes are healthy, ingest creates no Lance version and writes nothing to `state.db`. Identical document, needle and stamp writes are skipped. Index, compaction and cleanup errors abort the operation.
+
+**Versions and cleanup.** A confirmed deletion leaves live results when its batch commits, or at the next full reconciliation. Older Lance versions, fragments and index files can still hold its data. After each publication, `generations/spans_g<N>/retired_versions.json` records when the superseded versions stopped being live. Grace (`LANCE_CLEANUP_GRACE_MIN`, default 10 minutes) runs from that time. Versions with no record start their clock at the next maintenance pass. Each incremental ingest session, and each full scan with nothing to apply, repairs unhealthy indexes, reclaims expired versions and generations, rewrites fragments that hold deleted rows, and truncates a WAL idle for longer than grace. Cleanup runs under `writer.lock` behind `pending_ops`, only when the Lance head equals `active_state.spans_lance_version`, and does not bump the revision. Pruning and compaction are separate steps. Expired versions are pruned first; compaction then publishes a new version, and the version it replaces gets its own grace period, so deleted rows it still held are freed by a later pass. Pruning leaves fragments unchanged and pins the published version with a temporary Lance tag so recovery can always restore it. A rebuild only sweeps expired and abandoned generations before staging. A rebuild prunes its staged generation before publishing it. Freed SQLite pages can hold deleted rows until a purge.
+
+**Purge.** `aleo-mill maintenance purge` takes `writer.lock` for the bound corpus and ignores grace. It rewrites fragments with deleted rows, rebuilds indexes, removes every older Lance version and retired generation, sweeps unreferenced `parse_cache` and `compare_cache` blobs, prunes rows for removed sources from `reports/*-reader-diff.jsonl`, and runs `PRAGMA wal_checkpoint(TRUNCATE)` and `VACUUM` on `state.db`. A query still reading an old version in another process can fail. An unavailable root, an incomplete scan or an unreadable report stops the purge before anything is removed. Reports written with `--out` outside `reports/`, run logs, and review and needle curation tables are not touched. This is not a secure erase of the underlying disk.
 
 ### Spans table (`spans`)
 
 - **Contents:** span id, chunk text, `source_key`, page, ordinal, role, heading text, float32 vector.
 - **Sensitivity:** Content.
 - **Retention:** until the source changes, is removed or the index is rebuilt.
-- **Document removal:** `delete_source` deletes the current rows. Old copies may persist as described above.
-- **FTS index:** inverted index of chunk text inside the table directory. Rebuilt with `replace=True` at every finalize. Readers never build FTS or scalar indexes. If FTS is missing, `lexical_search` warns and returns no lexical hits.
+- **Document removal:** `delete_source` deletes the current rows. Old copies persist until grace expires or a purge runs.
+- **FTS index:** inverted index of chunk text inside the table directory. Rebuilt with `replace=True` when spans change or an index is unhealthy. Readers never build FTS or scalar indexes. If FTS is missing, `lexical_search` warns and returns no lexical hits.
 
 ### `state.db` documents and stamp
 
 - **Contents:** `source_key`, sha256, mtime, size, chunk count, document date, status, duplicate-of `source_key`, stamp, error text, reader, fallback reader, `parse_cache_key`, review tags. `corpus_meta` holds corpus id, collection, embedding model and dimension, index version and the JSON stamp. `corpus_roots` maps `default` to the host raw-docs path. `active_state` names the live generation and Lance version. `pending_ops` records an unpublished incremental write. Reader reviews, suggestions, needle overrides, discovered candidates and applied phrases also live in `state.db`.
 - **Sensitivity:** Metadata. Stamp fields are public settings.
 - **Retention:** updated during ingest.
-- **Document removal:** document row deleted by `delete_source`; needles cascade.
+- **Document removal:** document row deleted by `delete_source`; needles cascade. `maintenance purge` vacuums freed pages.
 
 ### `state.db` needles
 
@@ -84,7 +89,7 @@ Storage is `CorpusStore` only: LanceDB holds `spans`, and SQLite WAL `state.db` 
 - **Location:** `corpora/<id>/parse_cache/<doc_sha256>-<reader_id>-<parse_cfg_hash>.json`, written atomically by `write_active_sidecar`. `documents.parse_cache_key` records the file stem. The parse config hash includes the reader config hash and, when set, that source's page prefers.
 - **Contents:** `"schema_version": 1` and the Mill document: source path, reader, every item's text, headings, locator, bbox and provenance. After the SQLite commit, ingest stamps `applied_digest` on the written cache file so a later unchanged skip can avoid re-packaging. Review preference, tags and notes stay in `state.db`.
 - **Sensitivity:** Content. **Permissions:** `0600`.
-- **Retention:** content-addressed, so a rename with the same bytes reuses the cache on incremental ingest. A rebuild re-reads sources and does not load `parse_cache`. Rewritten on re-index. A failed rebuild leaves the live cache in place. After a successful full ingest, the writer lock still held, the orphan sweep removes hashes absent from the scanned root, and a rebuild also drops parse-cache files whose stem is not a current `documents.parse_cache_key`.
+- **Retention:** content-addressed, so a rename with the same bytes reuses the cache on incremental ingest. A rebuild re-reads sources and does not load `parse_cache`. Rewritten on re-index. A failed rebuild leaves the live cache in place. After a successful full ingest, the writer lock still held, the orphan sweep removes hashes absent from the scanned root, and a rebuild also drops parse-cache files whose stem is not a current `documents.parse_cache_key`. `maintenance purge` keeps only the blobs that live documents reference.
 - **Document removal:** `delete_sidecars_for_source` touches only the bound corpus. During an uncommitted rebuild, delete and failed-read paths leave the live cache. A content-addressed cache file stays while another `ok` or `duplicate` document row in that corpus still uses the same hash, including after `skip_index` of a duplicate. Otherwise it is deleted while the file is still present, or by the orphan sweep after the last copy of that hash leaves the root. A rename keeps the cache because the hash is unchanged. Lookup uses `documents.parse_cache_key` only when that key still matches the current sha256, reader id, and parse config hash, then sha256 plus reader id plus the current parse config hash.
 - **Schema:** an unsupported `schema_version` fails closed.
 
@@ -93,24 +98,24 @@ Storage is `CorpusStore` only: LanceDB holds `spans`, and SQLite WAL `state.db` 
 - **Location:** `corpora/<id>/compare_cache/<doc_sha256>-<reader_id>-<reader_cfg_hash>.json`, written by `compare_readers` (CLI `compare-readers`, GUI Compare, rebuild bakeoff).
 - **Contents:** as parse cache, plus source sha256, mtime, size and reader config hash.
 - **Sensitivity:** Content. **Permissions:** `0600`.
-- **Retention:** reused while current. A failed rebuild leaves the live cache in place. The orphan sweep at the end of a successful full ingest removes hashes absent from the scanned root. The bakeoff regenerates compare files as needed.
+- **Retention:** reused while current. A failed rebuild leaves the live cache in place. The orphan sweep at the end of a successful full ingest removes hashes absent from the scanned root. The bakeoff regenerates compare files as needed. `maintenance purge` keeps blobs whose content is still on disk under the root or belongs to a live document, so shadows made before ingest survive.
 - **Document removal:** deleted with the parse cache for that document hash.
 
 ### Atomic-write temps (`.<stem>.*.tmp`)
 
 - **Location:** next to the file being written under `parse_cache/` or `compare_cache/`.
 - **Contents:** a partial copy of a cache file. **Permissions:** `0600`.
-- **Retention:** unlinked on any failure except `SIGKILL`. `drop_stale_write_temps` deletes `.*.tmp` older than one hour (age 0 at the end of a full ingest) under the cache directory.
+- **Retention:** unlinked on any failure except `SIGKILL`. `drop_stale_write_temps` deletes `.*.tmp` older than one hour (age 0 at the end of a full ingest) under the cache directory. `maintenance purge` removes `parse_cache` temps at once and `compare_cache` temps older than one hour.
 
 ## Reports and logs (`LANCE_DIR/corpora/<id>/`)
 
 ### Reader-diff reports (`*-reader-diff.jsonl`)
 
-- **Location:** `corpora/<id>/reports/<UTC timestamp>-reader-diff.jsonl` or CLI `--out`. Written non-atomically by `compare_readers`; `stamp_compare_report` rewrites it in place. The header carries `"schema_version": 1`. `status` reads only the bound corpus reports.
+- **Location:** `corpora/<id>/reports/<UTC timestamp>-reader-diff.jsonl` or CLI `--out`. Written non-atomically by `compare_readers`; `stamp_compare_report` rewrites it in place. The header carries `"schema_version": 1` and the absolute corpus `root`. `status` reads only the bound corpus reports.
 - **Contents:** reader settings, per-file metrics with absolute source and sidecar paths and error text, and flag rows with **document text samples clipped to 1,200 characters per reader**.
 - **Sensitivity:** Content (samples) and Metadata.
 - **Retention:** each default-path compare deletes every older report in that corpus `reports/` directory. No pruning with `--out`. Not touched by rebuild.
-- **Document removal:** kept until the next compare replaces the report.
+- **Document removal:** kept until the next compare replaces the report, or `maintenance purge` drops rows whose source is absent from the verified root scan and updates the header counts. A report with no rows left is deleted. After a root relocation, sources are mapped through the recorded `root`, or for older reports through matching content hashes.
 
 ### Run logs (`YYYYMMDD.jsonl`)
 
@@ -236,7 +241,21 @@ Stable baseline results (all 6 queries have non-tied top-5 cutoffs and uncapped 
 
 Observations for later phases:
 
-- A no-op ingest still writes a new version and rebuilds the FTS index (Phase 3 no-op skip).
+- A no-op ingest still wrote a new version and rebuilt the FTS index. Checkpoint 3D skips both.
 - Cold ingest wrote about one table version per document before the final compaction. Phase 3 switched Lance `spans` writes to bounded Arrow batches and moved documents, stamp and needles to SQLite WAL `state.db`.
 - Parent peak RSS was 24.3 MiB; worker peak RSS was 1,237.1–1,239.1 MiB. Worker imports, including `sentence_transformers` and torch, took 3.86–3.87 s even with toy embeddings.
 - VRAM is unavailable inside the sandbox (no GPU device); the toy embeddings never use it.
+
+## Storage acceptance (3D)
+
+Same fixture, compared with the 0B baseline:
+
+| Phase | Embeds | Spans table version (0B) | Retained versions |
+| --- | --- | --- | --- |
+| Cold ingest | 1,441 texts / 200 batches | 4 (203) | 4 |
+| No-op ingest | 0 texts / 0 batches | 4 (204) | 4 |
+| One-file edit | 2 texts / 1 batch, 5 spans written | 9 (210) | 9 |
+
+- Span and needle counts match 0B. Versions stay retained for the 10-minute grace period.
+- The one-file edit embeds 2 of its 5 rewritten spans because 3B reuses vectors for unchanged text.
+- `span_id` now hashes the relative `source_key`, so ids differ from 0B (`00656796133c1bf8` is now `807f4d6ebf35478e`). Mapped back to absolute-path ids, hit counts, top-3 rankings and needle sets match 0B for all six queries.

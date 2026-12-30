@@ -615,7 +615,7 @@ def summarize(report: dict[str, Any]) -> str:
     ]
     for phase in report["phases"]:
         corpus = phase["corpus"]
-        spans = phase["tables"].get("corpus", {})
+        spans = phase["tables"].get("spans") or phase["tables"].get("corpus", {})
         head = (
             f"{phase['name']:<14} {phase['wall_s']:7.2f} s  spans={corpus['spans']} "
             f"needles={corpus['needles']} v={spans.get('version')} "

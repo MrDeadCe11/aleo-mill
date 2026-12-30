@@ -729,6 +729,16 @@ def ingest_changes(
 
     plan = plan_changes(settings, batch, store=store)
     if not plan.ops:
+        if reconcile:
+            # A full scan with nothing to apply still reclaims expired storage.
+            maintainer = store
+            if maintainer is None or not getattr(maintainer, "_require_roots", False):
+                maintainer = open_store_for_write(settings)
+            try:
+                maintainer.reclaim_expired()
+            finally:
+                if maintainer is not store:
+                    maintainer.close()
         return 0
     close = False
     writer = store

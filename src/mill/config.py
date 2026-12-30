@@ -528,7 +528,7 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
     _spec("CORPUS_ID", "corpus_id", "paths", "Corpus id", "str", "",
           gui_section="paths", reload_runtime=True),
     _spec("LANCE_CLEANUP_GRACE_MIN", "lance_cleanup_grace_min", "paths",
-          "Retired span generation grace (minutes)", "int",
+          "Storage cleanup grace (minutes)", "int",
           str(DEFAULT_LANCE_CLEANUP_GRACE_MIN), gui_section="paths",
           reload_runtime=True,
           validate_fn=lambda v: _validate_int(v, minimum=0)),

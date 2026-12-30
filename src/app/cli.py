@@ -13,6 +13,7 @@
   aleo-mill review status|list|shortlist|set|clear|import|export
   aleo-mill models install|verify|list|prune|export|import
   aleo-mill maintenance check-perms [--fix]
+  aleo-mill maintenance purge
   aleo-mill gui
 """
 
@@ -1218,7 +1219,7 @@ def models_import_cmd(
 maintenance_app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
-    help="Inspect or repair owner-only modes on Mill files.",
+    help="Inspect or repair owner-only modes, or purge retired corpus storage.",
 )
 app.add_typer(maintenance_app, name="maintenance")
 
@@ -1245,6 +1246,30 @@ def maintenance_check_perms(
     typer.echo(f"repaired: {len(issues) - len(remaining)}")
     if remaining:
         raise typer.Exit(code=1)
+
+
+@maintenance_app.command("purge")
+def maintenance_purge() -> None:
+    """Reclaim retired versions, generations, caches and report rows now."""
+    import sqlite3
+
+    from grain.store.corpus import CorpusError
+    from grain.store.maintenance import purge
+
+    settings = load_settings()
+    try:
+        report = purge(settings)
+    except (CorpusError, OSError, sqlite3.Error) as exc:
+        _fail(f"maintenance purge: {exc}")
+    typer.echo(f"lance versions removed: {report.lance_versions}")
+    typer.echo(f"retired generations removed: {report.generations}")
+    typer.echo(f"parse cache removed: {report.parse_cache}")
+    typer.echo(f"compare cache removed: {report.compare_cache}")
+    typer.echo(
+        f"compare reports: {report.reports_pruned} pruned, "
+        f"{report.reports_removed} removed, {report.report_rows} rows dropped"
+    )
+    typer.echo("state.db: checkpointed and vacuumed")
 
 
 @app.command("gui")

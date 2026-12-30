@@ -453,3 +453,32 @@ def open_state_db_existing(
 
 def open_audit_db(path: Path) -> sqlite3.Connection:
     return _open_versioned(path, AUDIT_MIGRATIONS, latest=AUDIT_USER_VERSION)
+
+
+class CheckpointBusyError(RuntimeError):
+    """A reader or writer kept SQLite from truncating the WAL."""
+
+
+def wal_state(path: Path) -> tuple[int, float]:
+    """Return `(bytes, mtime)` of the WAL beside `path`, or zeros when absent."""
+    try:
+        stat = os.lstat(f"{path}-wal")
+    except FileNotFoundError:
+        return 0, 0.0
+    return int(stat.st_size), float(stat.st_mtime)
+
+
+def checkpoint_truncate(con: sqlite3.Connection) -> None:
+    row = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    if row is not None and int(row[0]) != 0:
+        raise CheckpointBusyError("state database checkpoint is blocked by a reader")
+
+
+def vacuum_state(con: sqlite3.Connection, path: Path) -> None:
+    """Rewrite the database without freed pages and empty the WAL."""
+    checkpoint_truncate(con)
+    con.execute("VACUUM")
+    # In WAL mode VACUUM writes its result to the WAL; fold it back in.
+    checkpoint_truncate(con)
+    os.chmod(path, 0o600)
+    _chmod_sidecars(Path(path))
