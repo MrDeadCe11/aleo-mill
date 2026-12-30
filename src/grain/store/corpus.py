@@ -2,7 +2,7 @@
 
 New corpora keep only `spans` in LanceDB. Documents, needles, stamps and roots
 live in `corpora/<id>/state.db`. Host paths are resolved at OS boundaries.
-Legacy four-table Lance indexes fail closed until a later adoption checkpoint.
+A missing registry or `state.db` fails closed.
 """
 
 from __future__ import annotations
@@ -447,22 +447,6 @@ def _reject_symlink(path: Path, label: str) -> None:
         raise CorpusError(f"{label} is a symlink")
 
 
-def legacy_lance_present(lance_dir: Path, collection: str) -> bool:
-    root = Path(lance_dir)
-    if not root.is_dir():
-        return False
-    names = (
-        collection,
-        f"{collection}__files",
-        f"{collection}__meta",
-        f"{collection}__needles",
-    )
-    for name in names:
-        if (root / f"{name}.lance").exists() or (root / name).exists():
-            return True
-    return False
-
-
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     _reject_symlink(path, "registry")
@@ -525,8 +509,6 @@ def resolve_corpus_id(settings: Settings) -> str:
     collection = str(settings.collection_name or "").strip()
     if not collection:
         raise CorpusError("collection name is missing")
-    if legacy_lance_present(lance_dir, collection):
-        raise CorpusError("legacy index is unbound")
     requested = str(getattr(settings, "corpus_id", "") or "").strip().lower()
     registry = load_registry(lance_dir)
     mapped = None
@@ -619,8 +601,8 @@ def _verify_stamp(
         or parsed.get("collection_name") != settings.collection_name
         or parsed.get("index_version") != INDEX_VERSION
         or parsed.get("store_backend") != settings.store_backend
-        or parsed.keys() - {"model_pins"} != expected.keys() - {"model_pins"}
-        or not isinstance(parsed.get("model_pins", {}), dict)
+        or parsed.keys() != expected.keys()
+        or not isinstance(parsed.get("model_pins"), dict)
     ):
         raise CorpusError("index stamp is invalid")
     if not allow_drift and json.dumps(parsed, sort_keys=True) != json.dumps(expected, sort_keys=True):
@@ -761,14 +743,11 @@ def _active_spans_gen(con: sqlite3.Connection) -> int:
 
 
 def _published_path(settings: Settings, corpus_id: str, con: sqlite3.Connection) -> Path:
-    """During incremental replacement, the old SQLite revision still names the saved directory."""
     try:
-        revision, gen, _version = read_active_state(con)
+        _revision, gen, _version = read_active_state(con)
     except SchemaError as exc:
         raise CorpusError("corpus state is missing") from exc
-    path = spans_generation_dir(corpus_dir(settings.lance_dir, corpus_id), gen)
-    previous = path.with_name(f".previous-{revision}")
-    return previous if previous.exists() else path
+    return spans_generation_dir(corpus_dir(settings.lance_dir, corpus_id), gen)
 
 
 def _sync_path(path: Path) -> None:
@@ -785,15 +764,13 @@ def _fsync_lance(path: Path) -> None:
 
 
 def init_corpus(settings: Settings, *, rebuild: bool = False) -> str:
-    """Create an empty bound corpus. Refuses legacy indexes and existing bindings."""
+    """Create an empty bound corpus. Refuses existing bindings."""
     if settings.store_backend != "lance":
         raise CorpusError(f"unsupported store backend {settings.store_backend!r}")
     lance_dir = Path(settings.lance_dir)
     collection = str(settings.collection_name or "").strip()
     if not collection:
         raise CorpusError("collection name is missing")
-    if legacy_lance_present(lance_dir, collection):
-        raise CorpusError("legacy index is unbound")
     _root_available(settings.raw_docs_dir)
     requested = str(getattr(settings, "corpus_id", "") or "").strip().lower()
     registry = load_registry(lance_dir)
@@ -1355,7 +1332,7 @@ class CorpusStore:
             by_id[str(row["id"])] = row
         rows = list(by_id.values())
         dim = self._rebuild_dim
-        schema = span_schema(dim, identity="source_key") if dim else None
+        schema = span_schema(dim) if dim else None
         drop = set(self._span_deletes)
         drop.update(str(row["id"]) for row in rows)
         try:
@@ -1572,7 +1549,7 @@ class CorpusStore:
             self._flush_rebuild_buffer()
         elif tbl is None:
             self._table = self._connect().create_table(
-                self.table_name, data=rows, schema=span_schema(dim, identity="source_key")
+                self.table_name, data=rows, schema=span_schema(dim)
             )
             self._fts_ready = False
         else:
@@ -1590,10 +1567,6 @@ class CorpusStore:
         )
         self._bump_revision()
         return len(rows)
-
-    def needs_heading_backfill(self) -> bool:
-        self._revalidate()
-        return False
 
     def refresh_span_metadata(self, chunks: Sequence[dict[str, Any]]) -> set[str]:
         if self._staging is None:

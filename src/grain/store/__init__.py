@@ -1,4 +1,4 @@
-"""SpanStore seam and LanceStore implementation (LanceDB + native FTS).
+"""SpanStore seam and CorpusStore implementation (LanceDB spans + SQLite state).
 
 All storage access flows through `SpanStore` so future local backends can be
 registered in `open_store()` without touching `ingest`, `retrieve`, or `Mill`.
@@ -14,7 +14,7 @@ from grain.store.manifest import (
     FileManifest,
 )
 from grain.store.corpus import CorpusError, CorpusStore, init_corpus
-from grain.store.store import LanceStore, SpanStore, open_store, open_store_for_write
+from grain.store.store import SpanStore, open_store, open_store_for_write
 
 __all__ = [
     "MANIFEST_STATUS_DUPLICATE",
@@ -24,7 +24,6 @@ __all__ = [
     "CorpusError",
     "CorpusStore",
     "FileManifest",
-    "LanceStore",
     "SpanStore",
     "init_corpus",
     "open_store",

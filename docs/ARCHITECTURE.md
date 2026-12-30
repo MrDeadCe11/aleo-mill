@@ -74,7 +74,7 @@ Same pattern across packs, needles, and readers: **protocol + `register_*` + con
 | OCR / HTR | Tesseract print in `grain/readers/builtin/` | Multi-hypothesis `alts`, boxes, quality, English form handwriting |
 | Normalizer / hygiene | `grain/hygiene.py` + `grain/packs/` | Script normalizers (polytonic Greek, …) via `register_language` / `register_context` |
 | Embeddings | `LocalEmbeddings` | Embedder interface; in index stamp |
-| Store | `SpanStore` → `LanceStore` | Phase 2–4 split: LanceDB strictly for `spans` (vectors + FTS + scalar BTree, batched writes); stdlib SQLite WAL for `state.db` (meta, roots, documents, needles, curation, active pointer) and `audit.db` (runs, rolling `.jsonl.gz` archives, tombstones), plus `registry.json`, keyed by relative `source_key` |
+| Store | `SpanStore` → `CorpusStore` | Phase 2–4 split: LanceDB strictly for `spans` (vectors + FTS + scalar BTree, batched writes); stdlib SQLite WAL for `state.db` (meta, roots, documents, needles, curation, active pointer) and `audit.db` (runs, rolling `.jsonl.gz` archives, tombstones), plus `registry.json`, keyed by relative `source_key` |
 | Exact / needles | `grain/needles/` + `needles.yaml` HITL | Domain extractors via `register_extractor` |
 | Rerank | `LocalReranker` | Reranker interface |
 | Retrieval backend | `embeddings` | Later `pageindex` |

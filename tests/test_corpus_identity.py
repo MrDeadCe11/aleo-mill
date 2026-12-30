@@ -118,31 +118,6 @@ class CorpusIdentityTests(unittest.TestCase):
             self.assertNotIn(SECRET, str(raised.exception))
             self.assertFalse((settings.lance_dir / "corpora").exists())
 
-    def test_legacy_four_table_lance_fails_closed(self):
-        from grain.store import LanceStore
-
-        with tempfile.TemporaryDirectory() as tmp:
-            settings = _settings(Path(tmp))
-            _write_doc(settings)
-            legacy = LanceStore(settings.lance_dir, settings.collection_name)
-            legacy.upsert(
-                [
-                    {
-                        "id": "legacy1",
-                        "chunk": SECRET,
-                        "path": str((settings.raw_docs_dir / "note.txt").resolve()),
-                        "page_number": 1,
-                        "ordinal": 0,
-                    }
-                ],
-                [[1.0, 0.0, 0.0, 0.0]],
-            )
-            with self.assertRaises(CorpusError) as raised:
-                open_store(settings)
-            self.assertEqual(str(raised.exception), "legacy index is unbound")
-            self.assertNotIn(SECRET, str(raised.exception))
-            self.assertEqual(legacy.resolve(["legacy1"])[0]["text"], SECRET)
-
     def test_missing_and_invalid_stamps_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings = _settings(Path(tmp))

@@ -17,7 +17,7 @@ from grain.needles import (
 )
 from grain.needles import NeedleOverrides, keys_from_query_with_overrides
 from grain.retrieve import retrieve
-from grain.store import LanceStore, open_store_for_write
+from grain.store import open_store_for_write
 from mill.config import Settings
 
 
@@ -123,14 +123,21 @@ class NeedleExtractTests(unittest.TestCase):
 class NeedleStoreTests(unittest.TestCase):
     def test_upsert_search_delete_and_rebuild(self):
         with tempfile.TemporaryDirectory() as tmp:
-            store = LanceStore(Path(tmp) / "lance", "corpus")
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir(parents=True)
+            source = str((settings.raw_docs_dir / "loto.txt").resolve())
+            store = open_store_for_write(settings)
+            import json
+            from grain.store.corpus import corpus_stamp
+
+            store.write_stamp(json.dumps(corpus_stamp(settings), sort_keys=True))
             self.assertEqual(store.needle_search(["1910.147"], limit=5), [])
 
             chunks = [
                 {
                     "id": "span1",
                     "chunk": "OSHA 1910.147 governs LOTO energy isolation.",
-                    "path": "/docs/loto.txt",
+                    "path": source,
                     "page_number": 1,
                     "ordinal": 0,
                     "role": "body",
@@ -147,7 +154,7 @@ class NeedleStoreTests(unittest.TestCase):
             self.assertEqual(hits[0]["id"], "span1")
             self.assertIsNone(hits[0]["distance"])
 
-            store.delete_needles_for_source("/docs/loto.txt")
+            store.delete_needles_for_source(source)
             self.assertEqual(store.needle_search(["1910.147"], limit=5), [])
 
             store.upsert_needles(needles_for_chunks(chunks))

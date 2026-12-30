@@ -39,7 +39,7 @@ from grain.readers.review import (
     suggestion_for_row,
 )
 from grain.spans import normalize_source
-from grain.store import MANIFEST_STATUS_OK, MANIFEST_STATUS_SKIPPED, LanceStore
+from grain.store import MANIFEST_STATUS_OK, MANIFEST_STATUS_SKIPPED
 from mill.config import Settings, load_settings
 from tests.helpers import synthetic_pdf
 
@@ -137,8 +137,9 @@ class ReaderReviewTests(unittest.TestCase):
             self.assertEqual(entry.pages[5].prefer, "marker")
             self.assertEqual(entry.pages[5].notes, "diagram labels")
 
-            # Basename lookup also resolves
-            self.assertIsNotNone(file_review_for(loaded, "sample.pdf", raw_docs_dir=raw_dir))
+            self.assertIsNotNone(
+                file_review_for(loaded, "niosh/sample.pdf", raw_docs_dir=raw_dir)
+            )
 
             # Clear page only preserves file override
             self.assertTrue(clear_review(loaded, pdf, page=5, raw_docs_dir=raw_dir))

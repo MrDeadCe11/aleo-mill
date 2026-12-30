@@ -32,9 +32,6 @@ Every file Mill or a library it calls can leave on disk: where it lives, what it
 | `corpora/registry.json` | Metadata | Not per document | Not touched |
 | `corpora/<id>/state.db` documents, stamp, roots | Metadata | Row deleted | Not touched |
 | `corpora/<id>/state.db` needles | Content | Rows deleted | Not touched |
-| Legacy `__files` manifest | Metadata | Row deleted | Not touched |
-| Legacy `__meta` stamp | Public | Not per document | Not touched |
-| Legacy `__needles` table | Content | Rows deleted | Not touched |
 | Parse cache | Content | Deleted | Not touched |
 | Compare cache | Content | Deleted | Not touched |
 | Atomic-write temps | Content | Not tied to documents | Not touched |
@@ -52,9 +49,9 @@ Every file Mill or a library it calls can leave on disk: where it lives, what it
 
 ## Index (new corpora under `LANCE_DIR/corpora/<id>/`)
 
-`open_store` binds a corpus through `registry.json` or `CORPUS_ID`, opens an existing `state.db` without creating or migrating it, and reads only the Lance `spans` table. Documents, needles, roots and the stamp live in SQLite. Span rows store `source_key` (`default:<posix_rel_path>`), not a host path. Host paths are resolved through `corpus_roots` at OS boundaries. Unbound legacy four-table Lance indexes, unknown schema versions, missing or incomplete stamps, missing span tables, unpublished Lance versions and remapped roots fail closed with a non-sensitive diagnostic. Rejected queries are not written to the run log. Live spans sit at `corpora/<id>/generations/spans_g<N>/lance` for `active_state.spans_gen`. Readers pin `active_state.spans_lance_version` and reopen when `spans_gen` or the revision advances. Incremental ingest records `pending_ops`, writes the live generation in bounded Arrow batches, refreshes FTS and scalar indexes without pruning versions, fsyncs the generation, then publishes `spans_lance_version` and clears `pending_ops` in one SQLite commit. A crash or failed fsync before that commit leaves the previous revision live; the next writer restores Lance to the recorded version, fsyncs, and publishes the restore version without bumping the logical revision. Identical parse-cache keys skip PDF reads. Identical embedding input reuses stored vectors, including after rename or ordinal shift. Moving a root mount updates `corpus_roots` only. A full rebuild stages `spans_g<N+1>`, writes bounded Arrow batches, builds FTS and scalar indexes, fsyncs the new generation, then publishes `spans_gen=N+1` in one SQLite commit. A failed fsync or a crash before that commit leaves `spans_g<N>` live. The next writer sweeps an abandoned `spans_g<N+1>`. Retired generations stay for `LANCE_CLEANUP_GRACE_MIN` (default 10 minutes). Search never builds FTS or scalar indexes; a missing FTS index warns and falls back to vector plus SQLite needle search. `needles apply` holds `writer.lock`, loads needle policy, reads spans, and replaces `needle_overrides` (when supplied), `needles`, and `needle_phrases` in one SQLite transaction. It does not write Lance. Rebuild disk preflight uses 1.2× the live generation plus `LANCE_REBUILD_HEADROOM_BYTES`. Writers take `corpora/<id>/writer.lock`. A missing `registry.json` with leftover corpus directories fails closed.
+`open_store` binds a corpus through `registry.json` or `CORPUS_ID`, opens an existing `state.db` without creating or migrating it, and reads only the Lance `spans` table. Documents, needles, roots and the stamp live in SQLite. Span rows store `source_key` (`default:<posix_rel_path>`), not a host path. Host paths are resolved through `corpus_roots` at OS boundaries. A missing or unreadable registry, unknown schema versions, missing or incomplete stamps, missing span tables, unpublished Lance versions and remapped roots fail closed with a non-sensitive diagnostic. Rejected queries are not written to the run log. Live spans sit at `corpora/<id>/generations/spans_g<N>/lance` for `active_state.spans_gen`. Readers pin `active_state.spans_lance_version` and reopen when `spans_gen` or the revision advances. Incremental ingest records `pending_ops`, writes the live generation in bounded Arrow batches, refreshes FTS and scalar indexes without pruning versions, fsyncs the generation, then publishes `spans_lance_version` and clears `pending_ops` in one SQLite commit. A crash or failed fsync before that commit leaves the previous revision live; the next writer restores Lance to the recorded version, fsyncs, and publishes the restore version without bumping the logical revision. Identical parse-cache keys skip PDF reads. Identical embedding input reuses stored vectors, including after rename or ordinal shift. Moving a root mount updates `corpus_roots` only. A full rebuild stages `spans_g<N+1>`, writes bounded Arrow batches, builds FTS and scalar indexes, fsyncs the new generation, then publishes `spans_gen=N+1` in one SQLite commit. A failed fsync or a crash before that commit leaves `spans_g<N>` live. The next writer sweeps an abandoned `spans_g<N+1>`. Retired generations stay for `LANCE_CLEANUP_GRACE_MIN` (default 10 minutes). Search never builds FTS or scalar indexes; a missing FTS index warns and falls back to vector plus SQLite needle search. `needles apply` holds `writer.lock`, loads needle policy, reads spans, and replaces `needle_overrides` (when supplied), `needles`, and `needle_phrases` in one SQLite transaction. It does not write Lance. Rebuild disk preflight uses 1.2× the live generation plus `LANCE_REBUILD_HEADROOM_BYTES`. Writers take `corpora/<id>/writer.lock`. A missing `registry.json` with leftover corpus directories fails closed.
 
-Direct `LanceStore(path, collection)` still opens the legacy four-table layout used by older tests. Production ingest and query do not.
+Storage is `CorpusStore` only: LanceDB holds `spans`, and SQLite WAL `state.db` holds documents, needles, roots and the stamp.
 
 **Versions and cleanup.** Deleting a row removes it from the current logical view. Older versions, fragments and index files can still contain its data. Incremental `finalize_ingest` refreshes FTS and scalar indexes and does not call `optimize()`, so the recorded rollback version stays available. Rebuild still attempts cleanup on the staged generation. `rebuild()` stages a new span generation and clears SQLite document and needle rows, not a secure erase. The previous generation stays until the cleanup grace expires. Physical Lance version reclamation is deferred to checkpoint 3D.
 
@@ -80,49 +77,12 @@ Direct `LanceStore(path, collection)` still opens the legacy four-table layout u
 - **Retention:** replaced per source during ingest; `needles apply` clears and recreates the rows.
 - **Document removal:** deleted by `delete_source` and by orphan-span cleanup.
 
-## Legacy index (LanceDB under `LANCE_DIR`)
-
-Unbound four-table indexes are refused until a later adoption checkpoint. Direct `LanceStore` still opens them.
-
-All four tables are opened by `LanceStore` in `src/grain/store/`. Permissions are LanceDB defaults.
-
-**Versions and cleanup.** Deleting a row removes it from the current logical view. Older versions, fragments and index files can still contain its data. `finalize_ingest` attempts cleanup across the tables; the spans table also gets an optimization attempt every 200 span writes. `_optimize_table` requests zero-age cleanup with `delete_unverified=True`, retries without that option, then tries compaction alone. It suppresses errors at every step. Even a successful ingest does not guarantee physical removal. `rebuild()` drops all four tables, not a secure erase. One retained version in the synthetic baseline is an observation, not a retention guarantee.
-
-### Spans table (`corpus`)
-
-- **Contents:** span id, chunk text, absolute source path, page, ordinal, role, heading text, float32 vector.
-- **Sensitivity:** Content.
-- **Retention:** until the source changes, is removed or the index is rebuilt.
-- **Document removal:** `delete_source` deletes the current rows. Old copies may persist as described above.
-- **FTS index:** inverted index of chunk text inside the table directory. Rebuilt with `replace=True` at every finalize. Readers never build FTS at query time. If FTS is missing, `lexical_search` warns and returns no lexical hits.
-
-### `corpus__files` manifest
-
-- **Contents:** absolute source path, sha256, mtime, size, chunk count, document date, status, duplicate-of path, index stamp, error text (may contain paths), reader, fallback reader, review tags.
-- **Sensitivity:** Metadata.
-- **Retention:** updated during ingest; compaction and version cleanup are best effort.
-- **Document removal:** row deleted by `delete_source`.
-
-### `corpus__meta` stamp
-
-- **Contents:** one JSON stamp: backend, embedding model, chunk settings, collection, index version, readers, PDF fallback, packs (`src/mill/stamp.py`). No secrets.
-- **Sensitivity:** Public.
-- **Retention:** rewritten every ingest.
-- **Document removal:** not per document; rewritten on every ingest.
-
-### `corpus__needles` table
-
-- **Contents:** needle id, normalized key, raw surface string from the document, kind, span id, absolute source path, alias flag, confidence.
-- **Sensitivity:** Content.
-- **Retention:** replaced per source during ingest; `needles apply` drops and recreates the table.
-- **Document removal:** deleted by `delete_source` and by orphan-span cleanup.
-
 ## Parse and compare cache (`LANCE_DIR/corpora/<id>/`)
 
 ### Parse cache
 
 - **Location:** `corpora/<id>/parse_cache/<doc_sha256>-<reader_id>-<parse_cfg_hash>.json`, written atomically by `write_active_sidecar`. `documents.parse_cache_key` records the file stem. The parse config hash includes the reader config hash and, when set, that source's page prefers.
-- **Contents:** `"schema_version": 1` and the Mill document: source path, reader, every item's text, headings, locator, bbox and provenance. Review preference, tags and notes stay in `state.db`.
+- **Contents:** `"schema_version": 1` and the Mill document: source path, reader, every item's text, headings, locator, bbox and provenance. After the SQLite commit, ingest stamps `applied_digest` on the written cache file so a later unchanged skip can avoid re-packaging. Review preference, tags and notes stay in `state.db`.
 - **Sensitivity:** Content. **Permissions:** `0600`.
 - **Retention:** content-addressed, so a rename with the same bytes reuses the cache on incremental ingest. A rebuild re-reads sources and does not load `parse_cache`. Rewritten on re-index. A failed rebuild leaves the live cache in place. After a successful full ingest, the writer lock still held, the orphan sweep removes hashes absent from the scanned root, and a rebuild also drops parse-cache files whose stem is not a current `documents.parse_cache_key`.
 - **Document removal:** `delete_sidecars_for_source` touches only the bound corpus. During an uncommitted rebuild, delete and failed-read paths leave the live cache. A content-addressed cache file stays while another `ok` or `duplicate` document row in that corpus still uses the same hash, including after `skip_index` of a duplicate. Otherwise it is deleted while the file is still present, or by the orphan sweep after the last copy of that hash leaves the root. A rename keeps the cache because the hash is unchanged. Lookup uses `documents.parse_cache_key` only when that key still matches the current sha256, reader id, and parse config hash, then sha256 plus reader id plus the current parse config hash.
@@ -277,6 +237,6 @@ Stable baseline results (all 6 queries have non-tied top-5 cutoffs and uncapped 
 Observations for later phases:
 
 - A no-op ingest still writes a new version and rebuilds the FTS index (Phase 3 no-op skip).
-- Cold ingest writes about one table version per document before the final compaction (Phase 3 switches Lance `spans` writes to bounded Arrow batches and moves `__files`, `__meta`, and `__needles` to SQLite WAL `state.db`).
+- Cold ingest wrote about one table version per document before the final compaction. Phase 3 switched Lance `spans` writes to bounded Arrow batches and moved documents, stamp and needles to SQLite WAL `state.db`.
 - Parent peak RSS was 24.3 MiB; worker peak RSS was 1,237.1–1,239.1 MiB. Worker imports, including `sentence_transformers` and torch, took 3.86–3.87 s even with toy embeddings.
 - VRAM is unavailable inside the sandbox (no GPU device); the toy embeddings never use it.

@@ -246,11 +246,7 @@ def corpus_state(store, tables: dict[str, dict[str, Any]]) -> dict[str, Any]:
     return {
         "spans": len(spans),
         "manifest": len(store.list_manifest()),
-        "needles": (
-            int(store._con.execute("SELECT count(*) FROM needles").fetchone()[0])
-            if hasattr(store, "_con")
-            else tables.get(f"{store.table_name}__needles", {}).get("rows", 0)
-        ),
+        "needles": int(store._con.execute("SELECT count(*) FROM needles").fetchone()[0]),
         "digest": digest.hexdigest(),
     }
 

@@ -21,7 +21,6 @@ from grain.structure import (
     drop_stale_write_temps,
     load_active_sidecar,
     ok_sidecar_coverage,
-    source_digest,
     write_active_sidecar,
 )
 from tests.test_store import _FakeEmbeddings, _settings

@@ -40,7 +40,9 @@ from grain.structure import (
     drop_orphan_active_sidecars,
     drop_stale_write_temps,
     drop_unreferenced_parse_cache,
-    read_active_sidecar_payload,
+    read_active_sidecar,
+    sidecar_is_applied,
+    stamp_sidecar_applied,
     structure_root,
     write_active_sidecar,
 )
@@ -564,6 +566,7 @@ class Ingestor:
         self._store = store
         self._stamp = json.dumps(index_stamp_for(settings), sort_keys=True, default=str)
         self._needle_policy = None
+        self._pending_applied_sidecars: list[Path] = []
 
     @property
     def store(self) -> SpanStore:
@@ -688,13 +691,14 @@ class Ingestor:
         self,
         source: str,
         sidecar: dict,
-        file_review,
     ) -> bool:
-        """Stamp an unmarked sidecar when stored spans already match its flour."""
+        """True when stored spans already match the sidecar flour."""
         try:
             doc = document_from_dict(sidecar)
         except (KeyError, TypeError, ValueError):
             return False
+        if doc.source != source:
+            doc = replace(doc, source=source)
         packaged = self._package_document(doc)
         if packaged is None:
             return False
@@ -715,10 +719,6 @@ class Ingestor:
                 return False
             if int(meta.get("ordinal") or 0) != int(chunk["ordinal"]):
                 return False
-        self._write_source_sidecar(doc, file_review)
-        setter = getattr(self.store, "set_parse_cache_key", None)
-        if callable(setter) and getattr(self, "_active_cache_key", ""):
-            setter(source, self._active_cache_key)
         return True
 
     def sync_file(self, chunks: list[dict]) -> int:
@@ -909,10 +909,10 @@ class Ingestor:
             self.settings,
             doc,
             sha256=getattr(self, "_active_sha256", "") or "",
-            span_metadata_synced=True,
             page_prefers=page_prefers,
         )
         self._active_cache_key = dest.stem
+        self._pending_applied_sidecars.append(dest)
 
     def _mark_failed(
         self,
@@ -950,6 +950,7 @@ class Ingestor:
 
         if self.plan is not None and not self.plan.ops:
             return 0
+        self._pending_applied_sidecars = []
         files = (
             []
             if self.plan is not None
@@ -959,6 +960,10 @@ class Ingestor:
             self._store = open_store_for_write(self.settings, rebuild=rebuild)
 
         def after_commit() -> None:
+            pending = list(dict.fromkeys(self._pending_applied_sidecars))
+            self._pending_applied_sidecars = []
+            for cache_path in pending:
+                stamp_sidecar_applied(cache_path)
             if self._reconcile:
                 keep = getattr(self.store, "list_sources", lambda: [])()
                 drop_orphan_active_sidecars(self.settings, keep)
@@ -1095,14 +1100,12 @@ class Ingestor:
             return 0 if (stat.st_mtime, stat.st_size) == (entry.mtime, entry.size) else 1
 
         files.sort(key=ingest_priority)
-        need_heading_backfill = self.store.needs_heading_backfill()
         written = 0
         try:
             written = self._run_files(
                 files,
                 manifest=manifest,
                 review=review,
-                need_heading_backfill=need_heading_backfill,
                 rebuild=rebuild,
                 on_status=on_status,
                 on_progress=on_progress,
@@ -1118,7 +1121,6 @@ class Ingestor:
         *,
         manifest: dict[str, FileManifest],
         review,
-        need_heading_backfill: bool,
         rebuild: bool = False,
         on_status: Callable[[str], None] | None = None,
         on_progress: ProgressFn | None = None,
@@ -1252,17 +1254,17 @@ class Ingestor:
                 or existing is None
                 or existing.reader == preferred_reader
             )
-            headings_ready = not need_heading_backfill
             unchanged = (
                 existing is not None
                 and existing.sha256 == sha256
                 and existing.stamp == self._stamp
             )
             sidecar: dict = {}
+            sidecar_file: Path | None = None
             self._active_sha256 = sha256
             self._active_cache_key = ""
             if prefer_matches and not rebuild:
-                sidecar = read_active_sidecar_payload(self.settings, source)
+                sidecar_file, sidecar = read_active_sidecar(self.settings, source)
                 if sidecar and str(sidecar.get("sha256") or "") not in {"", sha256}:
                     sidecar = {}
                 if (
@@ -1271,14 +1273,18 @@ class Ingestor:
                     and str(sidecar.get("reader_id") or "") != preferred_reader
                 ):
                     sidecar = {}
-            already_indexed = (
-                headings_ready
-                and sidecar.get("span_metadata_synced") is True
+            sidecar_ready = (
+                bool(sidecar)
                 and unchanged
                 and existing is not None
                 and existing.status == MANIFEST_STATUS_OK
                 and prefer_matches
             )
+            already_indexed = sidecar_ready and sidecar_is_applied(sidecar)
+            if sidecar_ready and not already_indexed:
+                already_indexed = self._sidecar_metadata_current(source, sidecar)
+                if already_indexed and sidecar_file is not None:
+                    self._pending_applied_sidecars.append(sidecar_file)
             canonical = canonicals.get(sha256)
             if canonical is None and not already_indexed:
                 canonical = external_canonical(sha256)
@@ -1304,25 +1310,12 @@ class Ingestor:
             if already_indexed:
                 canonicals[sha256] = source
                 continue
-            if (
-                headings_ready
-                and sidecar
-                and unchanged
-                and existing is not None
-                and existing.status == MANIFEST_STATUS_OK
-                and prefer_matches
-                and self._sidecar_metadata_current(source, sidecar, file_review)
-            ):
-                canonicals[sha256] = source
-                continue
-
             reader_id = ""
             fallback_from = ""
             doc: MillDocument | None = None
             try:
-                if headings_ready and sidecar:
-                    # Repair old indexed spans from the same flour, without
-                    # re-running a reader or treating it as new source text.
+                if sidecar:
+                    # Reuse cached flour for unchanged source text.
                     try:
                         doc = document_from_dict(sidecar)
                         if doc.source != source:

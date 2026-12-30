@@ -14,8 +14,7 @@ uv run aleo-mill config show
 For routine changes, run `uv run aleo-mill ingest` without `--rebuild`. A full
 incremental scan removes deleted sources and promotes surviving exact copies
 in the same run. Unchanged files whose sidecar still matches stored span
-metadata are skipped; a missing `span_metadata_synced` marker is stamped
-without re-embedding. A missing or unreadable corpus directory aborts ingest; a
+metadata are skipped without re-embedding. A missing or unreadable corpus directory aborts ingest; a
 successfully scanned empty directory clears the old entries and releases
 unused Lance data and search indexes. Targeted ingest does not reconcile
 unselected paths.

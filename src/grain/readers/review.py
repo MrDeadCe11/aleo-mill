@@ -187,27 +187,26 @@ def review_key(source: str | Path, raw_docs_dir: Path | None = None) -> str:
     return normalize_source(source)
 
 
+def _relative_review_key(source: str | Path) -> str:
+    """Return a stored portable key when `source` is already a relative posix label."""
+    text = str(source).replace("\\", "/").strip()
+    if not text:
+        return ""
+    path = Path(text)
+    if path.is_absolute() or ".." in path.parts:
+        return ""
+    return path.as_posix()
+
+
 def _candidate_keys(source: str | Path, raw_docs_dir: Path | None = None) -> list[str]:
+    raw = str(source)
     norm = normalize_source(source)
     candidates: list[str] = []
-    portable = review_key(norm, raw_docs_dir=raw_docs_dir)
-    for item in (portable, norm):
+    portable = review_key(source, raw_docs_dir=raw_docs_dir)
+    for item in (portable, _relative_review_key(raw), raw, norm):
         if item and item not in candidates:
             candidates.append(item)
     return candidates
-
-
-def _unique_basename_key(keys: Sequence[str] | dict[str, Any], source: str | Path) -> str | None:
-    """Return a basename review key only when exactly one stored key shares it."""
-    base = Path(normalize_source(source)).name
-    matches = [
-        key
-        for key in keys
-        if Path(str(key).replace("\\", "/")).name == base
-    ]
-    if len(matches) == 1:
-        return matches[0]
-    return None
 
 
 def resolve_review_key(
@@ -217,21 +216,10 @@ def resolve_review_key(
     raw_docs_dir: Path | None = None,
 ) -> str | None:
     """Find the existing key in `review.files` matching `source`, if any."""
-    candidates = _candidate_keys(source, raw_docs_dir=raw_docs_dir)
-    for key in candidates:
+    for key in _candidate_keys(source, raw_docs_dir=raw_docs_dir):
         if key in review.files:
             return key
-    norm_posix = Path(normalize_source(source)).as_posix()
-    suffix_matches: list[str] = []
-    for existing_key in review.files:
-        ex_posix = existing_key.replace("\\", "/")
-        if norm_posix == ex_posix or norm_posix.endswith("/" + ex_posix):
-            suffix_matches.append(existing_key)
-    if len(suffix_matches) == 1:
-        return suffix_matches[0]
-    if len(suffix_matches) > 1:
-        return None
-    return _unique_basename_key(review.files, source)
+    return None
 
 
 def file_review_for(
@@ -683,15 +671,6 @@ def suggestion_for_row(
         found = suggestions.get((key, page))
         if found is not None:
             return found
-    base = Path(normalize_source(source)).name
-    matches = [
-        sug
-        for (key, sug_page), sug in suggestions.items()
-        if sug_page == page and Path(str(key).replace("\\", "/")).name == base
-    ]
-    unique = {id(item): item for item in matches}
-    if len(unique) == 1:
-        return next(iter(unique.values()))
     return None
 
 

@@ -1,7 +1,8 @@
-"""LanceStore and SpanStore end-to-end tests."""
+"""CorpusStore and SpanStore end-to-end tests."""
 
 from __future__ import annotations
 
+import json
 import math
 import tempfile
 import unittest
@@ -14,7 +15,6 @@ from grain.store import (
     MANIFEST_STATUS_OK,
     FileManifest,
     CorpusStore,
-    LanceStore,
     open_store_for_write,
 )
 from mill.config import Settings
@@ -27,7 +27,7 @@ def _unit(v: list[float]) -> list[float]:
 
 
 class _FakeEmbeddings:
-    """Deterministic 4-dim toy embedder for real LanceStore roundtrip tests."""
+    """Deterministic 4-dim toy embedder for real CorpusStore roundtrip tests."""
 
     def _vec(self, text: str) -> list[float]:
         low = text.lower()
@@ -70,16 +70,43 @@ def _settings(root: Path, *, backend: str = "lance") -> Settings:
     )
 
 
-class LanceStoreTests(unittest.TestCase):
+def _corpus_stamp_json(settings: Settings) -> str:
+    import json
+
+    from grain.store.corpus import corpus_stamp
+
+    return json.dumps(corpus_stamp(settings), sort_keys=True)
+
+
+def _open_empty(root: Path):
+    settings = _settings(root)
+    settings.raw_docs_dir.mkdir(parents=True, exist_ok=True)
+    return settings, open_store_for_write(settings)
+
+
+def _write_store(root: Path):
+    settings, store = _open_empty(root)
+    store.write_stamp(_corpus_stamp_json(settings))
+    return settings, store
+
+
+def _src(settings: Settings, *parts: str) -> str:
+    path = settings.raw_docs_dir.joinpath(*parts)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return str(path.resolve())
+
+
+class CorpusStoreTests(unittest.TestCase):
     def test_empty_store_operations_are_safe(self):
         with tempfile.TemporaryDirectory() as tmp:
-            store = LanceStore(Path(tmp) / "lance", "corpus")
+            settings, store = _open_empty(Path(tmp))
+            missing = _src(settings, "nope.txt")
             self.assertEqual(store.backend, "lance")
             self.assertEqual(store.count(), 0)
             self.assertEqual(store.existing_ids(["a", "b"]), set())
-            self.assertEqual(store.ids_for_source("/nope.txt"), [])
+            self.assertEqual(store.ids_for_source(missing), [])
             self.assertEqual(store.list_sources(), set())
-            self.assertIsNone(store.get_manifest("/nope.txt"))
+            self.assertIsNone(store.get_manifest(missing))
             self.assertEqual(store.list_manifest(), [])
             self.assertIsNone(store.find_manifest_by_sha256("deadbeef"))
             self.assertIsNone(store.read_stamp())
@@ -88,24 +115,26 @@ class LanceStoreTests(unittest.TestCase):
             self.assertEqual(store.exact_search("1910.147", limit=5), [])
             self.assertEqual(store.resolve(["a"]), [])
             store.delete_ids(["a"])
-            store.delete_source("/nope.txt")
+            store.delete_source(missing)
             store.finalize_ingest()
 
     def test_upsert_search_exact_resolve_delete_and_rebuild(self):
         with tempfile.TemporaryDirectory() as tmp:
-            store = LanceStore(Path(tmp) / "lance", "corpus")
+            settings, store = _write_store(Path(tmp))
+            loto = _src(settings, "o'reilly", "loto.txt")
+            maint = _src(settings, "maint.txt")
             chunks = [
                 {
                     "id": "s1",
                     "chunk": "OSHA 29 CFR 1910.147 governs lockout tagout energy isolation.",
-                    "path": "/docs/o'reilly/loto.txt",
+                    "path": loto,
                     "page_number": 1,
                     "ordinal": 0,
                 },
                 {
                     "id": "s2",
                     "chunk": "Spindle bearing torque spec is 45 N-m (100% check).",
-                    "path": "/docs/maint.txt",
+                    "path": maint,
                     "page_number": 2,
                     "ordinal": 0,
                 },
@@ -119,11 +148,8 @@ class LanceStoreTests(unittest.TestCase):
 
             self.assertEqual(store.count(), 2)
             self.assertEqual(store.existing_ids(["s1", "missing"]), {"s1"})
-            self.assertEqual(
-                store.list_sources(),
-                {Path("/docs/o'reilly/loto.txt"), Path("/docs/maint.txt")},
-            )
-            self.assertEqual(store.ids_for_source("/docs/o'reilly/loto.txt"), ["s1"])
+            self.assertEqual(store.list_sources(), {Path(loto), Path(maint)})
+            self.assertEqual(store.ids_for_source(loto), ["s1"])
 
             # Upsert updates an existing id cleanly via merge_insert (no duplicate rows).
             store.upsert(
@@ -131,7 +157,7 @@ class LanceStoreTests(unittest.TestCase):
                     {
                         "id": "s1",
                         "chunk": "OSHA 29 CFR 1910.147 governs lockout tagout energy isolation (rev 2).",
-                        "path": "/docs/o'reilly/loto.txt",
+                        "path": loto,
                         "page_number": 1,
                         "ordinal": 0,
                     }
@@ -165,7 +191,7 @@ class LanceStoreTests(unittest.TestCase):
             # Delete by id and by source (including SQL quote in path).
             store.delete_ids(["s2"])
             self.assertEqual(store.count(), 1)
-            store.delete_source("/docs/o'reilly/loto.txt")
+            store.delete_source(loto)
             self.assertEqual(store.count(), 0)
 
             # Rebuild drops table cleanly.
@@ -176,38 +202,43 @@ class LanceStoreTests(unittest.TestCase):
 
     def test_missing_fts_does_not_build_index_on_read(self):
         with tempfile.TemporaryDirectory() as tmp:
-            store = LanceStore(Path(tmp) / "lance", "corpus")
+            settings, store = _write_store(Path(tmp))
             chunks = [
                 {
                     "id": "s1",
                     "chunk": "OSHA 29 CFR 1910.147 governs lockout tagout energy isolation.",
-                    "path": "/docs/loto.txt",
+                    "path": _src(settings, "loto.txt"),
                     "page_number": 1,
                     "ordinal": 0,
                 }
             ]
             store.upsert(chunks, [_unit([1.0, 0.0, 0.0, 0.0])])
             store.finalize_ingest()
-            table = store._open_table()
+            table = store._open_head_table()
             assert table is not None
             for index in table.list_indices():
                 table.drop_index(index.name)
+            store._con.execute(
+                "UPDATE active_state SET spans_lance_version = ? WHERE one = 1",
+                (int(table.version),),
+            )
+            store._table = None
+            store.checkout_latest()
             with self.assertWarns(RuntimeWarning):
                 self.assertEqual(store.lexical_search("lockout", k=3), [])
-            table = store._open_table()
+            table = store._open_head_table()
             assert table is not None
             self.assertEqual(list(table.list_indices()), [])
 
     def test_checkout_latest_sees_writes_from_another_handle(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "lance"
-            first = LanceStore(path, "corpus")
+            settings, first = _write_store(Path(tmp))
             first.upsert(
                 [
                     {
                         "id": "s1",
                         "chunk": "OSHA 29 CFR 1910.147 governs lockout tagout energy isolation.",
-                        "path": "/docs/loto.txt",
+                        "path": _src(settings, "loto.txt"),
                         "page_number": 1,
                         "ordinal": 0,
                     }
@@ -216,13 +247,13 @@ class LanceStoreTests(unittest.TestCase):
             )
             first.finalize_ingest()
             self.assertEqual(first.count(), 1)
-            second = LanceStore(path, "corpus")
+            second = open_store_for_write(settings)
             second.upsert(
                 [
                     {
                         "id": "s2",
                         "chunk": "Spindle bearing torque spec is 45 N-m.",
-                        "path": "/docs/maint.txt",
+                        "path": _src(settings, "maint.txt"),
                         "page_number": 2,
                         "ordinal": 0,
                     }
@@ -233,7 +264,7 @@ class LanceStoreTests(unittest.TestCase):
             first.checkout_latest()
             self.assertEqual(first.count(), 2)
 
-    def test_ingestor_and_mill_roundtrip_on_lancestore(self):
+    def test_ingestor_and_mill_roundtrip_on_corpusstore(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             settings = _settings(root, backend="lance")
@@ -268,7 +299,7 @@ class LanceStoreTests(unittest.TestCase):
             written_again = ingestor.run()
             self.assertEqual(written_again, 0)
 
-            # Mill retrieves and resolves from the same LanceStore.
+            # Mill retrieves and resolves from the same CorpusStore.
             mill = Mill(settings)
             mill._embeddings = emb
             hits = mill.retrieve("1910.147 lockout", k=3)
@@ -396,20 +427,36 @@ class LanceStoreTests(unittest.TestCase):
 
     def test_index_stamp_roundtrip_and_rebuild(self):
         with tempfile.TemporaryDirectory() as tmp:
-            store = LanceStore(Path(tmp) / "lance", "corpus")
+            settings, store = _open_empty(Path(tmp))
+            stamp = _corpus_stamp_json(settings)
             self.assertIsNone(store.read_stamp())
-            store.write_stamp('{"embedding_model":"x"}')
-            self.assertEqual(store.read_stamp(), '{"embedding_model":"x"}')
-            store.write_stamp('{"embedding_model":"y"}')
-            self.assertEqual(store.read_stamp(), '{"embedding_model":"y"}')
+            store.write_stamp(stamp)
+            self.assertEqual(store.read_stamp(), stamp)
+            rewritten = json.dumps({**json.loads(stamp), "chunk_size": 1}, sort_keys=True)
+            store.write_stamp(rewritten)
+            self.assertEqual(store.read_stamp(), rewritten)
             store.rebuild()
             self.assertIsNone(store.read_stamp())
 
     def test_manifest_crud_and_list_sources(self):
         with tempfile.TemporaryDirectory() as tmp:
-            store = LanceStore(Path(tmp) / "lance", "corpus")
+            settings, store = _write_store(Path(tmp))
+            source = _src(settings, "a.txt")
+            copy = _src(settings, "copy.txt")
+            store.upsert(
+                [
+                    {
+                        "id": "s1",
+                        "chunk": "Lockout tagout.",
+                        "path": source,
+                        "page_number": 1,
+                        "ordinal": 0,
+                    }
+                ],
+                [[1.0, 0.0]],
+            )
             entry = FileManifest(
-                source="/docs/a.txt",
+                source=source,
                 sha256="abc",
                 mtime=1.0,
                 size=10,
@@ -418,41 +465,41 @@ class LanceStoreTests(unittest.TestCase):
                 stamp='{"k":1}',
             )
             store.upsert_manifest(entry)
-            got = store.get_manifest("/docs/a.txt")
+            got = store.get_manifest(source)
             self.assertEqual(got, entry)
             self.assertEqual(store.find_manifest_by_sha256("abc"), entry)
-            self.assertEqual(store.list_sources(), {Path("/docs/a.txt")})
+            self.assertEqual(store.list_sources(), {Path(source)})
 
             store.upsert_manifest(
                 FileManifest(
-                    source="/docs/copy.txt",
+                    source=copy,
                     sha256="abc",
                     mtime=1.0,
                     size=10,
                     status=MANIFEST_STATUS_DUPLICATE,
-                    duplicate_of="/docs/a.txt",
+                    duplicate_of=source,
                     stamp='{"k":1}',
                 )
             )
             self.assertEqual(
                 store.list_sources(),
-                {Path("/docs/a.txt"), Path("/docs/copy.txt")},
+                {Path(source), Path(copy)},
             )
-            store.delete_source("/docs/a.txt")
-            self.assertIsNone(store.get_manifest("/docs/a.txt"))
-            self.assertEqual(store.list_sources(), {Path("/docs/copy.txt")})
+            store.delete_source(source)
+            self.assertIsNone(store.get_manifest(source))
+            self.assertEqual(store.list_sources(), {Path(copy)})
 
     def test_upsert_uses_explicit_span_schema(self):
         from grain.store.spans import span_schema
 
         with tempfile.TemporaryDirectory() as tmp:
-            store = LanceStore(Path(tmp) / "lance", "corpus")
+            settings, store = _write_store(Path(tmp))
             store.upsert(
                 [
                     {
                         "id": "s1",
                         "chunk": "Lockout tagout.",
-                        "path": "/docs/a.txt",
+                        "path": _src(settings, "a.txt"),
                         "page_number": 1,
                         "ordinal": 0,
                     }
@@ -469,9 +516,13 @@ class LanceStoreTests(unittest.TestCase):
 
     def test_invalid_vector_batches_leave_schema_and_rows_untouched(self):
         with tempfile.TemporaryDirectory() as tmp:
-            store = LanceStore(Path(tmp) / "lance", "corpus")
+            settings, store = _write_store(Path(tmp))
             chunk = {
-                "id": "a", "chunk": "first", "path": "a.txt", "page_number": 1, "ordinal": 0
+                "id": "a",
+                "chunk": "first",
+                "path": _src(settings, "a.txt"),
+                "page_number": 1,
+                "ordinal": 0,
             }
             chunks = [chunk, {**chunk, "id": "b", "ordinal": 1}]
             for vectors in (
@@ -488,46 +539,22 @@ class LanceStoreTests(unittest.TestCase):
             version = table.version
             with self.assertRaisesRegex(ValueError, "dimension"):
                 store.upsert([{**chunk, "chunk": "replacement"}], [[1.0]])
+            store._table = None
+            table = store._open_table()
+            assert table is not None
             self.assertEqual(table.version, version)
             self.assertEqual(store.resolve(["a"])[0]["text"], "first")
 
-    def test_needs_heading_backfill_adds_missing_columns(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = LanceStore(Path(tmp) / "lance", "corpus")
-            self.assertFalse(store.needs_heading_backfill())
-            store.upsert(
-                [
-                    {
-                        "id": "s1",
-                        "chunk": "Lockout tagout.",
-                        "path": "/docs/a.txt",
-                        "page_number": 1,
-                        "ordinal": 0,
-                        "headings": ["Safety"],
-                    }
-                ],
-                [[1.0, 0.0]],
-            )
-            self.assertFalse(store.needs_heading_backfill())
-            table = store._open_table()
-            assert table is not None
-            table.drop_columns(["headings"])
-            store._table = None
-            self.assertTrue(store.needs_heading_backfill())
-            table = store._open_table()
-            assert table is not None
-            self.assertIn("headings", set(table.schema.names))
-            self.assertEqual(store.resolve(["s1"])[0]["headings"], [])
-
     def test_commit_needles_indexes_after_apply_writes(self):
         with tempfile.TemporaryDirectory() as tmp:
-            store = LanceStore(Path(tmp) / "lance", "corpus")
+            settings, store = _write_store(Path(tmp))
+            source = _src(settings, "a.txt")
             store.upsert(
                 [
                     {
                         "id": "s1",
                         "chunk": "Bay 4 lockout.",
-                        "path": "/docs/a.txt",
+                        "path": source,
                         "page_number": 1,
                         "ordinal": 0,
                     }
@@ -537,7 +564,7 @@ class LanceStoreTests(unittest.TestCase):
             from grain.needles.model import Needle
 
             store.upsert_needles(
-                [Needle(key="bay 4", raw="Bay 4", kind="custom", span_id="s1", source="/docs/a.txt")]
+                [Needle(key="bay 4", raw="Bay 4", kind="custom", span_id="s1", source=source)]
             )
             store.commit_needles()
             hits = store.needle_search(["bay 4"], limit=5)

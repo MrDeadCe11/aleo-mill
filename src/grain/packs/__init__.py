@@ -34,11 +34,6 @@ def register_context(pack: Pack) -> Pack:
     return pack
 
 
-def register_pack(pack: Pack) -> Pack:
-    """Back-compat: register as a language pack."""
-    return register_language(pack)
-
-
 register_language(EN)
 register_context(BASE)
 register_context(INDUSTRIAL)
@@ -84,21 +79,12 @@ class ActiveHygiene:
         return out
 
 
-# Back-compat name used by older tests/imports.
-ActiveLanguage = ActiveHygiene
-
-
 def available_languages() -> tuple[str, ...]:
     return tuple(sorted(_LANGUAGE))
 
 
 def available_contexts() -> tuple[str, ...]:
     return tuple(sorted(_CONTEXT))
-
-
-def available_packs() -> tuple[str, ...]:
-    """Back-compat: language pack ids only."""
-    return available_languages()
 
 
 def _resolve(

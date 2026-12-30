@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from dataclasses import replace
@@ -10,9 +11,14 @@ from unittest.mock import patch
 
 from grain.ingest import Ingestor, headings_for_chunk
 from grain.readers import MillDocument, MillItem, register_reader, unregister_reader
+from grain.readers.review import save_review, set_file_review, ReaderReview
 from grain.spans import to_span, to_span_ref
-from grain.store import LanceStore, open_store_for_write
-from grain.structure import read_active_sidecar_payload, write_active_sidecar
+from grain.store import open_store_for_write
+from grain.structure import (
+    active_sidecar_path,
+    sidecar_flour_digest,
+    write_active_sidecar,
+)
 from tests.test_reader_review import _StubEmbeddings, _temp_settings
 from tests.test_store import _FakeEmbeddings, _settings
 
@@ -44,6 +50,19 @@ class _HeadingPdfReader:
                 ),
             ),
         )
+
+
+class _AltHeadingPdfReader(_HeadingPdfReader):
+    id = "headingpdf-b"
+
+
+def _applied_digest_matches(settings, source) -> bool:
+    path = active_sidecar_path(settings, source)
+    if not path.is_file():
+        return False
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    stored = str(payload.get("applied_digest") or "")
+    return bool(stored) and stored == sidecar_flour_digest(payload)
 
 
 class HeadingBreadcrumbTests(unittest.TestCase):
@@ -129,7 +148,7 @@ class HeadingBreadcrumbTests(unittest.TestCase):
         finally:
             unregister_reader("headingpdf")
 
-    def test_incremental_ingest_repairs_legacy_metadata_without_embedding(self) -> None:
+    def test_sidecar_metadata_refresh_without_embedding(self) -> None:
         reader = _HeadingPdfReader()
         register_reader(reader)
         self.addCleanup(unregister_reader, reader.id)
@@ -166,7 +185,6 @@ class HeadingBreadcrumbTests(unittest.TestCase):
                 self.assertEqual(ingestor.run(), 0)
                 read.assert_not_called()
                 embed.assert_not_called()
-            self.assertTrue(read_active_sidecar_payload(settings, pdf)["span_metadata_synced"])
             rows_after = list(store.iter_spans())
             self.assertEqual(
                 {row["id"] for row in rows_before}, {row["id"] for row in rows_after}
@@ -174,7 +192,7 @@ class HeadingBreadcrumbTests(unittest.TestCase):
             self.assertTrue(all(row["headings"] == ["Corrected"] for row in rows_after))
             self.assertTrue(all(row["role"] == "steps" for row in rows_after))
 
-    def test_unmarked_sidecar_is_stamped_when_metadata_already_matches(self) -> None:
+    def test_matching_sidecar_skips_without_reread(self) -> None:
         reader = _HeadingPdfReader()
         register_reader(reader)
         self.addCleanup(unregister_reader, reader.id)
@@ -191,10 +209,6 @@ class HeadingBreadcrumbTests(unittest.TestCase):
             ingestor = Ingestor(settings, embeddings=embeddings, store=store)
             ingestor.run()
             write_active_sidecar(settings, reader.read(pdf))
-            self.assertNotIn(
-                "span_metadata_synced",
-                read_active_sidecar_payload(settings, pdf),
-            )
             with (
                 patch.object(reader, "read", side_effect=AssertionError("unexpected reader call")) as read,
                 patch.object(embeddings, "embed_documents", wraps=embeddings.embed_documents) as embed,
@@ -202,15 +216,86 @@ class HeadingBreadcrumbTests(unittest.TestCase):
                 self.assertEqual(ingestor.run(), 0)
                 read.assert_not_called()
                 embed.assert_not_called()
-            self.assertTrue(read_active_sidecar_payload(settings, pdf)["span_metadata_synced"])
+            self.assertTrue(_applied_digest_matches(settings, pdf))
+
+    def test_prefer_change_stamps_the_new_reader_sidecar(self) -> None:
+        first = _HeadingPdfReader()
+        second = _AltHeadingPdfReader()
+        register_reader(first)
+        register_reader(second)
+        self.addCleanup(unregister_reader, first.id)
+        self.addCleanup(unregister_reader, second.id)
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(
+                _temp_settings(Path(tmp)),
+                readers=(first.id, second.id),
+                pdf_reader_fallback="",
+            )
+            pdf = settings.raw_docs_dir / "manual.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n")
+            store = open_store_for_write(settings)
+            embeddings = _StubEmbeddings()
+            Ingestor(settings, embeddings=embeddings, store=store).run()
+            old_path = active_sidecar_path(settings, pdf)
+            self.assertTrue(_applied_digest_matches(settings, pdf))
+            review = ReaderReview()
+            set_file_review(
+                review,
+                pdf,
+                prefer=second.id,
+                raw_docs_dir=settings.raw_docs_dir,
+            )
+            save_review(review, settings)
+            Ingestor(settings, embeddings=embeddings, store=store).run()
+            new_path = active_sidecar_path(settings, pdf)
+            self.assertNotEqual(new_path, old_path)
+            self.assertEqual(
+                json.loads(new_path.read_text(encoding="utf-8"))["reader_id"],
+                second.id,
+            )
+            self.assertTrue(_applied_digest_matches(settings, pdf))
+            with patch.object(
+                second, "read", side_effect=AssertionError("unexpected reader call")
+            ) as read:
+                self.assertEqual(
+                    Ingestor(settings, embeddings=embeddings, store=store).run(),
+                    0,
+                )
+                read.assert_not_called()
+
+    def test_rebuild_stamps_the_written_sidecar(self) -> None:
+        reader = _HeadingPdfReader()
+        register_reader(reader)
+        self.addCleanup(unregister_reader, reader.id)
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(
+                _temp_settings(Path(tmp)),
+                readers=(reader.id,),
+                pdf_reader_fallback="",
+            )
+            pdf = settings.raw_docs_dir / "manual.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n")
+            store = open_store_for_write(settings)
+            embeddings = _StubEmbeddings()
+            Ingestor(settings, embeddings=embeddings, store=store).run()
+            Ingestor(settings, embeddings=embeddings, store=store).run(rebuild=True)
+            self.assertTrue(_applied_digest_matches(settings, pdf))
 
     def test_identical_metadata_does_not_create_new_span_table_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            store = LanceStore(Path(tmp), "corpus")
+            settings = replace(_settings(Path(tmp)))
+            settings.raw_docs_dir.mkdir(parents=True)
+            source = settings.raw_docs_dir / "manual.pdf"
+            source.write_bytes(b"%PDF-1.4")
+            store = open_store_for_write(settings)
+            import json
+            from grain.store.corpus import corpus_stamp
+
+            store.write_stamp(json.dumps(corpus_stamp(settings), sort_keys=True))
             chunk = {
                 "id": "same",
                 "chunk": "Shared text.",
-                "path": "/tmp/manual.pdf",
+                "path": str(source.resolve()),
                 "page_number": 1,
                 "ordinal": 0,
                 "role": "body",
@@ -220,34 +305,14 @@ class HeadingBreadcrumbTests(unittest.TestCase):
             table = store._open_table()
             self.assertIsNotNone(table)
             assert table is not None
-            version = table.version
-            self.assertEqual(store.refresh_span_metadata([chunk]), {"same"})
-            self.assertEqual(table.version, version)
-
-    def test_metadata_refresh_migrates_legacy_span_columns(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            store = LanceStore(Path(tmp), "corpus")
-            chunk = {
-                "id": "same",
-                "chunk": "Shared text.",
-                "path": "/tmp/manual.pdf",
-                "page_number": 1,
-                "ordinal": 0,
-                "role": "steps",
-                "headings": ["Scope"],
-            }
-            store.upsert([chunk], [[1.0, 0.0]])
-            table = store._open_table()
-            assert table is not None
-            # An older Lance table may not have one or both metadata columns.
-            table.drop_columns(["role", "headings"])
-            self.assertEqual(store.refresh_span_metadata([chunk]), {"same"})
-            resolved = store.resolve(["same"])[0]
-            self.assertEqual(resolved["headings"], ["Scope"])
-            self.assertEqual(resolved["metadata"]["role"], "steps")
-            self.assertEqual(store.refresh_span_metadata([{**chunk, "headings": []}]), {"same"})
-            self.assertEqual(store.resolve(["same"])[0]["headings"], [])
-            self.assertEqual(store.upsert([{**chunk, "id": "new"}], [[0.0, 1.0]]), 1)
+            with store.ingest_session(settings, rebuild=False):
+                table = store._open_table()
+                assert table is not None
+                version = table.version
+                self.assertEqual(store.refresh_span_metadata([chunk]), {"same"})
+                table = store._open_table()
+                assert table is not None
+                self.assertEqual(table.version, version)
 
     def test_query_spanref_omits_headings_even_when_hit_has_them(self) -> None:
         hit = {

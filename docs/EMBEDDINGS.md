@@ -52,7 +52,7 @@ Some models require distinct prefixes at ingest vs query time; omitting them sil
 ## Scaling past dense similarity
 
 Past ~100k–1M chunks, three mechanisms matter more than jumping from a 0.6B to 8B embedder:
-- **Hybrid BM25 FTS** (disk-backed Tantivy in `LanceStore`) for exact terms, jargon, and non-ASCII tokens.
+- **Hybrid BM25 FTS** (disk-backed Tantivy on the Lance `spans` table) for exact terms, jargon, and non-ASCII tokens.
 - **`needles` table** (see [PLAN.md](PLAN.md#needles-table--two-layer-discovery-human-in-the-loop)) for exact codes, SKUs, tags, and curated phrases instead of full-corpus substring scans.
 - **Cross-encoder reranking** (`grain/rerank.py`) over the top hybrid candidates before returning `SpanRef`s.
 

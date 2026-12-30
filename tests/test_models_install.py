@@ -874,15 +874,17 @@ class StampTests(unittest.TestCase):
             models, "load_components", return_value=components
         )
 
-    def test_first_pins_leave_existing_indexes_valid(self):
-        self.assertNotIn("model_pins", self._stamp())
+    def test_used_pins_are_always_stamped(self):
+        pins = self._stamp()["model_pins"]
+        self.assertIn("embedding-minilm", pins)
+        self.assertIn("docling", pins)
 
     def test_fallback_pin_is_stamped_even_outside_the_allow_list(self):
         one, two = self._repinned("docling")
         with one, two:
             settings = dict(readers=("pypdf",), pdf_reader_fallback="docling")
-            self.assertEqual(list(self._stamp(**settings)["model_pins"]), ["docling"])
-            self.assertNotIn("model_pins", self._stamp(**settings, readers_disable=("docling",)))
+            self.assertIn("docling", self._stamp(**settings)["model_pins"])
+            self.assertNotIn("docling", self._stamp(**settings, readers_disable=("docling",))["model_pins"])
 
     def test_review_pin_change_blocks_full_and_targeted_ingest(self):
         from grain.ingest import Ingestor, StampMismatchError
@@ -931,22 +933,46 @@ class StampTests(unittest.TestCase):
                         self.assertEqual(targeted.run(), 0)
 
     def test_changed_model_changes_the_stamp_only_where_it_is_used(self):
+        baseline = self._stamp()
+        disabled_docling = self._stamp(readers_disable=("docling",))
+        pypdf_only = self._stamp(readers=("pypdf",))
         for name in ("embedding-minilm", "docling", "marker"):
             one, two = self._repinned(name)
-            with self.subTest(name=name), one, two, patch(
+            with self.subTest(name=name), patch(
                 "mill.stamp.is_installed", return_value=True
             ):
-                self.assertEqual(list(self._stamp()["model_pins"]), [name])
+                before = self._stamp()
+                with one, two:
+                    stamp = self._stamp()
+                    self.assertIn(name, stamp["model_pins"])
+                    self.assertNotEqual(
+                        stamp["model_pins"][name], before["model_pins"][name]
+                    )
+                    self.assertNotEqual(stamp, before)
         one, two = self._repinned("marker")
         with one, two, patch("mill.stamp.is_installed", return_value=False):
-            self.assertNotIn("model_pins", self._stamp())
+            stamp = self._stamp()
+            self.assertNotIn("marker", stamp["model_pins"])
+            self.assertEqual(
+                stamp["model_pins"]["embedding-minilm"],
+                baseline["model_pins"]["embedding-minilm"],
+            )
+            self.assertEqual(
+                stamp["model_pins"]["docling"], baseline["model_pins"]["docling"]
+            )
         one, two = self._repinned("docling")
         with one, two:
-            self.assertNotIn("model_pins", self._stamp(readers_disable=("docling",)))
-            self.assertNotIn("model_pins", self._stamp(readers=("pypdf",)))
+            disabled = self._stamp(readers_disable=("docling",))
+            allow = self._stamp(readers=("pypdf",))
+            self.assertNotIn("docling", disabled["model_pins"])
+            self.assertNotIn("docling", allow["model_pins"])
+            self.assertEqual(disabled, disabled_docling)
+            self.assertEqual(allow, pypdf_only)
         one, two = self._repinned("reranker-minilm")
         with one, two:
-            self.assertNotIn("model_pins", self._stamp())
+            stamp = self._stamp()
+            self.assertNotIn("reranker-minilm", stamp["model_pins"])
+            self.assertEqual(stamp, baseline)
 
 
 if __name__ == "__main__":

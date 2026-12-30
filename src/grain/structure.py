@@ -21,12 +21,14 @@ from grain.readers.base import MillDocument
 from grain.readers.codec import document_from_dict, document_to_dict
 from grain.spans import normalize_source
 from grain.store.corpus import (
+    DEFAULT_ROOT_ID,
     CorpusError,
     CorpusNotInitialized,
     bound_corpus_id,
     compare_cache_dir,
     ensure_corpus,
     ensure_corpus_dir,
+    make_source_key,
     open_state_db_existing,
     parse_cache_dir,
     resolve_corpus_id,
@@ -134,22 +136,6 @@ def structure_root(settings: Settings) -> Path:
     """Write-side parse cache directory. Initializes an empty corpus when needed."""
     corpus_id = ensure_corpus(settings)
     return ensure_corpus_dir(parse_cache_dir(Path(settings.lance_dir), corpus_id))
-
-
-def structure_root_for(lance_dir: Path) -> Path:
-    """Legacy helper: first bound corpus parse cache, else lance_dir/structure."""
-    corpora = Path(lance_dir) / "corpora"
-    if corpora.is_dir():
-        for child in sorted(corpora.iterdir()):
-            if child.is_dir() and (child / "state.db").is_file():
-                return child / "parse_cache"
-    return Path(lance_dir) / "structure"
-
-
-def source_digest(source: str | Path) -> str:
-    """Stable 16-hex digest of the normalized source path."""
-    norm = normalize_source(source)
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
 def _file_sha256(path: Path) -> str | None:
@@ -276,6 +262,22 @@ def _cache_name_parts(path: Path) -> tuple[str, str, str] | None:
     return match.group(1).lower(), match.group(2).lower(), match.group(3).lower()
 
 
+def _configured_source_key(source: str | Path, raw_docs_dir: Path) -> str:
+    """Map a host path to `source_key` even when the corpus root is unavailable."""
+    try:
+        rel = Path(source).resolve(strict=False).relative_to(
+            Path(raw_docs_dir).resolve(strict=False)
+        )
+    except (OSError, ValueError):
+        return ""
+    if ".." in rel.parts:
+        return ""
+    try:
+        return make_source_key(DEFAULT_ROOT_ID, rel.as_posix())
+    except CorpusError:
+        return ""
+
+
 def _document_cache_hint(
     settings: Settings,
     source: str | Path,
@@ -297,7 +299,7 @@ def _document_cache_hint(
         try:
             source_key = source_key_for_path(source, Path(settings.raw_docs_dir))
         except CorpusError:
-            source_key = ""
+            source_key = _configured_source_key(source, Path(settings.raw_docs_dir))
         if source_key:
             row = con.execute(
                 "SELECT parse_cache_key, reader FROM documents WHERE source_key = ?",
@@ -405,29 +407,10 @@ def active_sidecar_path(settings: Settings, source: str | Path) -> Path:
     )
     if found is not None:
         return found
-    if sha256 is None and root is not None and root.is_dir():
-        wanted = normalize_source(source)
-        for cache in sorted(root.glob("*.json")):
-            try:
-                raw = json.loads(cache.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            stored = str(raw.get("source") or "") if isinstance(raw, dict) else ""
-            if stored and normalize_source(stored) == wanted:
-                parts = _cache_name_parts(cache)
-                if parts is None:
-                    return cache
-                _sha, rid, cfg = parts
-                if cfg == parse_cfg_hash(settings, rid, page_prefers):
-                    return cache
     # Unresolved cache still has a deterministic missing path for existence checks.
-    digest = sha256 or source_digest(source)
-    fallback_root = root or (Path(settings.lance_dir) / "parse_cache")
-    return fallback_root / f"{digest}.json"
-
-
-def active_sidecar_path_for(lance_dir: Path, source: str | Path) -> Path:
-    return structure_root_for(lance_dir) / f"{source_digest(source)}.json"
+    if root is None:
+        return Path(settings.lance_dir) / ".missing-parse-cache.json"
+    return root / ".missing-parse-cache.json"
 
 
 def atomic_write_text(dest: Path, body: str) -> None:
@@ -521,18 +504,58 @@ def cache_payload(
     payload["reader_cfg_hash"] = cfg_hash
     if source is not None:
         payload["source"] = source
-    for banned in ("review_prefer", "review_tags", "review_notes", "page_prefers"):
+    for banned in (
+        "review_prefer",
+        "review_tags",
+        "review_notes",
+        "page_prefers",
+        "applied_digest",
+    ):
         payload.pop(banned, None)
     return payload
 
 
+def sidecar_flour_digest(payload: dict[str, Any]) -> str:
+    """Hash sidecar flour. Host `source` is excluded so a root move stays current."""
+    body = {
+        key: value
+        for key, value in payload.items()
+        if key not in {"applied_digest", "source"}
+    }
+    encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def sidecar_is_applied(payload: dict[str, Any]) -> bool:
+    stored = str(payload.get("applied_digest") or "")
+    return bool(stored) and stored == sidecar_flour_digest(payload)
+
+
+def stamp_sidecar_applied(path: Path) -> None:
+    """Record that stored spans already match this sidecar flour."""
+    target = Path(path)
+    if not target.is_file():
+        return
+    payload = load_cache_payload(target)
+    payload["applied_digest"] = sidecar_flour_digest(payload)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    atomic_write_text(target, body)
+
+
 def read_active_sidecar_payload(settings: Settings, source: str | Path) -> dict[str, Any]:
     """Read active parse cache for ingest. Missing cache is a miss; bad schema fails closed."""
+    _path, raw = read_active_sidecar(settings, source)
+    return raw
+
+
+def read_active_sidecar(
+    settings: Settings, source: str | Path
+) -> tuple[Path, dict[str, Any]]:
+    """Return `(cache path, payload)` for the current parse cache, or a miss."""
     path = active_sidecar_path(settings, source)
     if not path.is_file():
-        return {}
-    raw = load_cache_payload(path)
-    return raw
+        return path, {}
+    return path, load_cache_payload(path)
 
 
 def write_active_sidecar(
@@ -540,7 +563,6 @@ def write_active_sidecar(
     doc: MillDocument,
     *,
     sha256: str = "",
-    span_metadata_synced: bool = False,
     page_prefers: dict[int, str] | dict[str, str] | None = None,
 ) -> Path:
     """Atomically write pure Mill JSON for the reader flour that was indexed."""
@@ -560,8 +582,6 @@ def write_active_sidecar(
         cfg_hash=cfg,
         source=normalize_source(doc.source),
     )
-    if span_metadata_synced:
-        payload["span_metadata_synced"] = True
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
     atomic_write_text(dest, body)
     return dest

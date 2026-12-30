@@ -21,7 +21,7 @@ from grain.ingest import (
     split_table_chunks,
 )
 from grain.readers import MillDocument, MillItem, read_mill_document, register_reader, unregister_reader
-from grain.readers.review import ReaderReview, resolve_review_key
+from grain.readers.review import ReaderReview, ReaderSuggestion, resolve_review_key, suggestion_for_row
 from grain.store import open_store_for_write
 from grain.structure import structure_root
 from mill.evidence import EvidenceStore, filter_score
@@ -31,7 +31,7 @@ from tests.test_store import _FakeEmbeddings, _settings
 
 class ReviewFixTests(unittest.TestCase):
     def test_store_import_does_not_cycle_through_needles(self) -> None:
-        from grain.store import LanceStore as DirectStore
+        from grain.store import CorpusStore as DirectStore
 
         self.assertTrue(DirectStore)
 
@@ -135,16 +135,33 @@ class ReviewFixTests(unittest.TestCase):
             resolve_review_key(review, "/corpus/other/manual.pdf")
         )
         self.assertEqual(
-            resolve_review_key(review, "/data/raw/osha/manual.pdf"),
+            resolve_review_key(
+                review,
+                "/data/raw/osha/manual.pdf",
+                raw_docs_dir=Path("/data/raw"),
+            ),
             "osha/manual.pdf",
         )
 
-        legacy = ReaderReview()
-        legacy.files["manual.pdf"] = object()  # type: ignore[assignment]
-        self.assertEqual(
-            resolve_review_key(legacy, "/data/raw/manual.pdf"),
-            "manual.pdf",
+    def test_suggestion_key_refuses_basename_match(self) -> None:
+        suggestions = {
+            ("osha/manual.pdf", None): ReaderSuggestion(reader_id="docling"),
+        }
+        self.assertIsNone(
+            suggestion_for_row(
+                suggestions,
+                {"source": "/corpus/other/manual.pdf"},
+                raw_docs_dir=Path("/data/raw"),
+            )
         )
+        found = suggestion_for_row(
+            suggestions,
+            {"source": "/data/raw/osha/manual.pdf"},
+            raw_docs_dir=Path("/data/raw"),
+        )
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found.reader_id, "docling")
 
     def test_status_does_not_delete_orphan_sidecars(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -208,37 +225,6 @@ class ReviewFixTests(unittest.TestCase):
         self.assertEqual(doc.reader_id, "stop_a")
         self.assertEqual(ran, ["stop_a", "stop_a-unload"])
         self.assertEqual(doc.readers_ran, ("stop_a",))
-
-    def test_heading_backfill_reprocesses_later_files(self) -> None:
-        reads: list[str] = []
-
-        def reader(path: Path) -> list[dict]:
-            reads.append(path.name)
-            return [
-                {
-                    "path": str(path),
-                    "page_number": 1,
-                    "content": f"{path.stem} lockout tagout energy isolation procedure.",
-                }
-            ]
-
-        with tempfile.TemporaryDirectory() as tmp:
-            settings = _settings(Path(tmp))
-            settings.raw_docs_dir.mkdir(parents=True)
-            (settings.raw_docs_dir / "a.txt").write_text("alpha lockout", encoding="utf-8")
-            (settings.raw_docs_dir / "b.txt").write_text("bravo lockout", encoding="utf-8")
-            store = open_store_for_write(settings)
-            ingestor = Ingestor(
-                settings,
-                reader=reader,
-                embeddings=_FakeEmbeddings(),
-                store=store,
-            )
-            self.assertGreater(ingestor.run(rebuild=True), 0)
-            reads.clear()
-            store.needs_heading_backfill = lambda: True  # type: ignore[method-assign]
-            ingestor.run()
-            self.assertEqual(sorted(reads), ["a.txt", "b.txt"])
 
     def test_skip_unchanged_after_headings_present(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
