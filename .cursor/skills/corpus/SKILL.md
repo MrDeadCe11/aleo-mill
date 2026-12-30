@@ -21,7 +21,7 @@ Run this and report the `missing_file` lines. Do not ingest unless the user also
 uv run python .cursor/skills/corpus/scripts/corpus_status.py
 ```
 
-`missing 0` means every corpus PDF has at least one stored chunk. Say that, and mention `extra_file` lines if any indexed path is no longer in `data/raw`.
+`missing 0` means every corpus PDF has at least one stored chunk. Say that, and mention `extra_file` lines if any indexed path is no longer in `data/raw`. Also report `stale_file` lines: those files failed to update and still serve their previous revision.
 
 ## Ingest the whole corpus
 

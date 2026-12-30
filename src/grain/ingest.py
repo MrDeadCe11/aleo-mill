@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,7 +35,13 @@ from grain.readers import (
 from grain.readers.base import MillDocument, MillItem
 from grain.readers.codec import document_from_dict
 from grain.spans import normalize_source, span_id
-from grain.store.corpus import CorpusStore, StampMismatchError, corpus_stamp, source_key_for_path
+from grain.store.corpus import (
+    CorpusStore,
+    SavepointError,
+    StampMismatchError,
+    corpus_stamp,
+    source_key_for_path,
+)
 from grain.structure import (
     delete_sidecars_for_source,
     drop_orphan_active_sidecars,
@@ -59,6 +66,16 @@ from grain.store import (
 from mill.config import Settings, parse_pdf_reader_fallback
 from mill.progress import ProgressFn, notify
 from mill.stamp import index_stamp_for
+
+# Prefixes of `documents.error` that decide whether a full scan retries.
+UPSERT_ERROR = "upsert:"
+SIDECAR_ERROR = "sidecar:"
+SIZE_CAP_ERROR = "file too large:"
+
+
+def is_transient_error(error: str) -> bool:
+    """True for runtime or storage failures unrelated to document content."""
+    return str(error or "").startswith((UPSERT_ERROR, SIDECAR_ERROR))
 
 
 def _activate_packs(settings) -> None:
@@ -137,6 +154,8 @@ class CorpusCoverage:
     failed: list[Path]
     duplicates: list[Path]
     skipped: list[Path] = field(default_factory=list)
+    # Ingested files whose latest update failed, so an older revision is live.
+    stale: list[Path] = field(default_factory=list)
 
 
 def corpus_coverage(
@@ -162,10 +181,15 @@ def corpus_coverage(
     failed: set[Path] = set()
     duplicates: set[Path] = set()
     skipped: set[Path] = set()
+    stale: set[Path] = set()
     known: set[Path] = set()
     for entry in store.list_manifest():
         path = Path(entry.source).resolve()
         known.add(path)
+        if entry.status in {MANIFEST_STATUS_OK, MANIFEST_STATUS_DUPLICATE} and (
+            is_transient_error(entry.error)
+        ):
+            stale.add(path)
         if entry.status == MANIFEST_STATUS_OK:
             ok.add(path)
         elif entry.status == MANIFEST_STATUS_FAILED:
@@ -189,6 +213,7 @@ def corpus_coverage(
         failed=sorted(corpus_set & failed),
         duplicates=sorted(corpus_set & duplicates),
         skipped=sorted(corpus_set & skipped),
+        stale=sorted(corpus_set & stale),
     )
 
 
@@ -219,6 +244,13 @@ def format_coverage(coverage: CorpusCoverage) -> str:
     if coverage.failed:
         lines.append(f"{len(coverage.failed)} failed:")
         lines.extend(f"- {_display_path(path)}" for path in coverage.failed[:12])
+    stale = getattr(coverage, "stale", ())
+    if stale:
+        lines.append(
+            f"{len(stale)} failed to update and kept the previous revision "
+            "(the next full ingest retries):"
+        )
+        lines.extend(f"- {_display_path(path)}" for path in stale[:12])
     if coverage.duplicates:
         lines.append(f"{len(coverage.duplicates)} exact duplicates of another indexed file.")
     if coverage.ingested:
@@ -567,6 +599,7 @@ class Ingestor:
         self._stamp = json.dumps(index_stamp_for(settings), sort_keys=True, default=str)
         self._needle_policy = None
         self._pending_applied_sidecars: list[Path] = []
+        self._preserved_hashes: set[str] = set()
 
     @property
     def store(self) -> SpanStore:
@@ -892,7 +925,6 @@ class Ingestor:
             source,
             corpus_id=getattr(self.store, "corpus_id", None),
             settings=self.settings,
-            con=getattr(self.store, "_con", None),
         )
 
     def _write_source_sidecar(
@@ -913,6 +945,54 @@ class Ingestor:
         )
         self._active_cache_key = dest.stem
         self._pending_applied_sidecars.append(dest)
+
+    def _source_savepoint(self, source: str):
+        if isinstance(self.store, CorpusStore):
+            return self.store.source_savepoint(source)
+        return nullcontext()
+
+    def _dedupe_preserved(self, source: str) -> None:
+        """Demote a kept revision when another source now indexes its content."""
+        entry = self.store.get_manifest(source)
+        if entry is None or entry.status != MANIFEST_STATUS_OK:
+            return
+        lookup = getattr(self.store, "manifests_for_sha256", None)
+        rows = (
+            lookup(entry.sha256)
+            if callable(lookup)
+            else [
+                row
+                for row in self.store.list_manifest()
+                if row.sha256 == entry.sha256
+            ]
+        )
+        others = sorted(
+            (
+                row
+                for row in rows
+                if row.source != entry.source
+                and row.status == MANIFEST_STATUS_OK
+                and row.stamp == entry.stamp
+            ),
+            key=lambda row: (is_transient_error(row.error), row.source),
+        )
+        if not others:
+            return
+        canonical = others[0].source
+        self._clear_source_content(entry.source)
+        self.store.upsert_manifest(
+            replace(
+                entry,
+                status=MANIFEST_STATUS_DUPLICATE,
+                duplicate_of=canonical,
+                chunk_count=0,
+                reader="",
+                fallback_from="",
+            )
+        )
+        for row in rows:
+            if row.status == MANIFEST_STATUS_DUPLICATE and row.duplicate_of == entry.source:
+                self.store.upsert_manifest(replace(row, duplicate_of=canonical))
 
     def _mark_failed(
         self,
@@ -951,6 +1031,7 @@ class Ingestor:
         if self.plan is not None and not self.plan.ops:
             return 0
         self._pending_applied_sidecars = []
+        self._preserved_hashes = set()
         files = (
             []
             if self.plan is not None
@@ -966,7 +1047,12 @@ class Ingestor:
                 stamp_sidecar_applied(cache_path)
             if self._reconcile:
                 keep = getattr(self.store, "list_sources", lambda: [])()
-                drop_orphan_active_sidecars(self.settings, keep)
+                if self._preserved_hashes:
+                    drop_orphan_active_sidecars(
+                        self.settings, keep, keep_hashes=self._preserved_hashes
+                    )
+                else:
+                    drop_orphan_active_sidecars(self.settings, keep)
             else:
                 drop = getattr(self.store, "drop_deferred_cache", None)
                 if callable(drop):
@@ -1028,6 +1114,26 @@ class Ingestor:
                 add_path(promo)
         return files
 
+    def _follow_renames(self, review) -> None:
+        """Mirror `rekey_source` on the loaded review.
+
+        `load_review` uses its own connection and cannot see rekeyed rows
+        until the session commits.
+        """
+        from grain.changes import CHANGE_RENAME
+        from grain.store.corpus import source_key_review_label
+
+        for op in self.plan.ops:
+            if op.kind != CHANGE_RENAME:
+                continue
+            entry = review.files.pop(source_key_review_label(op.source_key), None)
+            if entry is None:
+                continue
+            target = source_key_review_label(op.new_key)
+            current = review.files.get(target)
+            if current is None or (entry.skip_index and not current.skip_index):
+                review.files[target] = entry
+
     def _apply_plan(self, plan) -> list[Path]:
         from grain.changes import CHANGE_REMOVE, CHANGE_RENAME
         from grain.store.corpus import source_key_to_path
@@ -1054,10 +1160,11 @@ class Ingestor:
 
         self._needle_policy = None
         review = load_review(self.settings)
-        self._stamp = json.dumps(corpus_stamp(self.settings, review), sort_keys=True)
         if self.plan is not None:
             files = self._plan_paths(self.plan)
             self.paths = [str(path) for path in files]
+            self._follow_renames(review)
+        self._stamp = json.dumps(corpus_stamp(self.settings, review), sort_keys=True)
         if self.reader is read_document:
             self._prepare_pdf_readers(files, review)
         drop_stale_write_temps(structure_root(self.settings))
@@ -1175,6 +1282,7 @@ class Ingestor:
             return None
 
         written = 0
+        preserved: list[str] = []
         total_files = len(files)
         for index, file in enumerate(files, 1):
             notify(
@@ -1235,7 +1343,7 @@ class Ingestor:
                     sha256=sha256,
                     mtime=mtime,
                     size=size,
-                    error=f"file too large: {size} bytes > {max_bytes}",
+                    error=f"{SIZE_CAP_ERROR} {size} bytes > {max_bytes}",
                     label=str(file),
                 )
                 continue
@@ -1296,6 +1404,13 @@ class Ingestor:
                     and existing.status == MANIFEST_STATUS_DUPLICATE
                     and existing.duplicate_of == canonical
                 ):
+                    if (
+                        is_transient_error(existing.error)
+                        or existing.review_tags != review_tags
+                    ):
+                        self.store.upsert_manifest(
+                            replace(existing, error="", review_tags=review_tags)
+                        )
                     continue
                 self._write_manifest(
                     source=source,
@@ -1305,9 +1420,17 @@ class Ingestor:
                     status=MANIFEST_STATUS_DUPLICATE,
                     duplicate_of=canonical,
                     doc_date=datetime.fromtimestamp(mtime, tz=timezone.utc).date().isoformat(),
+                    review_tags=review_tags,
                 )
                 continue
             if already_indexed:
+                if existing is not None and (
+                    is_transient_error(existing.error)
+                    or existing.review_tags != review_tags
+                ):
+                    self.store.upsert_manifest(
+                        replace(existing, error="", review_tags=review_tags)
+                    )
                 canonicals[sha256] = source
                 continue
             reader_id = ""
@@ -1444,33 +1567,39 @@ class Ingestor:
                     fallback_from=fallback_from,
                 )
                 continue
+            stage = UPSERT_ERROR
             try:
-                self._write_source_sidecar(doc, file_review)
-            except Exception as exc:
-                self._mark_failed(
-                    source=source,
-                    sha256=sha256,
-                    mtime=mtime,
-                    size=size,
-                    error=f"sidecar: {exc}",
-                    label=str(file),
-                    reader=reader_id,
-                    fallback_from=fallback_from,
-                )
-                continue
-
-            try:
-                wrote = self.sync_file(packaged) if packaged else 0
-                if not packaged:
-                    self._clear_source_content(source)
+                # The cache write is atomic and goes last, so a failure at
+                # either stage leaves spans, needles and cache as they were.
+                with self._source_savepoint(source):
+                    wrote = self.sync_file(packaged) if packaged else 0
+                    if not packaged:
+                        self._clear_source_content(source)
+                    stage = SIDECAR_ERROR
+                    self._write_source_sidecar(doc, file_review)
                 written += wrote
+            except SavepointError:
+                raise
             except Exception as exc:
+                error = f"{stage} {exc}"
+                if existing is not None and existing.status in {
+                    MANIFEST_STATUS_OK,
+                    MANIFEST_STATUS_DUPLICATE,
+                }:
+                    print(f"skip {file}: {error} (kept previous revision)")
+                    self._preserved_hashes.add(existing.sha256)
+                    if existing.status == MANIFEST_STATUS_OK and existing.sha256:
+                        canonicals.setdefault(existing.sha256, source)
+                        preserved.append(source)
+                    # The error marks the row for coverage and the next scan.
+                    self.store.upsert_manifest(replace(existing, error=error))
+                    continue
                 self._mark_failed(
                     source=source,
                     sha256=sha256,
                     mtime=mtime,
                     size=size,
-                    error=f"upsert: {exc}",
+                    error=error,
                     label=str(file),
                     reader=reader_id,
                     fallback_from=fallback_from,
@@ -1493,6 +1622,8 @@ class Ingestor:
             if callable(setter) and self._active_cache_key:
                 setter(source, self._active_cache_key)
             canonicals[sha256] = source
+        for source in preserved:
+            self._dedupe_preserved(source)
         if total_files:
             notify(
                 on_status,

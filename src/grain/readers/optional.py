@@ -37,7 +37,7 @@ def reader_setting(key: str, default: str = "") -> str:
 
 
 def offline() -> bool:
-    flag = reader_setting("ALLOW_EXTERNAL_CALLS", "true").strip().lower()
+    flag = reader_setting("ALLOW_EXTERNAL_CALLS", "false").strip().lower()
     return flag not in {"1", "true", "yes", "on"}
 
 

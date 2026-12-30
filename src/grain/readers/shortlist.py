@@ -1,7 +1,7 @@
 """Opt-in local LLM shortlist for flagged PDF reader diffs (Step 4, Phase 3).
 
-Advisory only. Writes `readers.suggested.yaml`. Never mutates the live index
-or human `readers.review.yaml`.
+Advisory only. Writes suggestions to the corpus `state.db`. Never mutates
+the live index or human review decisions.
 """
 
 from __future__ import annotations

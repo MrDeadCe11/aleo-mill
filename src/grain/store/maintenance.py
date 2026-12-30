@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from grain.store.locking import WriterBusyError, corpus_writer_lock
 from grain.store.manifest import MANIFEST_STATUS_DUPLICATE, MANIFEST_STATUS_OK
 from grain.store.sqlite import (
     CheckpointBusyError,
+    SchemaError,
     checkpoint_truncate,
     read_active_state,
     read_pending_ops,
@@ -530,5 +532,7 @@ def purge(settings) -> PurgeReport:
                 return _purge_locked(store)
         except WriterBusyError as exc:
             raise corpus.CorpusError("corpus writer is busy") from exc
+        except (SchemaError, sqlite3.Error) as exc:
+            raise corpus.CorpusError(f"state database error: {exc}") from exc
     finally:
         store.close()

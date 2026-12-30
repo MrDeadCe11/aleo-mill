@@ -21,6 +21,12 @@ def main() -> None:
             print(f"failed_file {path.relative_to(ROOT)}")
         except ValueError:
             print(f"failed_file {path}")
+    print(f"stale {len(coverage.stale)}")
+    for path in coverage.stale:
+        try:
+            print(f"stale_file {path.relative_to(ROOT)}")
+        except ValueError:
+            print(f"stale_file {path}")
     print(f"duplicates {len(coverage.duplicates)}")
     for path in coverage.duplicates:
         try:

@@ -607,7 +607,7 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
           requires_rebuild=True, gui_section="readers", gui_widget="readers",
           reload_runtime=True, validate_fn=_validate_readers),
     _spec("ALLOW_EXTERNAL_CALLS", "allow_external_calls", "paths",
-          "Allow unpinned readers to download models", "bool", "true", gui_section="paths",
+          "Allow unpinned readers to download models", "bool", "false", gui_section="paths",
           gui_widget="checkbox", reload_runtime=True),
     _spec("EMBEDDING_REFRESH", "embedding_refresh", "paths",
           "Retired: use `aleo-mill models install`", "bool", "false", gui_section="paths",

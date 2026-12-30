@@ -1,4 +1,4 @@
-"""Append-only turn exhaust under data/runs/.
+"""Append-only turn exhaust under `corpora/<id>/runs/`.
 
 Mill writes Run records. Proof grades them later. No API keys, no full settings.
 """

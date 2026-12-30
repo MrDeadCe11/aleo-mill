@@ -37,7 +37,7 @@ uv run aleo-mill status
 uv run python scripts/replay_evals.py
 ```
 
-Writes stamped runs under `data/runs/YYYYMMDD.jsonl` and a scorecard at
+Writes stamped runs under `data/processed/lance/corpora/<id>/runs/YYYYMMDD.jsonl` and a scorecard at
 `data/runs/YYYYMMDD-baseline-scorecard.json`. Use `--no-write-runs` to score without appending runs.
 Frozen Lance baseline: `data/runs/BASELINE.md` (16/21 on 2026-12-19).
 
@@ -74,10 +74,10 @@ modify exhaust, labels, or ranking. Use `aleo-mill-audit` when installed, or
 ```bash
 # One chat turn: use run_id from aleo-mill query --json; --run-id can repeat.
 # A failed query still writes an error run and returns that run_id in --json.
-aleo-mill-audit /path/to/mill/data/runs --run-id RUN_ID
+aleo-mill-audit /path/to/mill/data/processed/lance/corpora/CORPUS_ID/runs --run-id RUN_ID
 
 # Batch audit, with explicit dates and an optional weak-score review signal.
-aleo-mill-audit data/runs --since 2026-12-23 --until 2026-12-24 --weak-margin 0.5
+aleo-mill-audit data/processed/lance/corpora/CORPUS_ID/runs --since 2026-12-23 --until 2026-12-24 --weak-margin 0.5
 
 # Grade known cases from a saved scorecard (original or corrected).
 aleo-mill-audit --scorecard data/runs/20261223-step4-rescored.json

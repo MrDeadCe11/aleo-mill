@@ -58,6 +58,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.llm_model, "auto")
         self.assertEqual(settings.collection_name, "corpus")
         self.assertEqual(settings.store_backend, "lance")
+        self.assertFalse(settings.allow_external_calls)
         self.assertEqual(settings.ingest_batch_size, 128)
         self.assertEqual(settings.top_k, 10)
         self.assertEqual(settings.filter_min_score, 0.2)

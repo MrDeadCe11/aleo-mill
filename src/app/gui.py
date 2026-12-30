@@ -754,6 +754,8 @@ def main() -> None:
             extras.append(f"{len(cov.skipped)} skip_index")
         if cov.failed:
             extras.append(f"{len(cov.failed)} failed")
+        if cov.stale:
+            extras.append(f"{len(cov.stale)} stale")
         if cov.duplicates:
             extras.append(f"{len(cov.duplicates)} dup")
         _present, missing_sidecars = ok_sidecar_coverage(mill.settings, mill.store)
@@ -1152,6 +1154,9 @@ def main() -> None:
                 cov = corpus_coverage_for(mill.settings, store=mill.store)
                 cov_line = refresh_coverage_text(mill)
                 summary = f"Wrote {written} chunks.\n\n{format_coverage(cov)}"
+                done = f"Ingest done ({written} chunks)."
+                if cov.stale:
+                    done += f" {len(cov.stale)} file(s) failed to update."
             except Exception as ingest_exc:
                 err_msg = str(ingest_exc)
 
@@ -1171,7 +1176,7 @@ def main() -> None:
                 set_controls(True)
                 hide_progress_bar()
                 coverage_var.set(cov_line)
-                status_var.set(f"Ingest done ({written} chunks).")
+                status_var.set(done)
                 set_inspector(summary)
 
             ui(_done)

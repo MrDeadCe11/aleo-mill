@@ -20,7 +20,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
         │
         ▼
    [4] SpanStore → LanceDB spans generation + SQLite state.db
-        ← data/processed/lance/corpora/<id>/, grain/store.py
+        ← data/processed/lance/corpora/<id>/, grain/store/
         │
    query
         │
@@ -34,7 +34,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
    [7] [opt-in] LLM rewrite / applicability    ← mill/pipeline.py (MILL_LLM_STAGES)
         │
         ▼
-   SpanRefs (+ resolve by id) + data/runs/     → CLI | Workbench GUI | Binder | Proof | Chat apps
+   SpanRefs (+ resolve by id) + corpora/<id>/runs/ → CLI | Workbench GUI | Binder | Proof | Chat apps
 ```
 
 ## Components (`src/grain`, `src/mill`, `src/app`)
@@ -50,7 +50,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `grain/ingest.py` | Digester: walk corpus → **reader interface** → structure-aware chunk (window fallback) → manifest → batched embed → Layer-1 needles |
 | `grain/changes.py` | `ChangeBatch` validation, reconciliation diffs, and `ingest_changes` incremental apply; empty batches do not scan |
 | `grain/embeddings.py` | Local SentenceTransformer embedder, loaded by path from the verified model store |
-| `grain/store.py` | `SpanStore` protocol + `CorpusStore` (Lance `spans` generation, SQLite documents/needles/meta) |
+| `grain/store/` | `SpanStore` protocol + `CorpusStore` (Lance `spans` generation, SQLite documents/needles/meta) |
 | `grain/needles/` | Layer-1 extractors, Layer-2 discover, HITL overrides, apply, query matcher |
 | `grain/rerank.py` | Local CrossEncoder reranker, loaded the same way |
 | `grain/procenv.py` | Allowlisted child-process environments (`tool`, `worker`, `desktop` profiles); one-way Hugging Face offline switch; library telemetry always off |
@@ -58,10 +58,10 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `mill/config.py` | Offline, non-exporting `.env` loader, `CONFIG_SPECS` registry, `save_env_values`, LLM endpoint policy and HTTP clients, optional `probe_chat` |
 | `mill/models/` | Pinned model components (`pins.json`), verified store, install, export/import. Stdlib only |
 | `mill/stamp.py` | `index_stamp_for` (re-embed gate) vs `stamp_for` (Run exhaust) |
-| `mill/runtime.py` | Long-lived `Mill` caching embeddings, reranker, store, needle YAML |
+| `mill/runtime.py` | Long-lived `Mill` caching embeddings, reranker, store, needle policy |
 | `mill/evidence.py` | Per-query `EvidenceStore`, filtering |
 | `mill/pipeline.py` | `run_query()` → `QueryResult` + stamped `Run` |
-| `mill/runs.py` | Append-only JSONL under `data/runs/` | 
+| `mill/runs.py` | Append-only JSONL under `corpora/<id>/runs/` |
 | `app/cli.py`, `app/gui.py`, `app/lifecycle.py` | CLI + Workbench GUI (config/packs, drop-folder import, query). Step 4: Readers panel (active / disabled / unavailable), compare/diff, review queue |
 
 ## Plugin seams
@@ -70,12 +70,12 @@ Same pattern across packs, needles, and readers: **protocol + `register_*` + con
 
 | Seam | Today | Planned direction |
 |---|---|---|
-| Document reader | Builtin + optional PDF modules; sequential compare writes bakeoff shadows under `structure/<reader_id>/`; ingest writes the active Mill sidecar `structure/<digest>.json`; opt-in `--llm` writes advisory `readers.suggested.yaml` | Human curation remains the index authority; Phase 2 moves review/suggestion state into per-corpus SQLite WAL (`state.db`, with YAML import/export) and moves parsed documents to a content-addressed `parse_cache/` |
+| Document reader | Builtin + optional PDF modules; sequential compare writes bakeoff shadows under `corpora/<id>/compare_cache/`; ingest writes the active parse to content-addressed `corpora/<id>/parse_cache/`; review decisions (YAML import/export) and advisory `--llm` suggestions live in `state.db` | Human curation remains the index authority; tighter reader config stamps and cache invalidation |
 | OCR / HTR | Tesseract print in `grain/readers/builtin/` | Multi-hypothesis `alts`, boxes, quality, English form handwriting |
 | Normalizer / hygiene | `grain/hygiene.py` + `grain/packs/` | Script normalizers (polytonic Greek, …) via `register_language` / `register_context` |
 | Embeddings | `LocalEmbeddings` | Embedder interface; in index stamp |
-| Store | `SpanStore` → `CorpusStore` | Phase 2–4 split: LanceDB strictly for `spans` (vectors + FTS + scalar BTree, batched writes); stdlib SQLite WAL for `state.db` (meta, roots, documents, needles, curation, active pointer) and `audit.db` (runs, rolling `.jsonl.gz` archives, tombstones), plus `registry.json`, keyed by relative `source_key` |
-| Exact / needles | `grain/needles/` + `needles.yaml` HITL | Domain extractors via `register_extractor` |
+| Store | `SpanStore` → `CorpusStore`: LanceDB strictly for `spans` (vectors + FTS + scalar BTree, batched writes); stdlib SQLite WAL `state.db` (meta, roots, documents, needles, curation, active pointer), plus `registry.json`, keyed by relative `source_key` | Phase 4 `audit.db` (runs, rolling `.jsonl.gz` archives, tombstones) |
+| Exact / needles | `grain/needles/` + HITL overrides in `state.db` | Domain extractors via `register_extractor` |
 | Rerank | `LocalReranker` | Reranker interface |
 | Retrieval backend | `embeddings` | Later `pageindex` |
 

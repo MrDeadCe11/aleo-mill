@@ -65,6 +65,7 @@ from grain.store.spans import (
 from grain.store.needles import replace_sqlite_needles, sqlite_needle_source_keys
 from grain.store.sqlite import (
     STATE_USER_VERSION,
+    OutdatedSchemaError,
     SchemaError,
     open_state_db,
     open_state_db_existing,
@@ -100,6 +101,10 @@ class CorpusError(RuntimeError):
 
 class CorpusNotInitialized(CorpusError):
     """No bound corpus exists yet for this collection."""
+
+
+class SavepointError(CorpusError):
+    """One source's writes could not be undone; the whole session must abort."""
 
 
 class StampMismatchError(CorpusError):
@@ -309,6 +314,63 @@ def open_corpus_state(
         yield con
     finally:
         con.close()
+
+
+def lookup_document_cache_hint(
+    lance_dir: Path, corpus_id: str, source_key: str, sha256: str | None
+) -> tuple[str, str]:
+    """Return `(parse_cache_key, reader)` for a source, else for its content hash."""
+    try:
+        con = open_state_db_existing(state_db_path(Path(lance_dir), corpus_id))
+    except Exception:
+        return "", ""
+    try:
+        row = None
+        if source_key:
+            row = con.execute(
+                "SELECT parse_cache_key, reader FROM documents WHERE source_key = ?",
+                (source_key,),
+            ).fetchone()
+        if row is None and sha256:
+            row = con.execute(
+                "SELECT parse_cache_key, reader FROM documents "
+                "WHERE sha256 = ? AND parse_cache_key != '' LIMIT 1",
+                (sha256,),
+            ).fetchone()
+    except Exception:
+        return "", ""
+    finally:
+        con.close()
+    if row is None:
+        return "", ""
+    return str(row[0] or ""), str(row[1] or "").strip().lower()
+
+
+def has_live_document_sha256(
+    lance_dir: Path, corpus_id: str, sha256: str, *, exclude_key: str = ""
+) -> bool:
+    """True when a live document other than `exclude_key` uses `sha256`.
+
+    Unreadable state counts as live so callers keep the cache.
+    """
+    db_path = state_db_path(Path(lance_dir), corpus_id)
+    if not db_path.is_file():
+        return False
+    try:
+        con = open_state_db_existing(db_path)
+    except Exception:
+        return True
+    try:
+        row = con.execute(
+            "SELECT 1 FROM documents WHERE sha256 = ? AND source_key != ? "
+            "AND status IN (?, ?) LIMIT 1",
+            (sha256, exclude_key, MANIFEST_STATUS_OK, MANIFEST_STATUS_DUPLICATE),
+        ).fetchone()
+    except Exception:
+        return True
+    finally:
+        con.close()
+    return row is not None
 
 
 def review_source_key(
@@ -641,41 +703,13 @@ def _verify_binding(
     version = user_version(con)
     if version != STATE_USER_VERSION:
         raise CorpusError("corpus schema version is unsupported")
-    row = con.execute(
-        "SELECT corpus_id, collection, embedding_model, embedding_dim, index_version, stamp "
-        "FROM corpus_meta WHERE one = 1"
-    ).fetchone()
-    if row is None:
-        raise CorpusError("corpus metadata is missing")
-    stored_id, collection, model, dim, index_version, stamp = row
-    if str(stored_id) != corpus_id:
-        raise CorpusError("corpus id does not match")
-    if str(collection) != str(settings.collection_name):
-        raise CorpusError("collection does not match")
-    if str(index_version) != str(INDEX_VERSION):
-        raise CorpusError("index version does not match")
-    if not allow_drift and str(model) != str(settings.embedding_model):
-        raise StampMismatchError("embedding model does not match; re-run with --rebuild")
-    roots = _read_roots(con)
-    configured = configured_roots(settings)
-    for root_id, stored in roots.items():
-        if root_id not in configured:
-            raise CorpusError("indexed corpus root is not configured")
-        stored_path = Path(stored)
-        configured_path = Path(configured[root_id])
-        if require_roots:
-            stored_resolved = _root_available(stored_path)
-            configured_resolved = _root_available(configured_path)
-            if stored_resolved != configured_resolved:
-                raise CorpusError("corpus root does not match")
-            continue
-        try:
-            stored_resolved = stored_path.resolve(strict=False)
-            configured_resolved = configured_path.resolve(strict=False)
-        except OSError as exc:
-            raise CorpusError("corpus root does not match") from exc
-        if stored_resolved != configured_resolved:
-            raise CorpusError("corpus root does not match")
+    model, dim, stamp, roots = _verify_identity(
+        settings,
+        corpus_id,
+        con,
+        allow_drift=allow_drift,
+        require_roots=require_roots,
+    )
     dim_i = int(dim)
     docs, needles, recorded = _publication_state(con)
     if dim_i < 0 or recorded < 0:
@@ -739,6 +773,53 @@ def _verify_binding(
             allow_drift=allow_drift,
         )
     return {root_id: Path(path) for root_id, path in roots.items()}
+
+
+def _verify_identity(
+    settings: Settings,
+    corpus_id: str,
+    con: sqlite3.Connection,
+    *,
+    allow_drift: bool = False,
+    require_roots: bool = True,
+) -> tuple[Any, Any, Any, dict[str, Path]]:
+    """Check identity columns present in every schema version."""
+    row = con.execute(
+        "SELECT corpus_id, collection, embedding_model, embedding_dim, index_version, stamp "
+        "FROM corpus_meta WHERE one = 1"
+    ).fetchone()
+    if row is None:
+        raise CorpusError("corpus metadata is missing")
+    stored_id, collection, model, dim, index_version, stamp = row
+    if str(stored_id) != corpus_id:
+        raise CorpusError("corpus id does not match")
+    if str(collection) != str(settings.collection_name):
+        raise CorpusError("collection does not match")
+    if str(index_version) != str(INDEX_VERSION):
+        raise CorpusError("index version does not match")
+    if not allow_drift and str(model) != str(settings.embedding_model):
+        raise StampMismatchError("embedding model does not match; re-run with --rebuild")
+    roots = _read_roots(con)
+    configured = configured_roots(settings)
+    for root_id, stored in roots.items():
+        if root_id not in configured:
+            raise CorpusError("indexed corpus root is not configured")
+        stored_path = Path(stored)
+        configured_path = Path(configured[root_id])
+        if require_roots:
+            stored_resolved = _root_available(stored_path)
+            configured_resolved = _root_available(configured_path)
+            if stored_resolved != configured_resolved:
+                raise CorpusError("corpus root does not match")
+            continue
+        try:
+            stored_resolved = stored_path.resolve(strict=False)
+            configured_resolved = configured_path.resolve(strict=False)
+        except OSError as exc:
+            raise CorpusError("corpus root does not match") from exc
+        if stored_resolved != configured_resolved:
+            raise CorpusError("corpus root does not match")
+    return model, dim, stamp, roots
 
 
 def _active_spans_gen(con: sqlite3.Connection) -> int:
@@ -845,7 +926,8 @@ def init_corpus(settings: Settings, *, rebuild: bool = False) -> str:
 
 
 def _validate_existing(settings: Settings, corpus_id: str, *, rebuild: bool) -> str:
-    store = open_corpus_store(settings, rebuild=rebuild)
+    # `init_corpus` is a writer entry point, so an outdated schema migrates here.
+    store = open_corpus_store(settings, rebuild=rebuild, writable=True)
     try:
         if store.corpus_id != corpus_id:
             raise CorpusError("corpus binding is ambiguous")
@@ -871,11 +953,33 @@ def open_corpus_store(
     writable: bool = False,
 ) -> CorpusStore:
     corpus_id = resolve_corpus_id(settings)
-    try:
-        con = open_state_db_existing(
-            state_db_path(settings.lance_dir, corpus_id),
-            check_same_thread=False,
+    db_path = state_db_path(settings.lance_dir, corpus_id)
+
+    def check_identity(outdated: sqlite3.Connection) -> None:
+        _verify_identity(
+            settings,
+            corpus_id,
+            outdated,
+            allow_drift=rebuild,
+            require_roots=require_roots,
         )
+
+    try:
+        try:
+            con = open_state_db_existing(db_path, check_same_thread=False)
+        except OutdatedSchemaError:
+            if not writable:
+                raise
+            # Only outdated schemas take the lock, which is not reentrant.
+            with corpus_writer_lock(corpus_dir(settings.lance_dir, corpus_id)):
+                con = open_state_db_existing(
+                    db_path,
+                    check_same_thread=False,
+                    allow_migrate=True,
+                    before_migrate=check_identity,
+                )
+    except WriterBusyError as exc:
+        raise CorpusError("corpus writer is busy") from exc
     except (SchemaError, sqlite3.Error) as exc:
         raise CorpusError("corpus schema version is unsupported") from exc
     try:
@@ -1081,6 +1185,67 @@ class CorpusStore:
 
     def _exists(self, sql: str, params: Sequence[Any] = ()) -> bool:
         return self._con.execute(sql, params).fetchone() is not None
+
+    @contextmanager
+    def source_savepoint(self, source: str) -> Iterator[None]:
+        """Undo one source's writes inside an ingest session when the body raises."""
+        if self._staging is None:
+            raise CorpusError("savepoint requires an ingest session")
+        key = self._key_for(source)
+        tables = ("documents", "needles")
+        saved = {
+            table: self._con.execute(
+                f"SELECT * FROM {table} WHERE source_key = ?", (key,)
+            ).fetchall()
+            for table in tables
+        }
+        changes = self._con.total_changes
+        revision = self._read_revision()
+        dim = self._con.execute(
+            "SELECT embedding_dim FROM corpus_meta WHERE one = 1"
+        ).fetchone()[0]
+        buffered = [dict(row) for row in self._rebuild_rows]
+        deletes = set(self._span_deletes)
+        buffered_dim = self._rebuild_dim
+        tbl = self._open_table()
+        version = 0 if tbl is None else int(tbl.version)
+        try:
+            yield
+        except Exception:
+            if not self._con.in_transaction:
+                raise SavepointError("ingest transaction was lost")
+            try:
+                # `tbl` may be stale after a failed flush, so read the head.
+                self._db = self._table = None
+                head = self._open_head_table()
+                if head is not None and int(head.version) != version:
+                    if version:
+                        head.restore(version)
+                    else:
+                        self._connect().drop_table(self.table_name)
+                    self._db = self._table = None
+                self._rebuild_rows = buffered
+                self._span_deletes = deletes
+                self._rebuild_dim = buffered_dim
+                if self._con.total_changes != changes:
+                    for table in reversed(tables):
+                        self._write(f"DELETE FROM {table} WHERE source_key = ?", (key,))
+                    for table in tables:
+                        for row in saved[table]:
+                            marks = ", ".join("?" for _ in row)
+                            self._write(
+                                f"INSERT INTO {table} VALUES ({marks})", tuple(row)
+                            )
+                    self._write(
+                        "UPDATE corpus_meta SET embedding_dim = ? WHERE one = 1", (dim,)
+                    )
+                    self._write(
+                        "UPDATE active_state SET revision = ? WHERE one = 1", (revision,)
+                    )
+                self._revision = revision
+            except Exception as exc:
+                raise SavepointError("could not undo a failed document write") from exc
+            raise
 
     def rebind(self, settings: Settings) -> None:
         if self._staging is not None:
@@ -2350,14 +2515,12 @@ class CorpusStore:
                 host,
                 corpus_id=self.corpus_id,
                 settings=self.settings,
-                con=self._con,
             )
             delete_sidecars_for_source(
                 self.settings.lance_dir,
                 source,
                 corpus_id=self.corpus_id,
                 settings=self.settings,
-                con=self._con,
             )
         if removed:
             self._bump_revision()
@@ -2484,6 +2647,7 @@ class CorpusStore:
                 (new_id, key, raw, kind, new_span, new_key, int(is_alt), float(confidence)),
             )
         self.delete_source(old_source)
+        self._rekey_reviews(old_key, new_key)
         if self._exists("SELECT 1 FROM documents WHERE duplicate_of = ? LIMIT 1", (old_key,)):
             self._write(
                 "UPDATE documents SET duplicate_of = ? WHERE duplicate_of = ?",
@@ -2501,6 +2665,45 @@ class CorpusStore:
             self._flush_rebuild_buffer()
         self._bump_revision()
         return len(rewritten)
+
+    def _rekey_reviews(self, old_key: str, new_key: str) -> None:
+        """Move review rows with a renamed source.
+
+        A review already at `new_key` wins, unless only the moved review
+        carries `skip_index`, so a conflict never exposes a hidden file.
+        `Ingestor._follow_renames` mirrors this rule.
+        """
+        probe = "SELECT 1 FROM {} WHERE source_key = ? LIMIT 1"
+        skips = (
+            "SELECT 1 FROM reader_review_tags "
+            "WHERE source_key = ? AND page = 0 AND tag = 'skip_index' LIMIT 1"
+        )
+        if self._exists(probe.format("reader_reviews"), (old_key,)):
+            keep_new = self._exists(probe.format("reader_reviews"), (new_key,)) and not (
+                self._exists(skips, (old_key,)) and not self._exists(skips, (new_key,))
+            )
+            if not keep_new:
+                # Deleting a review cascades to its tags; insert parents first.
+                self._write("DELETE FROM reader_reviews WHERE source_key = ?", (new_key,))
+                self._write(
+                    "INSERT INTO reader_reviews (source_key, page, prefer, notes) "
+                    "SELECT ?, page, prefer, notes FROM reader_reviews WHERE source_key = ?",
+                    (new_key, old_key),
+                )
+                self._write(
+                    "INSERT INTO reader_review_tags (source_key, page, tag) "
+                    "SELECT ?, page, tag FROM reader_review_tags WHERE source_key = ?",
+                    (new_key, old_key),
+                )
+            self._write("DELETE FROM reader_reviews WHERE source_key = ?", (old_key,))
+        if self._exists(probe.format("reader_suggestions"), (old_key,)):
+            self._write(
+                "DELETE FROM reader_suggestions WHERE source_key = ?", (new_key,)
+            )
+            self._write(
+                "UPDATE reader_suggestions SET source_key = ? WHERE source_key = ?",
+                (new_key, old_key),
+            )
 
     def relocate_root(self, root_id: str, new_path: Path) -> None:
         """Point a bound root at a new mount. Does not re-parse or re-embed."""

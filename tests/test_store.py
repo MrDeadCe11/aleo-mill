@@ -588,5 +588,119 @@ class CorpusStoreTests(unittest.TestCase):
             store.close()
 
 
+class CorpusMigrationTests(unittest.TestCase):
+    def setUp(self):
+        from grain.store.corpus import state_db_path
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.settings, store = _write_store(self.root)
+        self.corpus_id = store.corpus_id
+        path = self.settings.raw_docs_dir / "a.txt"
+        path.write_text("Lockout tagout before servicing.", encoding="utf-8")
+        Ingestor(self.settings, embeddings=_FakeEmbeddings(), store=store).run()
+        self.count = store.count()
+        self.assertGreater(self.count, 0)
+        store.close()
+        self.db = state_db_path(self.settings.lance_dir, self.corpus_id)
+
+    def _query(self, sql: str):
+        import sqlite3
+        from contextlib import closing
+
+        with closing(sqlite3.connect(self.db, isolation_level=None)) as con:
+            return con.execute(sql).fetchall()
+
+    def _version(self) -> int:
+        return self._query("PRAGMA user_version")[0][0]
+
+    def _downgrade_to_v1(self) -> None:
+        from contextlib import closing
+
+        from grain.store.sqlite import STATE_MIGRATIONS, connect_sqlite, migrate
+
+        kept = {
+            table: self._query(f"SELECT * FROM {table}")
+            for table in ("corpus_meta", "corpus_roots", "active_state", "documents", "needles")
+        }
+        self.db.unlink()
+        with closing(connect_sqlite(self.db)) as con:
+            migrate(con, STATE_MIGRATIONS[:1], latest=1)
+            for table, rows in kept.items():
+                for row in rows:
+                    marks = ", ".join("?" for _ in row)
+                    con.execute(f"INSERT INTO {table} VALUES ({marks})", row)
+            con.execute(
+                "INSERT INTO reader_suggestions (source_key, prefer, notes) "
+                "VALUES ('default:a.txt', 'docling', 'kept')"
+            )
+
+    def test_only_writers_migrate_outdated_schema(self):
+        from dataclasses import replace
+
+        from grain.store import CorpusError
+        from grain.store.corpus import (
+            bound_corpus_roots,
+            corpus_dir,
+            open_corpus_state,
+            open_corpus_store,
+        )
+        from grain.store.locking import corpus_writer_lock
+        from grain.store.sqlite import STATE_USER_VERSION, SchemaError
+
+        self._downgrade_to_v1()
+        before = self.db.read_bytes()
+        with self.assertRaises(CorpusError):
+            open_corpus_store(self.settings)
+        with self.assertRaises(SchemaError):
+            bound_corpus_roots(self.settings)
+        with self.assertRaises(SchemaError):
+            with open_corpus_state(self.settings):
+                pass
+        other = self.root / "other"
+        other.mkdir()
+        with self.assertRaisesRegex(CorpusError, "root does not match"):
+            open_corpus_store(replace(self.settings, raw_docs_dir=other), writable=True)
+        with corpus_writer_lock(corpus_dir(self.settings.lance_dir, self.corpus_id)):
+            with self.assertRaisesRegex(CorpusError, "writer is busy"):
+                open_corpus_store(self.settings, writable=True)
+        self.assertEqual(self._version(), 1)
+        self.assertEqual(self.db.read_bytes(), before)
+
+        store = open_corpus_store(self.settings, writable=True)
+        try:
+            self.assertEqual(store.count(), self.count)
+            self.assertIsNotNone(store.document_row("default:a.txt"))
+        finally:
+            store.close()
+        self.assertEqual(self._version(), STATE_USER_VERSION)
+        self.assertEqual(
+            self._query("SELECT source_key, page, prefer, notes FROM reader_suggestions"),
+            [("default:a.txt", 0, "docling", "kept")],
+        )
+        open_corpus_store(self.settings).close()
+
+    def test_init_corpus_migrates_for_cli_ingest(self):
+        from grain.store import init_corpus
+        from grain.store.sqlite import STATE_USER_VERSION
+
+        self._downgrade_to_v1()
+        self.assertEqual(init_corpus(self.settings), self.corpus_id)
+        self.assertEqual(self._version(), STATE_USER_VERSION)
+
+    def test_future_schema_fails_closed_for_readers_and_writers(self):
+        from grain.store import CorpusError
+        from grain.store.corpus import open_corpus_store
+        from grain.store.sqlite import STATE_USER_VERSION
+
+        future = STATE_USER_VERSION + 1
+        self._query(f"PRAGMA user_version = {future}")
+        for writable in (False, True):
+            with self.subTest(writable=writable), self.assertRaises(CorpusError):
+                open_corpus_store(self.settings, rebuild=writable, writable=writable)
+        self.assertEqual(self._version(), future)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -180,7 +180,7 @@ def compare_readers_cmd(
     out: str = typer.Option(
         "",
         "--out",
-        help="Diff JSONL path (default: data/runs/YYYYMMDD-HHMMSS-reader-diff.jsonl).",
+        help="Diff JSONL path (default: corpora/<id>/reports/YYYYMMDD-HHMMSS-reader-diff.jsonl).",
     ),
     from_sidecars: bool = typer.Option(
         False,
@@ -275,6 +275,7 @@ def status_cmd(
             "missing": [str(p) for p in coverage.missing],
             "extra": [str(p) for p in coverage.extra],
             "failed": [str(p) for p in coverage.failed],
+            "stale": [str(p) for p in getattr(coverage, "stale", ())],
             "duplicates": [str(p) for p in coverage.duplicates],
             "skipped": [str(p) for p in getattr(coverage, "skipped", ())],
             "sidecars_missing": [str(p) for p in missing_sidecars],
@@ -1251,15 +1252,13 @@ def maintenance_check_perms(
 @maintenance_app.command("purge")
 def maintenance_purge() -> None:
     """Reclaim retired versions, generations, caches and report rows now."""
-    import sqlite3
-
     from grain.store.corpus import CorpusError
     from grain.store.maintenance import purge
 
     settings = load_settings()
     try:
         report = purge(settings)
-    except (CorpusError, OSError, sqlite3.Error) as exc:
+    except (CorpusError, OSError) as exc:
         _fail(f"maintenance purge: {exc}")
     typer.echo(f"lance versions removed: {report.lance_versions}")
     typer.echo(f"retired generations removed: {report.generations}")

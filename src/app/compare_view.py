@@ -3,7 +3,7 @@
 Displays flagged files/pages from a `*-reader-diff.jsonl` report alongside:
   - Rendered source PDF pages (`pymupdf` + `PIL.ImageTk`) with page nav + zoom
   - Full Mill sidecar outputs per reader (tabbed + 2-pane side-by-side)
-  - Human review picker saving `prefer`, `tags`, and `notes` to `config/readers.review.yaml`
+  - Human review picker saving `prefer`, `tags`, and `notes` to the corpus `state.db`
 """
 
 from __future__ import annotations

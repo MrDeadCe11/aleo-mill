@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 BUSY_TIMEOUT_MS = 5000
@@ -407,10 +408,23 @@ def open_state_db(
     )
 
 
+class OutdatedSchemaError(SchemaError):
+    """An existing database has an older schema that a writer can migrate."""
+
+
 def open_state_db_existing(
-    path: Path, *, check_same_thread: bool = True
+    path: Path,
+    *,
+    check_same_thread: bool = True,
+    allow_migrate: bool = False,
+    before_migrate: Callable[[sqlite3.Connection], None] | None = None,
 ) -> sqlite3.Connection:
-    """Open an existing current-schema database without creating or migrating."""
+    """Open an existing database without creating it.
+
+    Older schemas raise `OutdatedSchemaError` unless `allow_migrate` is set,
+    in which case they are migrated forward. Callers hold the writer lock
+    when migrating. `before_migrate` may veto the migration by raising.
+    """
     target = Path(path)
     if not target.is_file():
         raise SchemaError("database is missing")
@@ -430,8 +444,9 @@ def open_state_db_existing(
         con.execute("BEGIN")
         try:
             current = _checked_version(con, STATE_USER_VERSION)
-            if current != STATE_USER_VERSION:
-                raise SchemaError(
+            if current != STATE_USER_VERSION and not (allow_migrate and current > 0):
+                error = OutdatedSchemaError if current > 0 else SchemaError
+                raise error(
                     f"unsupported schema version {current}; this build supports "
                     f"{STATE_USER_VERSION}"
                 )
@@ -445,6 +460,11 @@ def open_state_db_existing(
         con.execute("PRAGMA foreign_keys=ON")
         os.chmod(target, 0o600)
         _chmod_sidecars(target)
+        if current < STATE_USER_VERSION:
+            if before_migrate is not None:
+                before_migrate(con)
+            migrate(con, STATE_MIGRATIONS, latest=STATE_USER_VERSION)
+            _chmod_sidecars(target)
     except Exception:
         con.close()
         raise

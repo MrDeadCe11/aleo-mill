@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from grain.hygiene import is_hidden_or_lockfile, resolve_under_root
-from grain.ingest import file_fingerprint
+from grain.ingest import SIZE_CAP_ERROR, file_fingerprint, is_transient_error
 from grain.readers import SUPPORTED_EXTENSIONS
 from grain.readers.review import file_review_for, load_review
 from grain.store.corpus import (
@@ -660,6 +660,7 @@ def batch_from_reconciliation(
         if key not in renamed_to:
             ops.append(ChangeOp(CHANGE_ADD, key))
     scanned = set(plan.scanned)
+    max_bytes = int(settings.ingest_max_file_bytes or 0)
     known = {op.source_key for op in ops} | {op.new_key for op in ops if op.new_key}
     for key in plan.scanned:
         if key in plan.missing_documents or key in known:
@@ -669,7 +670,7 @@ def batch_from_reconciliation(
             continue
         host = source_key_to_path(key, store._roots)
         try:
-            sha256, _mtime, _size = file_fingerprint(host)
+            sha256, _mtime, size = file_fingerprint(host)
         except OSError as exc:
             raise ChangeError("change target is unreadable") from exc
         file_review = file_review_for(
@@ -679,8 +680,15 @@ def batch_from_reconciliation(
         want_prefer = str(file_review.prefer or "") if file_review is not None else ""
         want_tags = ",".join(file_review.tags) if file_review is not None else ""
         status = str(entry.status or "")
+        error = str(entry.error or "")
+        retry = is_transient_error(error) or (
+            status == MANIFEST_STATUS_FAILED
+            and error.startswith(SIZE_CAP_ERROR)
+            and (max_bytes <= 0 or size <= max_bytes)
+        )
         unchanged = (
-            sha256 == str(entry.sha256 or "")
+            not retry
+            and sha256 == str(entry.sha256 or "")
             and str(entry.stamp or "") == stamp
             and str(entry.review_tags or "") == want_tags
         )

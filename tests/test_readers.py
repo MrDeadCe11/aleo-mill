@@ -38,7 +38,7 @@ class ReaderSettingTests(unittest.TestCase):
     def test_offline_reads_dotenv(self):
         self.assertTrue(self._run("ALLOW_EXTERNAL_CALLS=false\n", {}, offline))
         self.assertFalse(self._run("ALLOW_EXTERNAL_CALLS=true\n", {}, offline))
-        self.assertFalse(self._run("", {}, offline))
+        self.assertTrue(self._run("", {}, offline))
 
     def test_empty_allow_external_calls_is_offline(self):
         self.assertTrue(self._run("ALLOW_EXTERNAL_CALLS=\n", {}, offline))

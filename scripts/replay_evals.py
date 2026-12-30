@@ -30,6 +30,7 @@ from evals.replay import (  # noqa: E402
     score_replay,
     summarize,
 )
+from grain.store.corpus import corpus_runs_dir, resolve_corpus_id  # noqa: E402
 from mill.runs import RUNS_DIR  # noqa: E402
 from mill.stamp import index_stamp_for, stamp_for  # noqa: E402
 
@@ -45,7 +46,7 @@ def main() -> int:
     parser.add_argument(
         "--no-write-runs",
         action="store_true",
-        help="Do not append per-query Run lines under data/runs/",
+        help="Do not append per-query Run lines under corpora/<id>/runs/",
     )
     parser.add_argument(
         "--scorecard",
@@ -139,7 +140,9 @@ def main() -> int:
         "ts": datetime.now(timezone.utc).isoformat(),
         "questions_path": str(args.questions),
         "write_run": write_run,
-        "runs_dir": str(RUNS_DIR),
+        "runs_dir": str(
+            corpus_runs_dir(mill.settings.lance_dir, resolve_corpus_id(mill.settings))
+        ),
         "index_stamp": index_stamp_for(mill.settings),
         "run_stamp": run_stamp,
         "language_packs": list(mill.settings.language_packs),

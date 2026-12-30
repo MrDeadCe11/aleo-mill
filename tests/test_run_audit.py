@@ -200,7 +200,10 @@ class RunAuditTests(unittest.TestCase):
         payload = {
             "outcome": "ready", "run_id": "test-run", "spans": [{"source": "other.pdf"}],
         }
-        settings = SimpleNamespace(llm_stages=(), language_packs=(), context_packs=())
+        settings = SimpleNamespace(
+            llm_stages=(), language_packs=(), context_packs=(), lance_dir=self.path.parent
+        )
+        corpus_id = "00000000-0000-4000-8000-000000000000"
         fake_mill = SimpleNamespace(settings=settings, query=lambda *_args, **_kwargs: payload)
         for write_run in (True, False):
             out = self.path.with_name(f"card-{write_run}.json")
@@ -212,11 +215,15 @@ class RunAuditTests(unittest.TestCase):
                 patch.object(replay_evals, "open_mill", return_value=(fake_mill, None)),
                 patch.object(replay_evals, "index_stamp_for", return_value={}),
                 patch.object(replay_evals, "stamp_for", return_value={}),
+                patch.object(replay_evals, "resolve_corpus_id", return_value=corpus_id),
                 redirect_stdout(StringIO()),
                 redirect_stderr(StringIO()),
             ):
                 self.assertEqual(replay_evals.main(), 2)  # one labeled miss
             card = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(
+                card["runs_dir"], str(self.path.parent / "corpora" / corpus_id / "runs")
+            )
             report = audit_runs([self.path], scorecard=card)
             self.assertEqual(report["summary"]["linked"], int(write_run))
             self.assertEqual(report["findings"][0]["stage"], "filtered_out" if write_run else "unknown")

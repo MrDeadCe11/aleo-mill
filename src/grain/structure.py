@@ -28,12 +28,12 @@ from grain.store.corpus import (
     compare_cache_dir,
     ensure_corpus,
     ensure_corpus_dir,
+    has_live_document_sha256,
+    lookup_document_cache_hint,
     make_source_key,
-    open_state_db_existing,
     parse_cache_dir,
     resolve_corpus_id,
     source_key_for_path,
-    state_db_path,
 )
 from mill.config import Settings
 
@@ -287,39 +287,13 @@ def _document_cache_hint(
     corpus_id = bound_corpus_id(settings)
     if corpus_id is None:
         return "", ""
-    db_path = state_db_path(Path(settings.lance_dir), corpus_id)
-    if not db_path.is_file():
-        return "", ""
     try:
-        con = open_state_db_existing(db_path)
-    except Exception:
-        return "", ""
-    try:
-        source_key = ""
-        try:
-            source_key = source_key_for_path(source, Path(settings.raw_docs_dir))
-        except CorpusError:
-            source_key = _configured_source_key(source, Path(settings.raw_docs_dir))
-        if source_key:
-            row = con.execute(
-                "SELECT parse_cache_key, reader FROM documents WHERE source_key = ?",
-                (source_key,),
-            ).fetchone()
-            if row is not None:
-                return str(row[0] or ""), str(row[1] or "").strip().lower()
-        if sha256:
-            row = con.execute(
-                "SELECT parse_cache_key, reader FROM documents "
-                "WHERE sha256 = ? AND parse_cache_key != '' LIMIT 1",
-                (sha256,),
-            ).fetchone()
-            if row is not None:
-                return str(row[0] or ""), str(row[1] or "").strip().lower()
-    except Exception:
-        return "", ""
-    finally:
-        con.close()
-    return "", ""
+        source_key = source_key_for_path(source, Path(settings.raw_docs_dir))
+    except CorpusError:
+        source_key = _configured_source_key(source, Path(settings.raw_docs_dir))
+    return lookup_document_cache_hint(
+        Path(settings.lance_dir), corpus_id, source_key, sha256
+    )
 
 
 def _cache_key_is_current(
@@ -667,49 +641,17 @@ def _other_documents_share_hash(
     corpus_id: str | None,
     sha256: str,
     source: str | Path,
-    *,
-    con=None,
 ) -> bool:
     """True when another live indexed copy in this corpus still uses `sha256`."""
-    if not sha256:
+    if not sha256 or settings is None or not corpus_id:
         return False
-    owned = False
-    if con is None:
-        if settings is None or not corpus_id:
-            return False
-        db_path = state_db_path(Path(settings.lance_dir), corpus_id)
-        if not db_path.is_file():
-            return False
-        try:
-            con = open_state_db_existing(db_path)
-        except Exception:
-            return True
-        owned = True
     try:
+        source_key = source_key_for_path(source, Path(settings.raw_docs_dir))
+    except CorpusError:
         source_key = ""
-        if settings is not None:
-            try:
-                source_key = source_key_for_path(source, Path(settings.raw_docs_dir))
-            except CorpusError:
-                source_key = ""
-        live = ("ok", "duplicate")
-        if source_key:
-            row = con.execute(
-                "SELECT 1 FROM documents WHERE sha256 = ? AND source_key != ? "
-                "AND status IN (?, ?) LIMIT 1",
-                (sha256, source_key, live[0], live[1]),
-            ).fetchone()
-        else:
-            row = con.execute(
-                "SELECT 1 FROM documents WHERE sha256 = ? AND status IN (?, ?) LIMIT 1",
-                (sha256, live[0], live[1]),
-            ).fetchone()
-        return row is not None
-    except Exception:
-        return True
-    finally:
-        if owned and con is not None:
-            con.close()
+    return has_live_document_sha256(
+        Path(settings.lance_dir), corpus_id, sha256, exclude_key=source_key
+    )
 
 
 def delete_sidecars_for_source(
@@ -718,7 +660,6 @@ def delete_sidecars_for_source(
     *,
     corpus_id: str | None = None,
     settings: Settings | None = None,
-    con=None,
 ) -> int:
     """Drop parse and compare cache files for `source`. Return files removed."""
     bound = corpus_id or (bound_corpus_id(settings) if settings is not None else None)
@@ -731,7 +672,7 @@ def delete_sidecars_for_source(
         # The path is gone (rename or delete). Content-addressed cache stays
         # until the orphan sweep drops hashes that are no longer on disk.
         return 0
-    if _other_documents_share_hash(settings, bound, sha256, source, con=con):
+    if _other_documents_share_hash(settings, bound, sha256, source):
         return 0
     removed = _delete_cache_for_sha(corpus / "parse_cache", sha256)
     removed += _delete_cache_for_sha(corpus / "compare_cache", sha256)
@@ -808,9 +749,11 @@ def sidecar_coverage(
 def drop_orphan_active_sidecars(
     settings: Settings,
     keep_sources: list[Path] | tuple[Path, ...] | set[Path],
+    *,
+    keep_hashes: set[str] | frozenset[str] = frozenset(),
 ) -> int:
     """Reconcile against a complete scan; an empty keep set removes all cache files."""
-    keep_hashes: set[str] = set()
+    keep_hashes = set(keep_hashes)
     for path in keep_sources:
         digest = _file_sha256(Path(path))
         if digest:

@@ -737,6 +737,15 @@ class PurgeTests(_Case):
         with self.assertRaisesRegex(CorpusError, "unavailable"):
             maintenance.purge(self.settings)
 
+    def test_purge_reports_sqlite_errors_as_corpus_errors(self) -> None:
+        from grain.store.sqlite import SchemaError
+
+        self.seed()
+        for error in (sqlite3.OperationalError("disk I/O error"), SchemaError("schema")):
+            with patch.object(maintenance, "vacuum_state", side_effect=error):
+                with self.assertRaisesRegex(CorpusError, str(error)):
+                    maintenance.purge(self.settings)
+
     def test_cli_purge(self) -> None:
         from app.cli import app
 

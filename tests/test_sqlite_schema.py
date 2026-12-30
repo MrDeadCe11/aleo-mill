@@ -163,6 +163,45 @@ class SqliteSchemaTests(unittest.TestCase):
             finally:
                 check.close()
 
+    def test_existing_opener_migrates_only_when_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.db"
+            with closing(connect_sqlite(path)) as con:
+                migrate(con, STATE_MIGRATIONS[:1], latest=1)
+                con.execute(
+                    "INSERT INTO corpus_roots (root_id, path) VALUES ('default', '/raw')"
+                )
+            with self.assertRaises(SchemaError):
+                open_state_db_existing(path)
+            with closing(open_state_db_existing(path, allow_migrate=True)) as con:
+                self.assertEqual(user_version(con), STATE_USER_VERSION)
+                self.assertEqual(con.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+                self.assertEqual(con.execute("PRAGMA synchronous").fetchone()[0], 2)
+                self.assertEqual(con.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+                self.assertEqual(
+                    con.execute("SELECT path FROM corpus_roots").fetchall(), [("/raw",)]
+                )
+                self.assertEqual(_mode(path), 0o600)
+                self.assertEqual(_mode(Path(str(path) + "-wal")), 0o600)
+                con.execute(f"PRAGMA user_version = {STATE_USER_VERSION + 1}")
+            with self.assertRaises(SchemaError):
+                open_state_db_existing(path, allow_migrate=True)
+
+            missing = Path(tmp) / "missing.db"
+            with self.assertRaises(SchemaError):
+                open_state_db_existing(missing, allow_migrate=True)
+            self.assertFalse(missing.exists())
+            empty = Path(tmp) / "empty.db"
+            connect_sqlite(empty).close()
+            with self.assertRaises(SchemaError):
+                open_state_db_existing(empty, allow_migrate=True)
+            with closing(sqlite3.connect(empty)) as con:
+                self.assertEqual(user_version(con), 0)
+            link = Path(tmp) / "link.db"
+            link.symlink_to(path)
+            with self.assertRaises(SchemaError):
+                open_state_db_existing(link, allow_migrate=True)
+
     def test_existing_opener_does_not_recreate_raced_delete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.db"

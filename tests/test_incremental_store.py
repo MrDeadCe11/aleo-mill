@@ -21,7 +21,12 @@ from grain.changes import (
     ingest_changes,
     plan_reconciliation,
 )
-from grain.ingest import Ingestor, StampMismatchError
+from grain.ingest import (
+    Ingestor,
+    StampMismatchError,
+    corpus_coverage_for,
+    format_coverage,
+)
 from grain.readers.review import ReaderReview, save_review, set_file_review
 from grain.store import (
     MANIFEST_STATUS_FAILED,
@@ -598,6 +603,103 @@ class IncrementalStoreTests(unittest.TestCase):
             self.assertTrue({row[0] for row in old_needles}.isdisjoint({row[0] for row in new_needles}))
             store.close()
 
+    def test_rename_moves_review_and_suggestions(self) -> None:
+        from grain.readers.review import (
+            load_review,
+            load_suggestions,
+            save_suggestions,
+            set_page_review,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            root = settings.raw_docs_dir
+            root.mkdir()
+            (root / "hidden.txt").write_text("Private lockout note.", encoding="utf-8")
+            (root / "kept.txt").write_text("Bearing torque note.", encoding="utf-8")
+            mill = Mill(settings)
+            mill._embeddings = _FakeEmbeddings()
+            mill.ingest()
+            reader = mill.store.get_manifest("default:kept.txt").reader
+            review = ReaderReview()
+            set_file_review(
+                review, root / "hidden.txt", prefer=reader, tags=["skip_index"],
+                notes="private", raw_docs_dir=root,
+            )
+            set_page_review(review, root / "hidden.txt", 2, tags=["bad_ocr"], raw_docs_dir=root)
+            set_file_review(review, root / "kept.txt", prefer=reader, tags=["ok"],
+                            raw_docs_dir=root)
+            save_review(review, settings)
+            mill.ingest()
+            # A stale decision at the destination must not drop skip_index.
+            set_file_review(review, root / "moved.txt", tags=["layout_fail"], raw_docs_dir=root)
+            set_page_review(review, root / "moved.txt", 5, tags=["ok"], raw_docs_dir=root)
+            save_review(review, settings)
+            expected = load_review(settings).files
+            save_suggestions(
+                settings,
+                [
+                    {"source": "hidden.txt", "reader_id": reader, "confidence": 0.8},
+                    {"source": "moved.txt", "page": 3, "reader_id": reader},
+                ],
+            )
+
+            (root / "hidden.txt").replace(root / "moved.txt")
+            (root / "kept.txt").replace(root / "shifted.txt")
+            for _ in range(2):
+                self.assertEqual(mill.ingest(), 0)
+                entry = mill.store.get_manifest("default:moved.txt")
+                self.assertEqual(entry.status, MANIFEST_STATUS_SKIPPED)
+                self.assertEqual(mill.store.ids_for_source("default:moved.txt"), [])
+                kept = mill.store.get_manifest("default:shifted.txt")
+                self.assertEqual((kept.status, kept.review_tags), ("ok", "ok"))
+            self.assertEqual(
+                load_review(settings).files,
+                {"moved.txt": expected["hidden.txt"], "shifted.txt": expected["kept.txt"]},
+            )
+            suggestions = load_suggestions(settings)
+            self.assertEqual(
+                [key for key in suggestions if not key[0].startswith("/")],
+                [("moved.txt", None)],
+            )
+            self.assertEqual(suggestions[("moved.txt", None)].confidence, 0.8)
+            recon = plan_reconciliation(settings, store=mill.store)
+            self.assertEqual(
+                batch_from_reconciliation(settings, mill.store, recon).ops, ()
+            )
+
+    def test_rename_keeps_review_set_on_destination(self) -> None:
+        from grain.readers.review import load_review
+
+        for tag, status in (("skip_index", MANIFEST_STATUS_SKIPPED), ("bad_ocr", "ok")):
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as tmp:
+                settings = _settings(Path(tmp))
+                root = settings.raw_docs_dir
+                root.mkdir()
+                (root / "a.txt").write_text("Private lockout note.", encoding="utf-8")
+                mill = Mill(settings)
+                mill._embeddings = _FakeEmbeddings()
+                review = ReaderReview()
+                set_file_review(review, root / "a.txt", tags=["ok"], raw_docs_dir=root)
+                save_review(review, settings)
+                mill.ingest()
+                (root / "a.txt").replace(root / "b.txt")
+                set_file_review(review, root / "b.txt", tags=[tag], raw_docs_dir=root)
+                save_review(review, settings)
+                expected = load_review(settings).files["b.txt"]
+
+                mill.ingest()
+                entry = mill.store.get_manifest("default:b.txt")
+                self.assertEqual((entry.status, entry.review_tags), (status, tag))
+                self.assertEqual(
+                    bool(mill.store.ids_for_source("default:b.txt")), status == "ok"
+                )
+                self.assertEqual(load_review(settings).files, {"b.txt": expected})
+                recon = plan_reconciliation(settings, store=mill.store)
+                self.assertEqual(
+                    batch_from_reconciliation(settings, mill.store, recon).ops, ()
+                )
+
     def test_first_write_crash_does_not_brick_open(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = _settings(Path(tmp))
@@ -951,6 +1053,210 @@ class IncrementalStoreTests(unittest.TestCase):
             self.assertEqual(len(edits), 1)
             self.assertEqual(edits[0].source_key, "default:good.txt")
             store.close()
+
+
+class IngestFailureTests(unittest.TestCase):
+    OLD = "Lockout alpha procedure. OSHA 1910.147."
+    NEW = "Revised bearing torque procedure. OSHA 1910.146."
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.settings = _settings(Path(tmp.name))
+        self.root = self.settings.raw_docs_dir
+        self.root.mkdir()
+        self.mill = self._mill(self.settings)
+
+    def _mill(self, settings) -> Mill:
+        mill = Mill(settings)
+        mill._embeddings = _FakeEmbeddings()
+        return mill
+
+    def _write(self, name: str, body: str) -> Path:
+        path = self.root / name
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    def _entry(self, name: str):
+        entry = self.mill.store.get_manifest(f"default:{name}")
+        assert entry is not None
+        return entry
+
+    def _pending(self):
+        recon = plan_reconciliation(self.settings, store=self.mill.store)
+        return batch_from_reconciliation(self.settings, self.mill.store, recon).ops
+
+    def _cache(self) -> dict[str, bytes]:
+        from grain.store.corpus import parse_cache_dir
+
+        cache = parse_cache_dir(self.settings.lance_dir, self.mill.store.corpus_id)
+        return {path.name: path.read_bytes() for path in cache.glob("*.json")}
+
+    def _fail_after_write(self):
+        real = Ingestor._refresh_needles
+
+        def boom(ingestor, chunks):
+            real(ingestor, chunks)
+            raise RuntimeError("embedder unavailable")
+
+        return patch.object(Ingestor, "_refresh_needles", boom)
+
+    def _fail_sidecar(self):
+        return patch(
+            "grain.ingest.write_active_sidecar", side_effect=OSError("cache unavailable")
+        )
+
+    def test_runtime_failure_keeps_prior_revision_and_retries(self) -> None:
+        self._write("doc.txt", self.OLD)
+        self.mill.ingest()
+        entry = self._entry("doc.txt")
+        before = _snapshot(self.settings)
+        self.assertTrue(before["needles"])
+        cache = self._cache()
+        self.assertTrue(cache)
+        self._write("doc.txt", self.NEW)
+        # Batch size 1 forces the partial write into Lance before the failure.
+        for failure, batch, error in (
+            (self._fail_after_write, 2048, "upsert: embedder unavailable"),
+            (self._fail_after_write, 1, "upsert: embedder unavailable"),
+            (self._fail_sidecar, 1, "sidecar: cache unavailable"),
+        ):
+            with self.subTest(failure=failure.__name__, batch=batch):
+                with failure(), patch("grain.store.lifecycle.REBUILD_BATCH_SIZE", batch):
+                    self.assertEqual(self.mill.ingest(), 0)
+                after = _snapshot(self.settings)
+                self.assertEqual(self._entry("doc.txt"), replace(entry, error=error))
+                coverage = corpus_coverage_for(self.settings, store=self.mill.store)
+                self.assertEqual(coverage.stale, [(self.root / "doc.txt").resolve()])
+                self.assertIn("kept the previous revision", format_coverage(coverage))
+                for field in ("docs", "spans", "needles", "count"):
+                    self.assertEqual(after[field], before[field])
+                self.assertEqual(self._cache(), cache)
+                self.assertEqual(len(self._pending()), 1)
+        self.assertGreater(self.mill.ingest(), 0)
+        self.assertNotEqual(self._entry("doc.txt").sha256, entry.sha256)
+        self.assertEqual(self._entry("doc.txt").error, "")
+        coverage = corpus_coverage_for(self.settings, store=self.mill.store)
+        self.assertEqual(coverage.stale, [])
+        self.assertTrue(self.mill.store.exact_search("Revised bearing"))
+        self.assertFalse(self.mill.store.exact_search("Lockout alpha"))
+        self.assertEqual(self._pending(), ())
+
+    def test_runtime_failure_on_new_file_is_retried(self) -> None:
+        self._write("doc.txt", self.OLD)
+        for failure, batch, prefix in (
+            (self._fail_after_write, 1, "upsert:"),
+            (self._fail_sidecar, 2048, "sidecar:"),
+        ):
+            with failure(), patch("grain.store.lifecycle.REBUILD_BATCH_SIZE", batch):
+                self.assertEqual(self.mill.ingest(), 0)
+            entry = self._entry("doc.txt")
+            self.assertEqual(entry.status, MANIFEST_STATUS_FAILED)
+            self.assertTrue(entry.error.startswith(prefix), entry.error)
+            self.assertEqual(self.mill.store.count(), 0)
+            self.assertEqual(len(self._pending()), 1)
+        self.assertGreater(self.mill.ingest(), 0)
+        self.assertEqual(self._entry("doc.txt").status, "ok")
+
+    def test_runtime_failure_during_rebuild_is_retried(self) -> None:
+        self._write("doc.txt", self.OLD)
+        self.mill.ingest()
+        with self._fail_after_write(), patch("grain.store.lifecycle.REBUILD_BATCH_SIZE", 1):
+            self.mill.ingest(rebuild=True)
+        self.assertEqual(self._entry("doc.txt").status, MANIFEST_STATUS_FAILED)
+        self.assertGreater(self.mill.ingest(), 0)
+        self.assertEqual(self._entry("doc.txt").status, "ok")
+
+    def test_runtime_failure_keeps_duplicates_consistent(self) -> None:
+        canonical = self._write("a.txt", self.OLD)
+        self._write("z.txt", self.OLD)
+        self.mill.ingest()
+        self.assertEqual(self._entry("z.txt").status, "duplicate")
+        canonical.write_text(self.NEW, encoding="utf-8")
+        with self._fail_after_write():
+            self.mill.ingest()
+        self.assertEqual(self._entry("a.txt").status, "ok")
+        self.assertEqual(self._entry("z.txt").status, "duplicate")
+        canonical.unlink()
+        with self._fail_after_write():
+            self.mill.ingest()
+        entry = self._entry("z.txt")
+        self.assertEqual(entry.status, "duplicate")
+        self.assertTrue(entry.error.startswith("upsert:"))
+        self.mill.ingest()
+        entry = self._entry("z.txt")
+        self.assertEqual((entry.status, entry.error), ("ok", ""))
+
+    def _fail_only(self, name: str):
+        real = Ingestor._refresh_needles
+
+        def boom(ingestor, chunks):
+            if Path(chunks[0]["path"]).name == name:
+                raise RuntimeError("embedder unavailable")
+            return real(ingestor, chunks)
+
+        return patch.object(Ingestor, "_refresh_needles", boom)
+
+    def test_kept_revision_yields_to_matching_content(self) -> None:
+        for targeted in (False, True):
+            with self.subTest(targeted=targeted):
+                other = self._write("a.txt", "Unrelated gasket inspection note.")
+                kept = self._write("m.txt", self.OLD)
+                copy = self._write("z.txt", self.OLD)
+                self.mill.ingest()
+                self.assertEqual(
+                    self._entry("z.txt").duplicate_of, self._entry("m.txt").source
+                )
+                other.write_text(self.OLD, encoding="utf-8")
+                kept.write_text(self.NEW, encoding="utf-8")
+                if targeted:
+                    self.mill.ingest(paths=[other])
+                with self._fail_only("m.txt"):
+                    self.mill.ingest(paths=[kept] if targeted else None)
+                winner = self._entry("a.txt").source
+                entry = self._entry("m.txt")
+                self.assertEqual((entry.status, entry.duplicate_of), ("duplicate", winner))
+                self.assertTrue(entry.error.startswith("upsert:"))
+                self.assertEqual(self._entry("z.txt").duplicate_of, winner)
+                self.assertEqual(self.mill.store.ids_for_source("default:m.txt"), [])
+                self.assertEqual(self.mill.store.count(), 1)
+                needles = _snapshot(self.settings)["needles"]
+                self.assertEqual({row[2] for row in needles}, {"default:a.txt"})
+
+                kept.write_text(self.OLD, encoding="utf-8")
+                self.mill.ingest()
+                entry = self._entry("m.txt")
+                self.assertEqual(
+                    (entry.status, entry.duplicate_of, entry.error),
+                    ("duplicate", winner, ""),
+                )
+                self.assertEqual(self.mill.store.count(), 1)
+                kept.unlink()
+                copy.unlink()
+                self.mill.ingest()
+                other.unlink()
+                self.mill.ingest()
+
+    def test_size_cap_failure_is_retried_when_cap_allows(self) -> None:
+        body = "This oversized isolation note exceeds the ingest cap."
+        for raised in (len(body), 0):
+            with self.subTest(cap=raised):
+                name = f"big{raised}.txt"
+                text = body + str(raised)
+                self._write(name, text)
+                self.settings = replace(self.settings, ingest_max_file_bytes=16)
+                self.mill = self._mill(self.settings)
+                self.mill.ingest()
+                self.assertTrue(self._entry(name).error.startswith("file too large:"))
+                self.assertEqual(self._pending(), ())
+                self.settings = replace(
+                    self.settings, ingest_max_file_bytes=len(text) if raised else 0
+                )
+                self.mill = self._mill(self.settings)
+                self.assertGreater(self.mill.ingest(), 0)
+                self.assertEqual(self._entry(name).status, "ok")
+                (self.root / name).unlink()
+                self.mill.ingest()
 
 
 if __name__ == "__main__":
