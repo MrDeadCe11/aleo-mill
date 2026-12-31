@@ -37,7 +37,7 @@ uv run aleo-mill status
 uv run python scripts/replay_evals.py
 ```
 
-Writes stamped runs under `data/processed/lance/corpora/<id>/runs/YYYYMMDD.jsonl` and a scorecard at
+Writes stamped runs to `data/processed/lance/corpora/<id>/audit.db` and a scorecard at
 `data/runs/YYYYMMDD-baseline-scorecard.json`. Use `--no-write-runs` to score without appending runs.
 Frozen Lance baseline: `data/runs/BASELINE.md` (16/21 on 2026-12-19).
 
@@ -71,13 +71,27 @@ The auditor reads saved evidence. It does not open LanceDB, run a model, or
 modify exhaust, labels, or ranking. Use `aleo-mill-audit` when installed, or
 `python scripts/audit_runs.py` from a checkout.
 
+Pass a corpus `audit.db` or its directory. The auditor reads live runs and
+verified archives together and counts each day once.
+
+### Run logging and retention
+
+`RUN_LOG=full` (default) records every `query`; `RUN_LOG=off` records none.
+`aleo-mill query --no-log` and the GUI's **Don't log** box skip single queries.
+`retrieve` and `resolve` are never logged.
+
+`RUN_RETENTION_DAYS` (default 30) moves completed UTC days older than that many
+days to `corpora/<id>/runs/archive/YYYY-MM/YYYYMMDD.jsonl.gz`. `0` never
+archives. Archiving deletes nothing. Each logged query archives at most one
+eligible day; `uv run aleo-mill maintenance archive-runs` archives all of them.
+
 ```bash
 # One chat turn: use run_id from aleo-mill query --json; --run-id can repeat.
 # A failed query still writes an error run and returns that run_id in --json.
-aleo-mill-audit /path/to/mill/data/processed/lance/corpora/CORPUS_ID/runs --run-id RUN_ID
+aleo-mill-audit /path/to/mill/data/processed/lance/corpora/CORPUS_ID/audit.db --run-id RUN_ID
 
 # Batch audit, with explicit dates and an optional weak-score review signal.
-aleo-mill-audit data/processed/lance/corpora/CORPUS_ID/runs --since 2026-12-23 --until 2026-12-24 --weak-margin 0.5
+aleo-mill-audit data/processed/lance/corpora/CORPUS_ID/audit.db --since 2026-12-23 --until 2026-12-24 --weak-margin 0.5
 
 # Grade known cases from a saved scorecard (original or corrected).
 aleo-mill-audit --scorecard data/runs/20261223-step4-rescored.json

@@ -228,6 +228,66 @@ class RunAuditTests(unittest.TestCase):
             self.assertEqual(report["summary"]["linked"], int(write_run))
             self.assertEqual(report["findings"][0]["stage"], "filtered_out" if write_run else "unknown")
 
+    def _stored(self):
+        from dataclasses import replace
+        from datetime import timedelta
+
+        from grain.store.corpus import init_corpus
+        from mill.runs import append_run, archive_runs, audit_db_path
+        from tests.test_pipeline import _settings
+
+        settings = replace(_settings(self.path.parent), run_retention_days=0)
+        settings.raw_docs_dir.mkdir()
+        init_corpus(settings)
+        start = datetime(2026, 11, 1, 12, tzinfo=timezone.utc)
+        for rid, moment in (("old", start), ("new", start + timedelta(days=40))):
+            with patch("mill.runs._now", return_value=moment):
+                append_run(_run(rid, outcome="empty", ts=moment.isoformat()), settings=settings)
+        with patch("mill.runs._now", return_value=start + timedelta(days=40)):
+            report = archive_runs(replace(settings, run_retention_days=30))
+        self.assertEqual(report.days, ["2026-11-01"])
+        return audit_db_path(settings)
+
+    def test_audit_db_unions_live_and_archived_runs_once(self):
+        db = self._stored()
+        archive = db.parent / "runs/archive/2026-11/20261101.jsonl.gz"
+        before = db.read_bytes()
+        for paths in ([db], [db.parent], [db.parent / "runs"], [db, db.parent, archive]):
+            with self.subTest(paths=[p.name for p in paths]):
+                report = audit_runs(paths)
+                self.assertEqual(report["issues"], [])
+                self.assertEqual([f["run_id"] for f in report["findings"]], ["old", "new"])
+        self.assertEqual(audit_runs([archive])["summary"]["runs"], 1)
+        scoped = audit_runs([db], since=datetime(2026, 12, 1, tzinfo=timezone.utc))
+        self.assertEqual([f["run_id"] for f in scoped["findings"]], ["new"])
+        self.assertEqual(db.read_bytes(), before)
+
+    def test_runs_dir_without_archive_resolves_to_audit_db(self):
+        from grain.store.corpus import init_corpus
+        from mill.runs import append_run, audit_db_path
+        from tests.test_pipeline import _settings
+
+        settings = _settings(self.path.parent)
+        settings.raw_docs_dir.mkdir()
+        init_corpus(settings)
+        append_run(_run("only"), settings=settings)
+        runs_dir = audit_db_path(settings).parent / "runs"
+        self.assertFalse(runs_dir.exists())
+        self.assertEqual(audit_runs([runs_dir])["summary"]["runs"], 1)
+
+    def test_cli_reads_audit_db_without_site_packages(self):
+        db = self._stored()
+        cmd = [sys.executable, "-S", str(ROOT / "scripts/audit_runs.py")]
+        done = subprocess.run([*cmd, str(db)], check=True, capture_output=True, text=True)
+        self.assertEqual(json.loads(done.stdout)["summary"]["runs"], 2)
+        missing = subprocess.run([*cmd, str(self.path.parent / "audit.db")], capture_output=True)
+        self.assertEqual(missing.returncode, 1)
+        self.assertFalse((self.path.parent / "audit.db").exists())
+        wrong = db.parent / "copy" / "audit.db"
+        wrong.parent.mkdir()
+        wrong.write_bytes(b"not a database" * 100)
+        self.assertEqual(subprocess.run([*cmd, str(wrong)], capture_output=True).returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

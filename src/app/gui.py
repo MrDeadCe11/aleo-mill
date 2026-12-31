@@ -446,6 +446,11 @@ def main() -> None:
     query_entry.pack(side="left", fill="x", expand=True)
     search_btn = ttk.Button(query_bar, text="Query", state="disabled")
     search_btn.pack(side="left", padx=(8, 0))
+    no_log_var = tk.BooleanVar(value=False)
+    no_log_check = ttk.Checkbutton(
+        query_bar, text="Don't log", variable=no_log_var, state="disabled"
+    )
+    no_log_check.pack(side="left", padx=(8, 0))
 
     paned = ttk.PanedWindow(flour_tab, orient="vertical")
     paned.pack(fill="both", expand=True)
@@ -706,6 +711,7 @@ def main() -> None:
         state = "normal" if enabled else "disabled"
         query_entry.configure(state=state)
         search_btn.configure(state=state)
+        no_log_check.configure(state=state)
         ingest_btn.configure(state=state)
         if not enabled:
             open_btn.configure(state="disabled")
@@ -939,11 +945,13 @@ def main() -> None:
         set_inspector("Searching…")
         open_btn.configure(state="disabled")
         start_progress("Searching…")
+        write_run = not no_log_var.get()
 
         def _worker() -> None:
             try:
                 res: QueryResult = mill.query(
                     q,
+                    write_run=write_run,
                     on_status=lambda m: ui(status_var.set, m),
                     on_progress=lambda event: ui(apply_progress, event),
                 )
@@ -979,8 +987,9 @@ def main() -> None:
                     )
                 open_btn.configure(state="disabled")
                 trace = " → ".join(res.trace)
+                unlogged = "" if res.logged else " · not logged"
                 status_var.set(
-                    f"{len(res.spans)} spans · query={res.effective_query!r} · {trace}"
+                    f"{len(res.spans)} spans · query={res.effective_query!r} · {trace}{unlogged}"
                 )
                 if res.spans:
                     first = tree.get_children()[0]

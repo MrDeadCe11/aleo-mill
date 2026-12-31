@@ -49,6 +49,9 @@ DEFAULT_LLM_MAX_TOKENS = 512
 DEFAULT_PDF_READER_FALLBACK = "pypdf"
 DEFAULT_LANCE_CLEANUP_GRACE_MIN = 10
 DEFAULT_LANCE_REBUILD_HEADROOM_BYTES = 64 * 1024 * 1024
+DEFAULT_RUN_LOG = "full"
+VALID_RUN_LOG = ("full", "off")
+DEFAULT_RUN_RETENTION_DAYS = 30
 # Short list for optional discovery — never a 10k–65k port scan.
 COMMON_CHAT_PORTS = (8888, 8000, 8080, 11434, 1234, 5000)
 
@@ -114,6 +117,8 @@ class Settings:
     llm_allow_remote: bool = False
     lance_cleanup_grace_min: int = DEFAULT_LANCE_CLEANUP_GRACE_MIN
     lance_rebuild_headroom_bytes: int = DEFAULT_LANCE_REBUILD_HEADROOM_BYTES
+    run_log: str = DEFAULT_RUN_LOG  # "full" or "off"
+    run_retention_days: int = DEFAULT_RUN_RETENTION_DAYS  # 0 never archives
 
     @property
     def store_dir(self) -> Path:
@@ -416,6 +421,13 @@ def _validate_store_backend(raw: str) -> str:
     return value
 
 
+def _validate_run_log(raw: str) -> str:
+    value = raw.strip().lower()
+    if value not in VALID_RUN_LOG:
+        raise ValueError(f"Unsupported RUN_LOG={raw!r} (expected full or off)")
+    return value
+
+
 def _validate_language_packs(raw: str) -> str:
     from grain.packs import available_languages, parse_language_packs
 
@@ -536,6 +548,12 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
           "Rebuild disk headroom (bytes)", "int",
           str(DEFAULT_LANCE_REBUILD_HEADROOM_BYTES), gui_section="paths",
           reload_runtime=True,
+          validate_fn=lambda v: _validate_int(v, minimum=0)),
+    _spec("RUN_LOG", "run_log", "paths", "Query run log (full or off)", "str",
+          DEFAULT_RUN_LOG, gui_section="paths", validate_fn=_validate_run_log),
+    _spec("RUN_RETENTION_DAYS", "run_retention_days", "paths",
+          "Archive run logs after (days, 0 = never)", "int",
+          str(DEFAULT_RUN_RETENTION_DAYS), gui_section="paths",
           validate_fn=lambda v: _validate_int(v, minimum=0)),
     _spec("TOP_K", "top_k", "retrieval", "TOP_K (recall pool)", "int", str(DEFAULT_TOP_K),
           gui_section="query_scoring", reset_tuning=True,
@@ -737,6 +755,13 @@ def _parse_loaded(spec: ConfigSpec, raw: str | None) -> Any:
                 f"(expected one of {sorted(VALID_STORE_BACKENDS)})"
             )
         return value
+    if spec.attr == "run_log":
+        return _validate_run_log(spec.default if raw is None else raw)
+    if spec.attr == "run_retention_days":
+        try:
+            return int(_validate_int(spec.default if raw is None else raw, minimum=0))
+        except ValueError as exc:
+            raise ValueError(f"RUN_RETENTION_DAYS: {exc}") from exc
     if spec.attr == "reranker_model":
         return _parse_reranker_model(raw if raw is not None else spec.default)
     if spec.attr == "pdf_reader_fallback":

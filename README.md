@@ -16,8 +16,8 @@ mill/
 │   └── app/            # CLI + Config & Corpus Workbench GUI
 ├── data/
 │   ├── raw/            # read-only grain on disk (gitignored docs)
-│   ├── processed/      # local vector/FTS index (gitignored)
-│   └── runs/           # stamped query exhaust JSONL (gitignored)
+│   ├── processed/      # local vector/FTS index and per-corpus query log (gitignored)
+│   └── runs/           # eval scorecards (gitignored)
 ├── config/             # context windows, thinking budgets (for opt-in LLM stages)
 ├── evals/              # seed regression prompts
 ├── scripts/            # optional public-domain seed doc fetcher

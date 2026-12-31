@@ -4,7 +4,7 @@
   aleo-mill status [--json]
   aleo-mill ingest [--rebuild]
   aleo-mill needles discover|apply|import|export
-  aleo-mill query "…" [--k N] [--top-n N] [--full] [--llm-stages S] [--json]
+  aleo-mill query "…" [--k N] [--top-n N] [--full] [--llm-stages S] [--no-log] [--json]
   aleo-mill retrieve "…" [--k N] [--min-cosine F] [--full] [--json]
   aleo-mill resolve ID [ID…] [--json] [--expand] [--expand-budget N]
   aleo-mill config show|set|reset
@@ -14,6 +14,7 @@
   aleo-mill models install|verify|list|prune|export|import
   aleo-mill maintenance check-perms [--fix]
   aleo-mill maintenance purge
+  aleo-mill maintenance archive-runs
   aleo-mill gui
 """
 
@@ -390,6 +391,9 @@ def query_cmd(
     role_penalty_noise: float | None = typer.Option(
         None, "--role-penalty-noise", help="Override ROLE_PENALTY_NOISE for this run."
     ),
+    no_log: bool = typer.Option(
+        False, "--no-log", help="Do not record this query in the run log."
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emit QueryResult as JSON."),
 ) -> None:
     """Hybrid retrieve + cross-encoder rerank (+ opt-in LLM stages) → viable SpanRefs."""
@@ -416,6 +420,7 @@ def query_cmd(
                 top_n=top_n,
                 include_text=full,
                 llm_stages=stages,
+                write_run=not no_log,
                 min_cosine=min_cosine,
                 filter_min_score=filter_min_score,
                 reranker_min_score=reranker_min_score,
@@ -452,7 +457,7 @@ def query_cmd(
             "span_ids": res.span_ids,
             "spans": res.spans,
             "trace": res.trace,
-            "run_id": (res.run or {}).get("id"),
+            "run_id": (res.run or {}).get("id") if res.logged else None,
         }
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         return
@@ -1270,6 +1275,24 @@ def maintenance_purge() -> None:
         f"{report.reports_removed} removed, {report.report_rows} rows dropped"
     )
     typer.echo("state.db: checkpointed and vacuumed")
+
+
+@maintenance_app.command("archive-runs")
+def maintenance_archive_runs() -> None:
+    """Move run logs older than RUN_RETENTION_DAYS to verified daily archives."""
+    from grain.store.corpus import CorpusError
+    from mill.runs import RunArchiveError, archive_runs
+
+    settings = load_settings()
+    try:
+        report = archive_runs(settings)
+    except (CorpusError, RunArchiveError, OSError) as exc:
+        _fail(f"maintenance archive-runs: {exc}")
+    if report.disabled:
+        typer.echo("run archival is off (RUN_RETENTION_DAYS=0)")
+        return
+    typer.echo(f"days archived: {len(report.days)}")
+    typer.echo(f"runs archived: {report.rows}")
 
 
 @app.command("gui")

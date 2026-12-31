@@ -1,6 +1,8 @@
 """SQLite WAL helpers and versioned schemas for `state.db` and `audit.db`.
 
-New corpora open `state.db` through `grain.store.corpus`. Unknown future
+New corpora open `state.db` through `grain.store.corpus`. `mill.runs` writes
+`audit.db`, and `mill.audit` loads this module on its own, so it imports only
+the standard library. Unknown future
 `user_version` values fail closed so an older binary cannot write a newer
 database.
 """
@@ -10,7 +12,8 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 BUSY_TIMEOUT_MS = 5000
@@ -506,3 +509,146 @@ def vacuum_state(con: sqlite3.Connection, path: Path) -> None:
     checkpoint_truncate(con)
     os.chmod(path, 0o600)
     _chmod_sidecars(Path(path))
+
+
+# --- audit.db ---------------------------------------------------------------
+
+AUDIT_DB_NAME = "audit.db"
+
+
+def open_audit_db_readonly(path: Path) -> sqlite3.Connection:
+    """Open an existing `audit.db` for reading. Never creates or migrates."""
+    target = Path(path)
+    _reject_symlink(target)
+    if not target.is_file():
+        raise SchemaError("audit database is missing")
+    try:
+        con = sqlite3.connect(
+            f"{target.absolute().as_uri()}?mode=ro",
+            uri=True,
+            isolation_level=None,
+            timeout=BUSY_TIMEOUT_MS / 1000,
+        )
+    except sqlite3.OperationalError as exc:
+        raise SchemaError("audit database is unavailable") from exc
+    try:
+        con.execute("BEGIN")
+        try:
+            current = _checked_version(con, AUDIT_USER_VERSION)
+            if current != AUDIT_USER_VERSION:
+                raise SchemaError(
+                    f"unsupported schema version {current}; this build supports "
+                    f"{AUDIT_USER_VERSION}"
+                )
+            names = {
+                row[0]
+                for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            if not {"runs", "run_archives"} <= names:
+                raise SchemaError("not an audit database")
+        finally:
+            _rollback(con)
+    except Exception:
+        con.close()
+        raise
+    return con
+
+
+@contextmanager
+def audit_transaction(
+    con: sqlite3.Connection, *, write: bool = True
+) -> Iterator[sqlite3.Connection]:
+    """One short transaction; any exception rolls it back."""
+    con.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+    try:
+        yield con
+        con.execute("COMMIT")
+    except BaseException:
+        _rollback(con)
+        raise
+
+
+def insert_run(
+    con: sqlite3.Connection,
+    *,
+    run_id: str,
+    schema_version: int,
+    day_utc: str,
+    created_utc: str,
+    payload_json: str,
+) -> None:
+    con.execute(
+        "INSERT INTO runs (run_id, schema_version, day_utc, created_utc, payload_json) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (run_id, schema_version, day_utc, created_utc, payload_json),
+    )
+
+
+def latest_archived_day(con: sqlite3.Connection) -> str | None:
+    row = con.execute("SELECT MAX(day_utc) FROM run_archives").fetchone()
+    return None if row is None or row[0] is None else str(row[0])
+
+
+def run_days_before(con: sqlite3.Connection, cutoff: str) -> list[str]:
+    rows = con.execute(
+        "SELECT DISTINCT day_utc FROM runs WHERE day_utc < ? ORDER BY day_utc",
+        (cutoff,),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def run_day_bytes(con: sqlite3.Connection, day_utc: str) -> int:
+    """Uncompressed size of one day's JSONL, newlines included."""
+    row = con.execute(
+        "SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB)) + 1), 0) "
+        "FROM runs WHERE day_utc = ?",
+        (day_utc,),
+    ).fetchone()
+    return int(row[0])
+
+
+def iter_run_rows(
+    con: sqlite3.Connection, day_utc: str
+) -> Iterator[tuple[int, str]]:
+    """Yield `(schema_version, payload_json)` for one day in archive order."""
+    cursor = con.execute(
+        "SELECT schema_version, payload_json FROM runs WHERE day_utc = ? "
+        "ORDER BY created_utc, run_id",
+        (day_utc,),
+    )
+    for version, payload in cursor:
+        yield int(version), str(payload)
+
+
+def commit_run_archive(
+    con: sqlite3.Connection,
+    *,
+    day_utc: str,
+    rel_path: str,
+    row_count: int,
+    sha256: str,
+    archived_utc: str,
+) -> int:
+    """Record a verified archive and drop its live rows. Returns rows dropped."""
+    con.execute(
+        "INSERT INTO run_archives (day_utc, rel_path, row_count, sha256, archived_utc) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (day_utc, rel_path, row_count, sha256, archived_utc),
+    )
+    return con.execute("DELETE FROM runs WHERE day_utc = ?", (day_utc,)).rowcount
+
+
+def list_run_archives(con: sqlite3.Connection) -> dict[str, tuple[str, int, str]]:
+    """Map each archived day to `(rel_path, row_count, sha256)`."""
+    rows = con.execute(
+        "SELECT day_utc, rel_path, row_count, sha256 FROM run_archives ORDER BY day_utc"
+    ).fetchall()
+    return {str(day): (str(rel), int(count), str(sha)) for day, rel, count, sha in rows}
+
+
+def live_run_days(con: sqlite3.Connection) -> list[str]:
+    return [str(row[0]) for row in con.execute(
+        "SELECT DISTINCT day_utc FROM runs ORDER BY day_utc"
+    )]

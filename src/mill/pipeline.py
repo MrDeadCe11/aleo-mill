@@ -24,7 +24,14 @@ from mill.evidence import EvidenceStore, filter_candidates, format_offered, sear
 from mill.llm import complete_result
 from mill.progress import ProgressFn, StatusFn, notify
 from mill.prompts import ASSESS_SYSTEM, REWRITE_SYSTEM
-from mill.runs import append_run, citations_from_contexts, new_run_id, stamp_for
+from mill.runs import (
+    append_run,
+    citations_from_contexts,
+    new_run_id,
+    redact_error,
+    run_logging_enabled,
+    stamp_for,
+)
 
 if TYPE_CHECKING:
     from mill.config import Settings
@@ -93,6 +100,7 @@ class QueryResult:
     span_ids: list[str]
     trace: list[str] = field(default_factory=list)
     run: dict[str, Any] | None = field(default=None, repr=False)
+    logged: bool = True  # False when `run` was not persisted
 
 
 class QueryError(RuntimeError):
@@ -156,6 +164,7 @@ def run_query(
     prompt_tokens: list[int] = []
     completion_tokens: list[int] = []
 
+    write_run = write_run and run_logging_enabled(mill.settings)
     run_id = new_run_id()
     written = False
     effective = query
@@ -382,6 +391,7 @@ def run_query(
             span_ids=span_ids,
             trace=trace,
             run=run,
+            logged=written,
         )
     except Exception as exc:
         error_run: dict[str, Any] = {
@@ -395,7 +405,7 @@ def run_query(
             "kept": [],
             "citations": [],
             "outcome": "error",
-            "error": str(exc) or type(exc).__name__,
+            "error": redact_error(str(exc) or type(exc).__name__, mill.settings),
             "prompt_tokens": list(prompt_tokens),
             "completion_tokens": list(completion_tokens),
             "retrieval_count": len(queries_run),

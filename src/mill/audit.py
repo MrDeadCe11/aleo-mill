@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import gzip
+import hashlib
+import importlib.util
 import json
 import math
+import os
 import re
+import sys
 import unicodedata
+import zlib
 from collections import Counter
-from collections.abc import Iterator
-from datetime import datetime, timezone
+from collections.abc import Callable, Iterator
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -90,10 +96,196 @@ def _is_compare_report(path: Path) -> bool:
     return path.name.endswith("-reader-diff.jsonl")
 
 
+RUN_SCHEMA_VERSION = 1
+AUDIT_DB_NAME = "audit.db"
+ARCHIVE_SUFFIX = ".jsonl.gz"
+_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_ARCHIVE_NAME_RE = re.compile(r"\d{8}\.jsonl\.gz")
+
+
+class RunArchiveError(ValueError):
+    """Run storage or an archive failed a check. Messages hold no host paths."""
+
+
+class UnsupportedRunVersionError(RunArchiveError):
+    """A run record has an unknown `schema_version`. Always fails closed."""
+
+
+def _store():
+    """Load the stdlib-only SQLite helpers without importing LanceDB."""
+    loaded = sys.modules.get("grain.store.sqlite") or sys.modules.get("_mill_sqlite")
+    if loaded is not None:
+        return loaded
+    source = Path(__file__).resolve().parents[1] / "grain" / "store" / "sqlite.py"
+    spec = importlib.util.spec_from_file_location("_mill_sqlite", source)
+    if spec is None or spec.loader is None:
+        raise RunArchiveError("audit storage is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sys.modules["_mill_sqlite"] = module
+    return module
+
+
+def archive_rel_path(day: str) -> str:
+    """Archive location for a `YYYY-MM-DD` day, relative to the corpus directory."""
+    if not _DAY_RE.fullmatch(day):
+        raise RunArchiveError("invalid run day")
+    try:
+        date.fromisoformat(day)
+    except ValueError as exc:
+        raise RunArchiveError("invalid run day") from exc
+    return f"runs/archive/{day[:7]}/{day.replace('-', '')}{ARCHIVE_SUFFIX}"
+
+
+def archive_path(corpus_root: Path, day: str, rel_path: str | None = None) -> Path:
+    """Resolve a day's archive, refusing unexpected paths and symlinks."""
+    expected = archive_rel_path(day)
+    if rel_path is not None and rel_path != expected:
+        raise RunArchiveError(f"run archive for {day} has an unexpected path")
+    path = Path(corpus_root)
+    for part in expected.split("/"):
+        path = path / part
+        if path.is_symlink():
+            raise RunArchiveError(f"run archive for {day} is behind a symlink")
+    return path
+
+
+def _archive_lines(path: Path, label: str) -> Iterator[bytes]:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as raw, gzip.GzipFile(fileobj=raw, mode="rb") as stream:
+            yield from stream
+    except FileNotFoundError as exc:
+        raise RunArchiveError(f"run archive for {label} is missing") from exc
+    except (OSError, EOFError, zlib.error) as exc:
+        raise RunArchiveError(f"run archive for {label} is unreadable") from exc
+
+
+def archive_digest(path: Path, label: str) -> tuple[int, str]:
+    """Return `(row_count, sha256)` of an archive's uncompressed content."""
+    digest = hashlib.sha256()
+    count = 0
+    for line in _archive_lines(path, label):
+        digest.update(line)
+        count += 1
+    return count, digest.hexdigest()
+
+
+def check_run_version(version: Any) -> None:
+    if type(version) is not int or version != RUN_SCHEMA_VERSION:
+        raise UnsupportedRunVersionError(f"unsupported run schema version; expected {RUN_SCHEMA_VERSION}")
+
+
+def _archive_payload(line: bytes, label: str) -> dict:
+    try:
+        row = json.loads(line.decode("utf-8"))
+    except ValueError as exc:
+        raise RunArchiveError(f"run archive for {label} has an invalid row") from exc
+    if not isinstance(row, dict):
+        raise RunArchiveError(f"run archive for {label} has an invalid row")
+    check_run_version(row.get("schema_version"))
+    return row
+
+
+def iter_stored_runs(
+    db_path: Path,
+    *,
+    on_error: Callable[[str, str], None] | None = None,
+) -> Iterator[dict]:
+    """Yield live and archived runs, oldest day first, each day once.
+
+    One read snapshot decides where each day lives, so an archive file whose
+    rows are not committed yet is ignored. Archives are verified before any
+    of their rows are returned. `on_error(day, reason)` skips a bad archive;
+    an unknown schema version always raises.
+    """
+    store = _store()
+    db_path = Path(db_path)
+    try:
+        con = store.open_audit_db_readonly(db_path)
+    except (store.SchemaError, store.sqlite3.Error, OSError) as exc:
+        raise RunArchiveError(f"cannot open audit database: {storage_reason(store, exc)}") from exc
+    try:
+        with store.audit_transaction(con, write=False):
+            archives = store.list_run_archives(con)
+            live = set(store.live_run_days(con))
+            for day in sorted(live | set(archives)):
+                if day in archives:
+                    rel_path, count, sha = archives[day]
+                    try:
+                        rows = _verified_rows(archive_path(db_path.parent, day, rel_path), day, count, sha)
+                    except UnsupportedRunVersionError:
+                        raise
+                    except RunArchiveError as exc:
+                        if on_error is None:
+                            raise
+                        on_error(day, str(exc))
+                        continue
+                    yield from rows
+                    continue
+                for version, payload in store.iter_run_rows(con, day):
+                    check_run_version(version)
+                    try:
+                        row = json.loads(payload)
+                    except ValueError as exc:
+                        raise RunArchiveError(f"live runs for {day} have an invalid row") from exc
+                    yield row
+    except store.sqlite3.Error as exc:
+        raise RunArchiveError("cannot read audit database") from exc
+    finally:
+        con.close()
+
+
+def storage_reason(store, exc: Exception) -> str:
+    if isinstance(exc, store.SchemaError) and "symlink" not in str(exc):
+        return str(exc)
+    return "unreadable database"
+
+
+def _verified_rows(path: Path, day: str, count: int, sha: str) -> list[dict]:
+    digest = hashlib.sha256()
+    lines = []
+    for line in _archive_lines(path, day):
+        digest.update(line)
+        lines.append(line)
+    if len(lines) != count or digest.hexdigest() != sha:
+        raise RunArchiveError(f"run archive for {day} failed verification")
+    return [_archive_payload(line, day) for line in lines]
+
+
+def _audit_db_for(path: Path) -> Path | None:
+    """Find the `audit.db` named by a file, corpus directory or its `runs` directory."""
+    if path.name == AUDIT_DB_NAME and not path.is_dir():
+        return path
+    if path.is_dir():
+        if (path / AUDIT_DB_NAME).exists():
+            return path / AUDIT_DB_NAME
+        if path.name == "runs" and (path.parent / AUDIT_DB_NAME).exists():
+            return path.parent / AUDIT_DB_NAME
+    elif path.name == "runs" and not path.exists() and (path.parent / AUDIT_DB_NAME).exists():
+        return path.parent / AUDIT_DB_NAME
+    return None
+
+
+def _valid_run(row: Any) -> dict:
+    if (
+        not isinstance(row, dict)
+        or not isinstance(row.get("id"), str)
+        or not row["id"]
+        or row.get("outcome") not in _RUN_OUTCOMES
+    ):
+        raise ValueError("missing run ID or invalid outcome")
+    return row
+
+
 def _read_runs(paths: list[Path], issues: list[dict]) -> Iterator[dict]:
     files = set()
+    databases = set()
     for path in paths:
-        if path.is_dir():
+        database = _audit_db_for(path)
+        if database is not None:
+            databases.add(database.parent.resolve() / database.name)
+        elif path.is_dir():
             files.update(
                 p.resolve()
                 for p in path.glob("*.jsonl")
@@ -106,20 +298,40 @@ def _read_runs(paths: list[Path], issues: list[dict]) -> Iterator[dict]:
             })
         else:
             files.add(path.resolve())
+    for database in sorted(databases):
+        # An archive named beside its database is already covered.
+        covered = database.parent / "runs" / "archive"
+        files = {
+            f for f in files
+            if not (f.is_relative_to(covered) and _ARCHIVE_NAME_RE.fullmatch(f.name))
+        }
+
+        def report(_day: str, reason: str, _db: Path = database) -> None:
+            issues.append({"file": str(_db), "reason": reason})
+
+        for number, row in enumerate(
+            iter_stored_runs(database, on_error=report), 1
+        ):
+            try:
+                yield _valid_run(row)
+            except ValueError as exc:
+                issues.append({"file": str(database), "line": number, "reason": str(exc)})
     for path in sorted(files):
+        if path.name.endswith(ARCHIVE_SUFFIX):
+            for line in _archive_lines(path, path.name):
+                try:
+                    yield _valid_run(_archive_payload(line, path.name))
+                except RunArchiveError:
+                    raise
+                except ValueError as exc:
+                    issues.append({"file": str(path), "reason": str(exc)})
+            continue
         with path.open("rb") as file:
             for number, line in enumerate(file, 1):
                 if not line.strip():
                     continue
                 try:
-                    row = json.loads(line.decode("utf-8"))
-                    if (
-                        not isinstance(row, dict)
-                        or not isinstance(row.get("id"), str)
-                        or not row["id"]
-                        or row.get("outcome") not in _RUN_OUTCOMES
-                    ):
-                        raise ValueError("missing run ID or invalid outcome")
+                    row = _valid_run(json.loads(line.decode("utf-8")))
                 except ValueError as exc:
                     issues.append({"file": str(path), "line": number, "reason": str(exc)})
                     continue
@@ -328,7 +540,7 @@ def audit_pdf_titles(root: Path, expected: dict[str, str]) -> list[dict]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("paths", nargs="*", type=Path, help="Run JSONL files or directories")
+    parser.add_argument("paths", nargs="*", type=Path, help="audit.db, its corpus directory, or run JSONL files or directories")
     parser.add_argument("--run-id", action="append", default=[], help="Select a Mill run ID (repeatable)")
     parser.add_argument("--since", type=_utc, help="Inclusive ISO date/time (UTC when unspecified)")
     parser.add_argument("--until", type=_utc, help="Exclusive ISO date/time (UTC when unspecified)")

@@ -202,6 +202,7 @@ class PipelineTests(unittest.TestCase):
         from dataclasses import replace
 
         from grain.store.corpus import corpus_runs_dir, init_corpus, resolve_corpus_id
+        from mill.runs import audit_db_path, iter_runs
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -225,10 +226,14 @@ class PipelineTests(unittest.TestCase):
             fake_rr = MagicMock()
             fake_rr.score.return_value = [2.5]
             mill._reranker = fake_rr
-            mill.query("what is loto?", write_run=True)
+            result = mill.query("what is loto?", write_run=True)
             left_runs = corpus_runs_dir(lance, resolve_corpus_id(left))
             right_runs = corpus_runs_dir(lance, resolve_corpus_id(right))
-            self.assertTrue(any(left_runs.glob("*.jsonl")))
+            self.assertEqual(audit_db_path(left), left_runs.parent / "audit.db")
+            self.assertEqual([run["id"] for run in iter_runs(left)], [result.run["id"]])
+            self.assertFalse(audit_db_path(right).exists())
+            self.assertEqual(list(iter_runs(right)), [])
+            self.assertFalse(left_runs.exists() and any(left_runs.glob("*.jsonl")))
             self.assertFalse(right_runs.exists() and any(right_runs.glob("*.jsonl")))
             self.assertFalse((root / "left" / "data" / "runs").exists())
 

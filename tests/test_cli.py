@@ -703,6 +703,56 @@ class CliTests(unittest.TestCase):
             self.assertEqual(reported.exit_code, 0, reported.output)
             self.assertEqual(strict.stat().st_mode & 0o777, 0o400)
 
+    def test_query_no_log_flag(self):
+        from grain.store.corpus import init_corpus
+        from mill.runs import audit_db_path, iter_runs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(_settings(Path(tmp)), reranker_model=None)
+            settings.raw_docs_dir.mkdir()
+            init_corpus(settings)
+            mill = Mill(settings)
+            mill.retrieve = MagicMock(return_value=[])
+            report = WarmupReport(embeddings_ok=True, reranker_ok=True, index_ok=True)
+            with patch("app.cli.open_mill", return_value=(mill, report)):
+                quiet = self.runner.invoke(app, ["query", "lockout", "--json", "--no-log"])
+                self.assertEqual(quiet.exit_code, 0, quiet.output)
+                self.assertIsNone(json.loads(quiet.stdout)["run_id"])
+                self.assertFalse(audit_db_path(settings).exists())
+                loud = self.runner.invoke(app, ["query", "lockout", "--json"])
+            self.assertEqual(loud.exit_code, 0, loud.output)
+            self.assertEqual(
+                [run["id"] for run in iter_runs(settings)],
+                [json.loads(loud.stdout)["run_id"]],
+            )
+
+    def test_maintenance_archive_runs(self):
+        from datetime import datetime, timezone
+
+        from grain.store.corpus import init_corpus
+        from mill.runs import RunArchiveError, append_run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir()
+            init_corpus(settings)
+            with patch("mill.runs._now", return_value=datetime(2020, 1, 1, tzinfo=timezone.utc)):
+                append_run({"id": "old", "outcome": "empty"}, settings=settings)
+            command = ["maintenance", "archive-runs"]
+            with patch("app.cli.load_settings", return_value=replace(settings, run_retention_days=0)):
+                off = self.runner.invoke(app, command)
+            self.assertEqual(off.exit_code, 0, off.output)
+            self.assertIn("off", off.stdout)
+            with patch("app.cli.load_settings", return_value=settings):
+                with patch("mill.runs.archive_runs", side_effect=RunArchiveError("no room")):
+                    failed = self.runner.invoke(app, command)
+                done = self.runner.invoke(app, command)
+            self.assertEqual(failed.exit_code, 1)
+            self.assertIn("no room", failed.output)
+            self.assertEqual(done.exit_code, 0, done.output)
+            self.assertIn("days archived: 1", done.stdout)
+            self.assertIn("runs archived: 1", done.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
