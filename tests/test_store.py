@@ -651,11 +651,11 @@ class CorpusMigrationTests(unittest.TestCase):
 
         self._downgrade_to_v1()
         before = self.db.read_bytes()
-        with self.assertRaises(CorpusError):
+        with self.assertRaisesRegex(CorpusError, "run `aleo-mill ingest` to upgrade"):
             open_corpus_store(self.settings)
-        with self.assertRaises(SchemaError):
+        with self.assertRaisesRegex(SchemaError, "run `aleo-mill ingest` to upgrade"):
             bound_corpus_roots(self.settings)
-        with self.assertRaises(SchemaError):
+        with self.assertRaisesRegex(SchemaError, "run `aleo-mill ingest` to upgrade"):
             with open_corpus_state(self.settings):
                 pass
         other = self.root / "other"
@@ -697,7 +697,9 @@ class CorpusMigrationTests(unittest.TestCase):
         future = STATE_USER_VERSION + 1
         self._query(f"PRAGMA user_version = {future}")
         for writable in (False, True):
-            with self.subTest(writable=writable), self.assertRaises(CorpusError):
+            with self.subTest(writable=writable), self.assertRaisesRegex(
+                CorpusError, "schema version is unsupported"
+            ):
                 open_corpus_store(self.settings, rebuild=writable, writable=writable)
         self.assertEqual(self._version(), future)
 

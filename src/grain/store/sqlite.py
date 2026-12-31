@@ -445,11 +445,15 @@ def open_state_db_existing(
         try:
             current = _checked_version(con, STATE_USER_VERSION)
             if current != STATE_USER_VERSION and not (allow_migrate and current > 0):
-                error = OutdatedSchemaError if current > 0 else SchemaError
-                raise error(
+                message = (
                     f"unsupported schema version {current}; this build supports "
                     f"{STATE_USER_VERSION}"
                 )
+                if current > 0:
+                    raise OutdatedSchemaError(
+                        f"{message}; run `aleo-mill ingest` to upgrade it"
+                    )
+                raise SchemaError(message)
         finally:
             _rollback(con)
         row = con.execute("PRAGMA journal_mode").fetchone()

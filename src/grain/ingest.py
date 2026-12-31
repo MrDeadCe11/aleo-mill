@@ -97,6 +97,23 @@ def _accept_corpus_path(path: Path, raw_docs_dir: Path) -> Path | None:
     return resolve_under_root(path, raw_docs_dir)
 
 
+def _live_canonical(source: str, sha256: str, root: Path, review, max_bytes: int) -> bool:
+    """True when an out-of-batch source on disk still backs this content."""
+    from grain.readers.review import file_review_for
+
+    try:
+        path = _accept_corpus_path(Path(source), root)
+        if path is None or str(path) != source:
+            return False
+        decision = file_review_for(review, source, raw_docs_dir=root)
+        if decision is not None and decision.skip_index:
+            return False
+        digest, _, size = file_fingerprint(path)
+    except OSError:
+        return False
+    return digest == sha256 and (max_bytes <= 0 or size <= max_bytes)
+
+
 def corpus_files(
     raw_docs_dir: Path,
     paths: Sequence[str | Path] | None = None,
@@ -156,6 +173,7 @@ class CorpusCoverage:
     skipped: list[Path] = field(default_factory=list)
     # Ingested files whose latest update failed, so an older revision is live.
     stale: list[Path] = field(default_factory=list)
+    stale_errors: dict[Path, str] = field(default_factory=dict)
 
 
 def corpus_coverage(
@@ -181,7 +199,7 @@ def corpus_coverage(
     failed: set[Path] = set()
     duplicates: set[Path] = set()
     skipped: set[Path] = set()
-    stale: set[Path] = set()
+    stale: dict[Path, str] = {}
     known: set[Path] = set()
     for entry in store.list_manifest():
         path = Path(entry.source).resolve()
@@ -189,7 +207,7 @@ def corpus_coverage(
         if entry.status in {MANIFEST_STATUS_OK, MANIFEST_STATUS_DUPLICATE} and (
             is_transient_error(entry.error)
         ):
-            stale.add(path)
+            stale[path] = str(entry.error)
         if entry.status == MANIFEST_STATUS_OK:
             ok.add(path)
         elif entry.status == MANIFEST_STATUS_FAILED:
@@ -205,6 +223,7 @@ def corpus_coverage(
         ok = set(known)
 
     covered = ok | duplicates
+    stale_paths = sorted(corpus_set & stale.keys())
     return CorpusCoverage(
         corpus=corpus,
         ingested=sorted(corpus_set & covered),
@@ -213,7 +232,8 @@ def corpus_coverage(
         failed=sorted(corpus_set & failed),
         duplicates=sorted(corpus_set & duplicates),
         skipped=sorted(corpus_set & skipped),
-        stale=sorted(corpus_set & stale),
+        stale=stale_paths,
+        stale_errors={path: stale[path] for path in stale_paths},
     )
 
 
@@ -250,7 +270,12 @@ def format_coverage(coverage: CorpusCoverage) -> str:
             f"{len(stale)} failed to update and kept the previous revision "
             "(the next full ingest retries):"
         )
-        lines.extend(f"- {_display_path(path)}" for path in stale[:12])
+        reasons = getattr(coverage, "stale_errors", {})
+        for path in stale[:12]:
+            reason = " ".join(str(reasons.get(path) or "").split())
+            if len(reason) > 160:
+                reason = reason[:157] + "..."
+            lines.append(f"- {_display_path(path)}" + (f": {reason}" if reason else ""))
     if coverage.duplicates:
         lines.append(f"{len(coverage.duplicates)} exact duplicates of another indexed file.")
     if coverage.ingested:
@@ -951,21 +976,20 @@ class Ingestor:
             return self.store.source_savepoint(source)
         return nullcontext()
 
-    def _dedupe_preserved(self, source: str) -> None:
+    def _rows_for_sha256(self, sha256: str) -> list[FileManifest]:
+        lookup = getattr(self.store, "manifests_for_sha256", None)
+        if callable(lookup):
+            return lookup(sha256)
+        return [row for row in self.store.list_manifest() if row.sha256 == sha256]
+
+    def _dedupe_preserved(
+        self, source: str, is_live: Callable[[str, str], bool]
+    ) -> None:
         """Demote a kept revision when another source now indexes its content."""
         entry = self.store.get_manifest(source)
         if entry is None or entry.status != MANIFEST_STATUS_OK:
             return
-        lookup = getattr(self.store, "manifests_for_sha256", None)
-        rows = (
-            lookup(entry.sha256)
-            if callable(lookup)
-            else [
-                row
-                for row in self.store.list_manifest()
-                if row.sha256 == entry.sha256
-            ]
-        )
+        rows = self._rows_for_sha256(entry.sha256)
         others = sorted(
             (
                 row
@@ -976,9 +1000,11 @@ class Ingestor:
             ),
             key=lambda row: (is_transient_error(row.error), row.source),
         )
-        if not others:
+        canonical = next(
+            (row.source for row in others if is_live(row.source, entry.sha256)), ""
+        )
+        if not canonical:
             return
-        canonical = others[0].source
         self._clear_source_content(entry.source)
         self.store.upsert_manifest(
             replace(
@@ -1087,6 +1113,12 @@ class Ingestor:
 
         files: list[Path] = []
         seen: set[str] = set()
+        # A copy removed or moved by this batch cannot be promoted in place.
+        gone = {
+            op.source_key
+            for op in plan.ops
+            if op.kind in {CHANGE_REMOVE, CHANGE_RENAME}
+        }
 
         def add_path(source_key: str) -> None:
             host = source_key_to_path(source_key, self.store._roots)
@@ -1096,22 +1128,24 @@ class Ingestor:
             seen.add(key)
             files.append(host)
 
+        def add_promoted(op) -> None:
+            for promo in op.promote:
+                if promo not in gone:
+                    add_path(promo)
+
         for op in plan.ops:
             if op.kind == CHANGE_RENAME:
                 add_path(op.new_key)
-                for promo in op.promote:
-                    add_path(promo)
+                add_promoted(op)
                 continue
             if op.kind == CHANGE_REMOVE:
                 host = source_key_to_path(op.source_key, self.store._roots)
                 if host.exists():
                     raise ChangeError("targeted deletion is not confirmed")
-                for promo in op.promote:
-                    add_path(promo)
+                add_promoted(op)
                 continue
             add_path(op.source_key)
-            for promo in op.promote:
-                add_path(promo)
+            add_promoted(op)
         return files
 
     def _follow_renames(self, review) -> None:
@@ -1121,24 +1155,30 @@ class Ingestor:
         until the session commits.
         """
         from grain.changes import CHANGE_RENAME
+        from grain.readers.review import merge_renamed_review, with_skip_index
         from grain.store.corpus import source_key_review_label
 
         for op in self.plan.ops:
+            if op.inherit_skip:
+                target = source_key_review_label(op.source_key)
+                review.files[target] = with_skip_index(review.files.get(target))
+                continue
             if op.kind != CHANGE_RENAME:
                 continue
             entry = review.files.pop(source_key_review_label(op.source_key), None)
             if entry is None:
                 continue
             target = source_key_review_label(op.new_key)
-            current = review.files.get(target)
-            if current is None or (entry.skip_index and not current.skip_index):
-                review.files[target] = entry
+            review.files[target] = merge_renamed_review(entry, review.files.get(target))
 
     def _apply_plan(self, plan) -> list[Path]:
         from grain.changes import CHANGE_REMOVE, CHANGE_RENAME
         from grain.store.corpus import source_key_to_path
 
         for op in plan.ops:
+            if op.inherit_skip:
+                self.store.inherit_skip_index(op.source_key)
+                continue
             if op.kind == CHANGE_RENAME:
                 old_host = source_key_to_path(op.source_key, self.store._roots)
                 new_host = source_key_to_path(op.new_key, self.store._roots)
@@ -1175,7 +1215,14 @@ class Ingestor:
             )
         else:
             self._require_matching_stamp()
+        # Hashes whose canonical copy this batch may drop.
+        touched: set[str] = set()
         if self.plan is not None:
+            for op in self.plan.ops:
+                for key in (op.source_key, op.new_key):
+                    entry = self.store.get_manifest(key) if key else None
+                    if entry is not None and entry.status == MANIFEST_STATUS_OK:
+                        touched.add(entry.sha256)
             files = self._apply_plan(self.plan)
             self.paths = [str(path) for path in files]
         if self.paths or self.plan is not None:
@@ -1184,6 +1231,8 @@ class Ingestor:
                 entry = self.store.get_manifest(str(path))
                 if entry is not None:
                     manifest[str(path)] = entry
+                    if entry.status == MANIFEST_STATUS_OK and not rebuild:
+                        touched.add(entry.sha256)
         else:
             manifest = {entry.source: entry for entry in self.store.list_manifest()}
             # Use the complete, successful scan. A missing canonical cannot
@@ -1217,10 +1266,70 @@ class Ingestor:
                 on_status=on_status,
                 on_progress=on_progress,
             )
+            processed = {str(path) for path in files}
+            orphans = self._orphaned_duplicates(touched, processed)
+            if orphans:
+                promoted = [Path(entry.source) for entry in orphans]
+                if self.reader is read_document:
+                    self._prepare_pdf_readers(promoted, review)
+                # Keep a targeted run targeted without widening the caller's paths.
+                targeted, self.paths = self.paths, [
+                    *self.paths,
+                    *(str(path) for path in promoted),
+                ]
+                try:
+                    written += self._run_files(
+                        promoted,
+                        manifest={entry.source: entry for entry in orphans},
+                        review=review,
+                        on_status=on_status,
+                        on_progress=on_progress,
+                    )
+                finally:
+                    self.paths = targeted
+                processed.update(str(path) for path in promoted)
+            self._repoint_duplicates(touched, processed)
         finally:
             unload_readers()
         self.store.write_stamp(self._stamp)
         return written
+
+    def _orphaned_duplicates(
+        self, hashes: set[str], processed: set[str]
+    ) -> list[FileManifest]:
+        """Duplicates outside this batch that no longer have an `ok` copy."""
+        root = self.settings.raw_docs_dir.resolve()
+        orphans: list[FileManifest] = []
+        for sha256 in sorted(hashes - {""}):
+            rows = self._rows_for_sha256(sha256)
+            if any(row.status == MANIFEST_STATUS_OK for row in rows):
+                continue
+            for row in sorted(rows, key=lambda row: row.source):
+                if row.status != MANIFEST_STATUS_DUPLICATE or row.source in processed:
+                    continue
+                try:
+                    path = _accept_corpus_path(Path(row.source), root)
+                except OSError:
+                    continue
+                if path is not None and str(path) == row.source:
+                    orphans.append(row)
+        return orphans
+
+    def _repoint_duplicates(self, hashes: set[str], processed: set[str]) -> None:
+        """Point leftover duplicates at an `ok` copy of the same hash."""
+        for sha256 in sorted(hashes - {""}):
+            rows = self._rows_for_sha256(sha256)
+            live = {row.source for row in rows if row.status == MANIFEST_STATUS_OK}
+            if not live:
+                continue
+            canonical = min(live)
+            for row in rows:
+                if (
+                    row.status == MANIFEST_STATUS_DUPLICATE
+                    and row.source not in processed
+                    and row.duplicate_of not in live
+                ):
+                    self.store.upsert_manifest(replace(row, duplicate_of=canonical))
 
     def _run_files(
         self,
@@ -1266,17 +1375,7 @@ class Ingestor:
             else:
                 sources = outside_batch.pop(sha256, [])
             for source in sources:
-                try:
-                    path = _accept_corpus_path(Path(source), root)
-                    if path is None or str(path) != source:
-                        continue
-                    decision = file_review_for(review, source, raw_docs_dir=root)
-                    if decision is not None and decision.skip_index:
-                        continue
-                    digest, _, size = file_fingerprint(path)
-                except OSError:
-                    continue
-                if digest == sha256 and (max_bytes <= 0 or size <= max_bytes):
+                if _live_canonical(source, sha256, root, review, max_bytes):
                     canonicals[sha256] = source
                     return source
             return None
@@ -1372,7 +1471,9 @@ class Ingestor:
             self._active_sha256 = sha256
             self._active_cache_key = ""
             if prefer_matches and not rebuild:
-                sidecar_file, sidecar = read_active_sidecar(self.settings, source)
+                sidecar_file, sidecar = read_active_sidecar(
+                    self.settings, source, page_prefers=page_prefers
+                )
                 if sidecar and str(sidecar.get("sha256") or "") not in {"", sha256}:
                     sidecar = {}
                 if (
@@ -1622,8 +1723,15 @@ class Ingestor:
             if callable(setter) and self._active_cache_key:
                 setter(source, self._active_cache_key)
             canonicals[sha256] = source
+        in_batch = {str(path) for path in files}
+
+        def is_live(other: str, digest: str) -> bool:
+            return other in in_batch or _live_canonical(
+                other, digest, root, review, max_bytes
+            )
+
         for source in preserved:
-            self._dedupe_preserved(source)
+            self._dedupe_preserved(source, is_live)
         if total_files:
             notify(
                 on_status,

@@ -27,6 +27,7 @@ from grain.store.corpus import (
     path_to_source_key,
     resolve_corpus_id,
     root_identity,
+    source_key_review_label,
     source_key_to_path,
 )
 from grain.store.manifest import (
@@ -57,6 +58,8 @@ class ChangeOp:
     kind: str
     source_key: str
     new_key: str = ""
+    # Add `skip_index` to this file's review (add ops only).
+    inherit_skip: bool = False
 
 
 @dataclass(frozen=True)
@@ -78,6 +81,7 @@ class PlannedChange:
     parse_cache_key: str = ""
     duplicate_of: str = ""
     promote: tuple[str, ...] = ()
+    inherit_skip: bool = False
 
 
 @dataclass(frozen=True)
@@ -126,11 +130,14 @@ def _as_batch(batch: ChangeBatch) -> ChangeBatch:
             raise ChangeError("change op is invalid")
         if kind == CHANGE_RENAME and not new_key:
             raise ChangeError("rename target is missing")
+        if raw.inherit_skip and kind != CHANGE_ADD:
+            raise ChangeError("change op is invalid")
         ops.append(
             ChangeOp(
                 kind=kind,
                 source_key=str(raw.source_key or ""),
                 new_key=new_key,
+                inherit_skip=bool(raw.inherit_skip),
             )
         )
     return ChangeBatch(corpus_id=corpus_id, root_id=root_id, ops=tuple(ops))
@@ -376,6 +383,7 @@ def _plan_op(
         parse_cache_key=parse_cache_key,
         duplicate_of=duplicate_of,
         promote=promote,
+        inherit_skip=op.inherit_skip,
     )
 
 
@@ -618,6 +626,62 @@ def batch_from_paths(
     return ChangeBatch(corpus_id=store.corpus_id, root_id=DEFAULT_ROOT_ID, ops=tuple(ops))
 
 
+def _by_suffix(keys: list[str], depth: int) -> dict[tuple[str, ...], list[str]]:
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for key in keys:
+        parts = tuple(parse_source_key(key)[1].split("/"))
+        if len(parts) >= depth:
+            groups.setdefault(parts[-depth:], []).append(key)
+    return groups
+
+
+def _match_moves(
+    olds: list[str], news: list[str], review
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Pair moved copies of one hash and return `(renames, adds to hide)`."""
+    if len(olds) == 1 and len(news) == 1:
+        return [(olds[0], news[0])], []
+    olds, news = sorted(olds), sorted(news)
+
+    def entry(key: str):
+        return review.files.get(source_key_review_label(key))
+
+    pairs: list[tuple[str, str]] = []
+    taken: set[str] = set()
+    depth = 1
+    while True:
+        # Uniqueness is judged on the whole group, so an earlier pairing
+        # cannot make an unrelated leftover look like a match.
+        old_groups, new_groups = _by_suffix(olds, depth), _by_suffix(news, depth)
+        if not old_groups or not new_groups:
+            break
+        for suffix, group in old_groups.items():
+            match = new_groups.get(suffix, [])
+            if len(group) == 1 and len(match) == 1 and not taken & {group[0], match[0]}:
+                pairs.append((group[0], match[0]))
+                taken.update(pairs[-1])
+        depth += 1
+    olds = [key for key in olds if key not in taken]
+    news = [key for key in news if key not in taken]
+    if olds and len(olds) == len(news) and all(entry(k) == entry(olds[0]) for k in olds):
+        return pairs + list(zip(olds, news)), []
+    # Which copy went where is unknown, so every candidate stays hidden.
+    hidden = any(entry(key) is not None and entry(key).skip_index for key in olds)
+    return pairs, news if hidden else []
+
+
+def _has_canonical(store: CorpusStore, key: str, sha256: str) -> bool:
+    """True when a duplicate row points at an `ok` row with the same hash."""
+    row = store.document_row(key)
+    target = str(row.get("duplicate_of") or "") if row is not None else ""
+    canonical = store.document_row(target) if target else None
+    return (
+        canonical is not None
+        and canonical["status"] == MANIFEST_STATUS_OK
+        and canonical["sha256"] == sha256
+    )
+
+
 def batch_from_reconciliation(
     settings: Settings,
     store: CorpusStore,
@@ -647,18 +711,23 @@ def batch_from_reconciliation(
             add_by_hash.setdefault(digest, []).append(key)
     renamed_from: set[str] = set()
     renamed_to: set[str] = set()
+    inherit_skip: set[str] = set()
     for digest, olds in remove_by_hash.items():
         news = add_by_hash.get(digest) or []
-        if len(olds) == 1 and len(news) == 1:
-            ops.append(ChangeOp(CHANGE_RENAME, olds[0], news[0]))
-            renamed_from.add(olds[0])
-            renamed_to.add(news[0])
+        if not news:
+            continue
+        pairs, hide = _match_moves(olds, news, review)
+        inherit_skip.update(hide)
+        for old, new in pairs:
+            ops.append(ChangeOp(CHANGE_RENAME, old, new))
+            renamed_from.add(old)
+            renamed_to.add(new)
     for key in plan.prune:
         if key not in renamed_from:
             ops.append(ChangeOp(CHANGE_REMOVE, key))
     for key in plan.missing_documents:
         if key not in renamed_to:
-            ops.append(ChangeOp(CHANGE_ADD, key))
+            ops.append(ChangeOp(CHANGE_ADD, key, inherit_skip=key in inherit_skip))
     scanned = set(plan.scanned)
     max_bytes = int(settings.ingest_max_file_bytes or 0)
     known = {op.source_key for op in ops} | {op.new_key for op in ops if op.new_key}
@@ -700,7 +769,8 @@ def batch_from_reconciliation(
             and status in {MANIFEST_STATUS_OK, MANIFEST_STATUS_DUPLICATE}
             and (not want_prefer or str(entry.reader or "") == want_prefer)
         ):
-            continue
+            if status == MANIFEST_STATUS_OK or _has_canonical(store, key, sha256):
+                continue
         elif unchanged and status == MANIFEST_STATUS_FAILED:
             continue
         ops.append(ChangeOp(CHANGE_EDIT, key))

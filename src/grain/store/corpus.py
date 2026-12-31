@@ -980,6 +980,10 @@ def open_corpus_store(
                 )
     except WriterBusyError as exc:
         raise CorpusError("corpus writer is busy") from exc
+    except OutdatedSchemaError as exc:
+        raise CorpusError(
+            "corpus schema is outdated; run `aleo-mill ingest` to upgrade it"
+        ) from exc
     except (SchemaError, sqlite3.Error) as exc:
         raise CorpusError("corpus schema version is unsupported") from exc
     try:
@@ -2666,37 +2670,39 @@ class CorpusStore:
         self._bump_revision()
         return len(rewritten)
 
-    def _rekey_reviews(self, old_key: str, new_key: str) -> None:
-        """Move review rows with a renamed source.
+    def _replace_review(self, key: str, entry) -> None:
+        from grain.readers.review import write_file_review_rows
 
-        A review already at `new_key` wins, unless only the moved review
-        carries `skip_index`, so a conflict never exposes a hidden file.
-        `Ingestor._follow_renames` mirrors this rule.
-        """
-        probe = "SELECT 1 FROM {} WHERE source_key = ? LIMIT 1"
-        skips = (
-            "SELECT 1 FROM reader_review_tags "
-            "WHERE source_key = ? AND page = 0 AND tag = 'skip_index' LIMIT 1"
-        )
-        if self._exists(probe.format("reader_reviews"), (old_key,)):
-            keep_new = self._exists(probe.format("reader_reviews"), (new_key,)) and not (
-                self._exists(skips, (old_key,)) and not self._exists(skips, (new_key,))
-            )
-            if not keep_new:
-                # Deleting a review cascades to its tags; insert parents first.
-                self._write("DELETE FROM reader_reviews WHERE source_key = ?", (new_key,))
-                self._write(
-                    "INSERT INTO reader_reviews (source_key, page, prefer, notes) "
-                    "SELECT ?, page, prefer, notes FROM reader_reviews WHERE source_key = ?",
-                    (new_key, old_key),
-                )
-                self._write(
-                    "INSERT INTO reader_review_tags (source_key, page, tag) "
-                    "SELECT ?, page, tag FROM reader_review_tags WHERE source_key = ?",
-                    (new_key, old_key),
-                )
+        # Deleting a review cascades to its tags.
+        self._write("DELETE FROM reader_reviews WHERE source_key = ?", (key,))
+        write_file_review_rows(self._con, key, entry)
+
+    def inherit_skip_index(self, source: str) -> None:
+        """Add `skip_index` to a source's review inside an ingest session."""
+        from grain.readers.review import load_file_review_rows, with_skip_index
+
+        if self._staging is None:
+            raise CorpusError("inherited review requires an ingest session")
+        self._ensure_writable()
+        key = self._key_for(source)
+        entry = load_file_review_rows(self._con, key)
+        if entry is not None and entry.skip_index:
+            return
+        self._replace_review(key, with_skip_index(entry))
+        self._bump_revision()
+
+    def _rekey_reviews(self, old_key: str, new_key: str) -> None:
+        """Move review rows with a renamed source, merging any at `new_key`."""
+        from grain.readers.review import load_file_review_rows, merge_renamed_review
+
+        moved = load_file_review_rows(self._con, old_key)
+        if moved is not None:
+            current = load_file_review_rows(self._con, new_key)
+            self._replace_review(new_key, merge_renamed_review(moved, current))
             self._write("DELETE FROM reader_reviews WHERE source_key = ?", (old_key,))
-        if self._exists(probe.format("reader_suggestions"), (old_key,)):
+        if self._exists(
+            "SELECT 1 FROM reader_suggestions WHERE source_key = ? LIMIT 1", (old_key,)
+        ):
             self._write(
                 "DELETE FROM reader_suggestions WHERE source_key = ?", (new_key,)
             )

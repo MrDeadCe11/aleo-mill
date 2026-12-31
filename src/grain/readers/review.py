@@ -104,6 +104,35 @@ class FileReview:
         )
 
 
+def merge_renamed_review(moved: FileReview, current: FileReview | None) -> FileReview:
+    """Combine a renamed file's review with one already at its new path.
+
+    Each decision already at the new path wins, except that a moved
+    `skip_index` is never dropped, so a conflict cannot expose a hidden file.
+    """
+    if current is None:
+        return moved
+    keep_current = current.file_decision.is_set and (
+        current.skip_index or not moved.skip_index
+    )
+    base = current if keep_current else moved
+    return FileReview(
+        prefer=base.prefer,
+        tags=base.tags,
+        notes=base.notes,
+        pages={**moved.pages, **current.pages},
+    )
+
+
+def with_skip_index(entry: FileReview | None) -> FileReview:
+    """Return `entry` with `skip_index` added and every other field kept."""
+    entry = entry or FileReview()
+    tags = entry.tags if entry.skip_index else tuple(sorted((*entry.tags, "skip_index")))
+    return FileReview(
+        prefer=entry.prefer, tags=tags, notes=entry.notes, pages=dict(entry.pages)
+    )
+
+
 @dataclass
 class ReaderReview:
     """All curated human reader overrides keyed by portable source key."""
@@ -326,41 +355,54 @@ def _tags_for(con, source_key: str, page: int) -> tuple[str, ...]:
     return tuple(str(row[0]) for row in rows)
 
 
+def _group_review_rows(con, rows) -> dict[str, FileReview]:
+    grouped: dict[str, FileReview] = {}
+    for source_key, page, prefer, notes in rows:
+        label = source_key_review_label(str(source_key))
+        entry = grouped.setdefault(label, FileReview())
+        tags = _tags_for(con, str(source_key), int(page))
+        decision = ReviewDecision(
+            prefer=str(prefer or "").strip().lower(),
+            tags=tags,
+            notes=str(notes or "").strip(),
+        )
+        if int(page) == 0:
+            grouped[label] = FileReview(
+                prefer=decision.prefer,
+                tags=decision.tags,
+                notes=decision.notes,
+                pages=dict(entry.pages),
+            )
+        elif decision.is_set:
+            pages = dict(entry.pages)
+            pages[int(page)] = decision
+            grouped[label] = FileReview(
+                prefer=entry.prefer,
+                tags=entry.tags,
+                notes=entry.notes,
+                pages=pages,
+            )
+    return {key: entry for key, entry in grouped.items() if not entry.is_empty}
+
+
+def load_file_review_rows(con, source_key: str) -> FileReview | None:
+    """Read one source's review on a caller-owned connection."""
+    rows = con.execute(
+        "SELECT source_key, page, prefer, notes FROM reader_reviews "
+        "WHERE source_key = ? ORDER BY page",
+        (source_key,),
+    ).fetchall()
+    return next(iter(_group_review_rows(con, rows).values()), None)
+
+
 def load_review_state(settings: Settings) -> ReaderReview:
     if bound_corpus_id(settings) is None:
         return ReaderReview()
-    files: dict[str, FileReview] = {}
     with open_corpus_state(settings) as con:
         rows = con.execute(
             "SELECT source_key, page, prefer, notes FROM reader_reviews ORDER BY source_key, page"
         ).fetchall()
-        grouped: dict[str, FileReview] = {}
-        for source_key, page, prefer, notes in rows:
-            label = source_key_review_label(str(source_key))
-            entry = grouped.setdefault(label, FileReview())
-            tags = _tags_for(con, str(source_key), int(page))
-            decision = ReviewDecision(
-                prefer=str(prefer or "").strip().lower(),
-                tags=tags,
-                notes=str(notes or "").strip(),
-            )
-            if int(page) == 0:
-                grouped[label] = FileReview(
-                    prefer=decision.prefer,
-                    tags=decision.tags,
-                    notes=decision.notes,
-                    pages=dict(entry.pages),
-                )
-            elif decision.is_set:
-                pages = dict(entry.pages)
-                pages[int(page)] = decision
-                grouped[label] = FileReview(
-                    prefer=entry.prefer,
-                    tags=entry.tags,
-                    notes=entry.notes,
-                    pages=pages,
-                )
-        files = {key: entry for key, entry in grouped.items() if not entry.is_empty}
+        files = _group_review_rows(con, rows)
     return ReaderReview(files=files)
 
 
@@ -401,6 +443,19 @@ def _write_review_row(con, source_key: str, page: int, decision: ReviewDecision)
         )
 
 
+def write_file_review_rows(con, source_key: str, entry: FileReview) -> None:
+    """Write one source's review on a caller-owned connection."""
+    if entry.file_decision.is_set:
+        _write_review_row(con, source_key, 0, entry.file_decision)
+    elif entry.pages:
+        _write_review_row(con, source_key, 0, ReviewDecision())
+    for page, decision in entry.pages.items():
+        if decision.is_set:
+            if not entry.file_decision.is_set:
+                _write_review_row(con, source_key, 0, ReviewDecision())
+            _write_review_row(con, source_key, int(page), decision)
+
+
 def save_review_state(settings: Settings, review: ReaderReview) -> Path:
     """Replace corpus review rows from `ReaderReview`."""
     with open_corpus_state(settings, write=True) as con:
@@ -409,16 +464,7 @@ def save_review_state(settings: Settings, review: ReaderReview) -> Path:
             con.execute("DELETE FROM reader_review_tags")
             con.execute("DELETE FROM reader_reviews")
             for key, entry in review.files.items():
-                source_key = review_source_key(key, settings)
-                if entry.file_decision.is_set:
-                    _write_review_row(con, source_key, 0, entry.file_decision)
-                elif entry.pages:
-                    _write_review_row(con, source_key, 0, ReviewDecision())
-                for page, decision in entry.pages.items():
-                    if decision.is_set:
-                        if not entry.file_decision.is_set:
-                            _write_review_row(con, source_key, 0, ReviewDecision())
-                        _write_review_row(con, source_key, int(page), decision)
+                write_file_review_rows(con, review_source_key(key, settings), entry)
             con.execute("COMMIT")
         except Exception:
             con.execute("ROLLBACK")

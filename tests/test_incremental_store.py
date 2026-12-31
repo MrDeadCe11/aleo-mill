@@ -653,9 +653,13 @@ class IncrementalStoreTests(unittest.TestCase):
                 self.assertEqual(mill.store.ids_for_source("default:moved.txt"), [])
                 kept = mill.store.get_manifest("default:shifted.txt")
                 self.assertEqual((kept.status, kept.review_tags), ("ok", "ok"))
+            merged = replace(
+                expected["hidden.txt"],
+                pages={**expected["hidden.txt"].pages, **expected["moved.txt"].pages},
+            )
             self.assertEqual(
                 load_review(settings).files,
-                {"moved.txt": expected["hidden.txt"], "shifted.txt": expected["kept.txt"]},
+                {"moved.txt": merged, "shifted.txt": expected["kept.txt"]},
             )
             suggestions = load_suggestions(settings)
             self.assertEqual(
@@ -1055,6 +1059,292 @@ class IncrementalStoreTests(unittest.TestCase):
             store.close()
 
 
+class MoveAndDuplicateTests(unittest.TestCase):
+    BODY = "Lockout alpha procedure. OSHA 1910.147."
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.settings = replace(_settings(Path(tmp.name)), readers=("pypdf",))
+        self.root = self.settings.raw_docs_dir
+        self.root.mkdir()
+        self.mill = Mill(self.settings)
+        self.mill._embeddings = _FakeEmbeddings()
+
+    def _write(self, *names: str, body: str = BODY) -> None:
+        for name in names:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body, encoding="utf-8")
+
+    def _move(self, old: str, new: str) -> None:
+        (self.root / new).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / old).replace(self.root / new)
+
+    def _review(self, name: str, page: int | None = None, **fields) -> None:
+        from grain.readers.review import load_review, set_page_review
+
+        review = load_review(self.settings)
+        if page is None:
+            set_file_review(review, self.root / name, raw_docs_dir=self.root, **fields)
+        else:
+            set_page_review(
+                review, self.root / name, page, raw_docs_dir=self.root, **fields
+            )
+        save_review(review, self.settings)
+
+    def _reviews(self) -> dict:
+        from grain.readers.review import load_review
+
+        return load_review(self.settings).files
+
+    def _entry(self, name: str):
+        entry = self.mill.store.get_manifest(f"default:{name}")
+        assert entry is not None
+        return entry
+
+    def _pending(self):
+        recon = plan_reconciliation(self.settings, store=self.mill.store)
+        return batch_from_reconciliation(self.settings, self.mill.store, recon).ops
+
+    def test_page_only_destination_review_keeps_file_review(self) -> None:
+        self._write("a.txt")
+        self.mill.ingest()
+        reader = self._entry("a.txt").reader
+        self._review("a.txt", prefer=reader, tags=["ok"], notes="checked")
+        self._review("a.txt", 2, tags=["bad_ocr"])
+        self._review("a.txt", 3, tags=["ok"])
+        self.mill.ingest()
+        self._move("a.txt", "b.txt")
+        self._review("b.txt", 3, tags=["layout_fail"])
+        self.mill.ingest()
+        merged = self._reviews()
+        self.assertEqual(list(merged), ["b.txt"])
+        entry = merged["b.txt"]
+        self.assertEqual(
+            (entry.prefer, entry.tags, entry.notes), (reader, ("ok",), "checked")
+        )
+        self.assertEqual(entry.pages[2].tags, ("bad_ocr",))
+        self.assertEqual(entry.pages[3].tags, ("layout_fail",))
+        self.assertEqual(self._entry("b.txt").review_tags, "ok")
+        self.assertEqual(self._pending(), ())
+
+    def test_folder_move_keeps_each_copy_review(self) -> None:
+        self._write("old/one.txt", "old/two.txt")
+        self._review("old/one.txt", tags=["skip_index"])
+        self._review("old/two.txt", tags=["ok"])
+        self.mill.ingest()
+        self._move("old", "new")
+        self.mill.ingest()
+        self.assertEqual(self._entry("new/one.txt").status, MANIFEST_STATUS_SKIPPED)
+        entry = self._entry("new/two.txt")
+        self.assertEqual((entry.status, entry.review_tags), ("ok", "ok"))
+        self.assertEqual(set(self._reviews()), {"new/one.txt", "new/two.txt"})
+
+    def test_nested_move_pairs_repeated_filenames(self) -> None:
+        self._write("old/a/manual.txt", "old/b/manual.txt")
+        self._review("old/b/manual.txt", tags=["skip_index"])
+        self.mill.ingest()
+        self._move("old", "new")
+        self.mill.ingest()
+        self.assertEqual(self._entry("new/a/manual.txt").status, "ok")
+        self.assertEqual(self._entry("new/b/manual.txt").status, MANIFEST_STATUS_SKIPPED)
+
+    def test_ambiguous_move_hides_every_candidate(self) -> None:
+        self._write("a.txt", "b.txt")
+        self._review("a.txt", tags=["skip_index"])
+        self.mill.ingest()
+        self._move("a.txt", "c.txt")
+        self._move("b.txt", "d.txt")
+        self._review("d.txt", tags=["ok"], notes="kept note")
+        self._review("d.txt", 2, tags=["bad_ocr"])
+        self.mill.ingest()
+        for name in ("c.txt", "d.txt"):
+            self.assertEqual(self._entry(name).status, MANIFEST_STATUS_SKIPPED)
+        self.assertEqual(self.mill.store.count(), 0)
+        reviews = self._reviews()
+        self.assertTrue(reviews["a.txt"].skip_index)
+        self.assertEqual(reviews["c.txt"].tags, ("skip_index",))
+        self.assertEqual(reviews["d.txt"].tags, ("ok", "skip_index"))
+        self.assertEqual(reviews["d.txt"].notes, "kept note")
+        self.assertEqual(reviews["d.txt"].pages[2].tags, ("bad_ocr",))
+        self.assertEqual(self._pending(), ())
+
+    def test_ambiguous_move_without_reviews_indexes_one_copy(self) -> None:
+        self._write("a.txt", "b.txt", "x.txt")
+        self.mill.ingest()
+        (self.root / "x.txt").unlink()
+        # Uneven counts first, then even counts with identical (empty) reviews.
+        for moves in ((("a", "c"),), (("c", "d"), ("b", "e"))):
+            for old, new in moves:
+                self._move(f"{old}.txt", f"{new}.txt")
+            self.mill.ingest()
+            statuses = sorted(row["status"] for row in self.mill.store.list_document_index())
+            self.assertEqual(statuses, ["duplicate", "ok"])
+            self.assertEqual(self.mill.store.count(), 1)
+            self.assertEqual(self._reviews(), {})
+
+    def test_inherit_skip_is_limited_to_add_ops(self) -> None:
+        self._write("a.txt")
+        self.mill.ingest()
+        for kind, new_key in (
+            ("edit", ""),
+            (CHANGE_REMOVE, ""),
+            (CHANGE_RENAME, "default:b.txt"),
+        ):
+            with self.subTest(kind=kind), self.assertRaises(ChangeError):
+                self.mill.ingest_changes(
+                    ChangeBatch(
+                        corpus_id=self.mill.store.corpus_id,
+                        root_id="default",
+                        ops=(ChangeOp(kind, "default:a.txt", new_key, inherit_skip=True),),
+                    )
+                )
+
+    def test_skipping_canonical_promotes_duplicate(self) -> None:
+        self._write("a.txt", "z.txt")
+        self.mill.ingest()
+        self._review("a.txt", tags=["skip_index"])
+        self.mill.ingest()
+        self.assertEqual(self._entry("a.txt").status, MANIFEST_STATUS_SKIPPED)
+        self.assertEqual(self._entry("z.txt").status, "ok")
+        self.assertEqual(self.mill.store.count(), 1)
+        self.assertEqual(self._pending(), ())
+
+    def test_skipping_renamed_canonical_promotes_duplicate(self) -> None:
+        self._write("a.txt", "z.txt")
+        self.mill.ingest()
+        self._move("a.txt", "b.txt")
+        self._review("b.txt", tags=["skip_index"])
+        self.mill.ingest()
+        self.assertEqual(self._entry("b.txt").status, MANIFEST_STATUS_SKIPPED)
+        self.assertEqual(self._entry("z.txt").status, "ok")
+        self.assertEqual(self._pending(), ())
+
+    def test_failed_canonical_promotes_duplicate(self) -> None:
+        from grain.readers import read_mill_document
+        from grain.structure import active_sidecar_path
+
+        self._write("a.txt", "z.txt")
+        self.mill.ingest()
+        active_sidecar_path(self.settings, self.root / "a.txt").unlink()
+
+        def read(path, *args, **kwargs):
+            if Path(path).name == "a.txt":
+                raise ValueError("unreadable")
+            return read_mill_document(path, *args, **kwargs)
+
+        with patch("grain.ingest.read_mill_document", side_effect=read):
+            self.mill.ingest(paths=[self.root / "a.txt"])
+        self.assertEqual(self._entry("a.txt").status, MANIFEST_STATUS_FAILED)
+        self.assertEqual(self._entry("z.txt").status, "ok")
+
+    def test_promoted_duplicate_repoints_the_rest(self) -> None:
+        self._write("a.txt", "b.txt", "c.txt")
+        self.mill.ingest()
+        canonical = next(
+            name
+            for name in ("a.txt", "b.txt", "c.txt")
+            if self._entry(name).status == "ok"
+        )
+        rest = [name for name in ("a.txt", "b.txt", "c.txt") if name != canonical]
+        edited, leftover = rest
+        self._review(canonical, tags=["skip_index"])
+        self._review(edited, tags=["ok"])
+        self.mill.ingest()
+        promoted = self._entry(edited)
+        left = self._entry(leftover)
+        self.assertEqual(promoted.status, "ok")
+        self.assertEqual(
+            (left.status, left.duplicate_of), ("duplicate", promoted.source)
+        )
+        self.assertEqual(self._pending(), ())
+
+    def test_reused_targeted_ingestor_keeps_its_paths(self) -> None:
+        self._write("a.txt", "z.txt")
+        self.mill.ingest()
+        self._review("a.txt", tags=["skip_index"])
+        ingestor = Ingestor(
+            self.settings,
+            paths=[self.root / "a.txt"],
+            embeddings=_FakeEmbeddings(),
+            store=self.mill.store,
+        )
+        ingestor.run()
+        self.assertEqual([Path(path).name for path in ingestor.paths], ["a.txt"])
+        self.assertEqual(self._entry("z.txt").status, "ok")
+
+    def test_unavailable_reader_on_promoted_pdf_rolls_back(self) -> None:
+        from mill.models import ModelError
+        from tests.helpers import synthetic_pdf
+
+        synthetic_pdf(self.root / "a.pdf")
+        shutil.copyfile(self.root / "a.pdf", self.root / "z.pdf")
+        self.mill.ingest()
+        before = _snapshot(self.settings)
+        self._review("a.pdf", tags=["skip_index"])
+        self._review("z.pdf", prefer="mineru")
+        with self.assertRaises(ModelError):
+            self.mill.ingest(paths=[self.root / "a.pdf"])
+        after = _snapshot(self.settings)
+        for field in ("docs", "spans", "needles"):
+            self.assertEqual(after[field], before[field])
+
+    def _rewrite(self, name: str, **fields) -> None:
+        store = open_store_for_write(self.settings)
+        try:
+            with store.ingest_session(self.settings, rebuild=False):
+                entry = store.get_manifest(f"default:{name}")
+                if fields.get("status") == MANIFEST_STATUS_SKIPPED:
+                    store.delete_ids(store.ids_for_source(entry.source))
+                    store.delete_needles_for_source(entry.source)
+                store.upsert_manifest(replace(entry, **fields))
+        finally:
+            store.close()
+
+    def test_full_scan_repairs_existing_orphan(self) -> None:
+        self._write("a.txt", "z.txt")
+        self.mill.ingest()
+        self._review("a.txt", tags=["skip_index"])
+        self._rewrite(
+            "a.txt", status=MANIFEST_STATUS_SKIPPED, chunk_count=0, review_tags="skip_index"
+        )
+        self.assertEqual([op.source_key for op in self._pending()], ["default:z.txt"])
+        self.mill.ingest()
+        self.assertEqual(self._entry("z.txt").status, "ok")
+        self.assertEqual(self._pending(), ())
+
+    def test_full_scan_repoints_dangling_duplicate(self) -> None:
+        self._write("a.txt", "z.txt")
+        self.mill.ingest()
+        self._rewrite("z.txt", duplicate_of="default:gone.txt")
+        self.assertEqual([op.source_key for op in self._pending()], ["default:z.txt"])
+        self.mill.ingest()
+        entry = self._entry("z.txt")
+        self.assertEqual(
+            (entry.status, entry.duplicate_of), ("duplicate", self._entry("a.txt").source)
+        )
+        self.assertEqual(self._pending(), ())
+
+    def test_rename_with_page_preference_reuses_cache(self) -> None:
+        from tests.helpers import synthetic_pdf
+
+        synthetic_pdf(self.root / "a.pdf")
+        self._review("a.pdf", 1, prefer="pypdf")
+        self.mill.ingest()
+        self.assertEqual(self._entry("a.pdf").status, "ok")
+        self._move("a.pdf", "b.pdf")
+        with (
+            patch("grain.ingest.read_mill_document", side_effect=AssertionError("reread")),
+            patch(
+                "grain.compare.document_from_bakeoff_shadows",
+                side_effect=AssertionError("reread"),
+            ),
+        ):
+            self.assertEqual(self.mill.ingest(), 0)
+        self.assertEqual(self._entry("b.pdf").status, "ok")
+
+
 class IngestFailureTests(unittest.TestCase):
     OLD = "Lockout alpha procedure. OSHA 1910.147."
     NEW = "Revised bearing torque procedure. OSHA 1910.146."
@@ -1128,7 +1418,9 @@ class IngestFailureTests(unittest.TestCase):
                 self.assertEqual(self._entry("doc.txt"), replace(entry, error=error))
                 coverage = corpus_coverage_for(self.settings, store=self.mill.store)
                 self.assertEqual(coverage.stale, [(self.root / "doc.txt").resolve()])
-                self.assertIn("kept the previous revision", format_coverage(coverage))
+                report = format_coverage(coverage)
+                self.assertIn("kept the previous revision", report)
+                self.assertIn(f"doc.txt: {error}", report)
                 for field in ("docs", "spans", "needles", "count"):
                     self.assertEqual(after[field], before[field])
                 self.assertEqual(self._cache(), cache)
@@ -1236,6 +1528,35 @@ class IngestFailureTests(unittest.TestCase):
                 self.mill.ingest()
                 other.unlink()
                 self.mill.ingest()
+
+    def test_stale_reason_is_one_short_line(self) -> None:
+        path = self._write("doc.txt", self.OLD).resolve()
+        self.mill.ingest()
+        coverage = replace(
+            corpus_coverage_for(self.settings, store=self.mill.store),
+            stale=[path],
+            stale_errors={path: "upsert: first\nsecond " + "x" * 400},
+        )
+        line = next(
+            line for line in format_coverage(coverage).splitlines() if "upsert:" in line
+        )
+        self.assertIn("doc.txt: upsert: first second", line)
+        self.assertTrue(line.endswith("..."))
+        self.assertLess(len(line), len(str(path)) + 200)
+
+    def test_kept_revision_ignores_deleted_outside_copy(self) -> None:
+        other = self._write("a.txt", "Unrelated gasket inspection note.")
+        kept = self._write("m.txt", self.OLD)
+        self.mill.ingest()
+        other.write_text(self.OLD, encoding="utf-8")
+        kept.write_text(self.NEW, encoding="utf-8")
+        self.mill.ingest(paths=[other])
+        other.unlink()
+        with self._fail_only("m.txt"):
+            self.mill.ingest(paths=[kept])
+        entry = self._entry("m.txt")
+        self.assertEqual((entry.status, entry.duplicate_of), ("ok", ""))
+        self.assertTrue(self.mill.store.ids_for_source("default:m.txt"))
 
     def test_size_cap_failure_is_retried_when_cap_allows(self) -> None:
         body = "This oversized isolation note exceeds the ingest cap."

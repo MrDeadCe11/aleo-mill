@@ -365,11 +365,18 @@ def _lookup_cache_file(
     return None
 
 
-def active_sidecar_path(settings: Settings, source: str | Path) -> Path:
+def active_sidecar_path(
+    settings: Settings,
+    source: str | Path,
+    *,
+    page_prefers: dict[int, str] | None = None,
+) -> Path:
+    """Locate the parse cache; `page_prefers=None` reads committed reviews."""
     root = _bound_parse_dir(settings)
     path = Path(source)
     sha256 = _file_sha256(path) if path.is_file() else None
-    page_prefers = _source_page_prefers(settings, source)
+    if page_prefers is None:
+        page_prefers = _source_page_prefers(settings, source)
     cache_key, stored_reader = _document_cache_hint(settings, source, sha256)
     found = _lookup_cache_file(
         root,
@@ -523,10 +530,13 @@ def read_active_sidecar_payload(settings: Settings, source: str | Path) -> dict[
 
 
 def read_active_sidecar(
-    settings: Settings, source: str | Path
+    settings: Settings,
+    source: str | Path,
+    *,
+    page_prefers: dict[int, str] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Return `(cache path, payload)` for the current parse cache, or a miss."""
-    path = active_sidecar_path(settings, source)
+    path = active_sidecar_path(settings, source, page_prefers=page_prefers)
     if not path.is_file():
         return path, {}
     return path, load_cache_payload(path)
