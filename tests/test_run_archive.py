@@ -466,5 +466,248 @@ class ArchiveTests(_Base):
         self.assertEqual(self.live(), ["a"])
 
 
+class ExportClearTests(_Base):
+    DAYS = ("2026-11-01", "2026-11-02", "2026-11-03")
+
+    def setUp(self):
+        super().setUp()
+        self.out = self.tmp / "export.zip"
+        self.auto = replace(self.settings, run_archive_clear_after_export=True)
+
+    def seed(self):
+        for index, day in enumerate(self.DAYS):
+            self.add(f"d{index}a", day, question="café")
+            self.add(f"d{index}b", day)
+        self.add("live", NOW)
+        self.run_archive()
+
+    def tombstones(self):
+        return self.sql(
+            "SELECT day_utc, operator, reason, export_sha256 FROM run_tombstones ORDER BY id"
+        )
+
+    def files(self):
+        return sorted(p.name for p in (self.root / "runs").rglob("*.jsonl.gz"))
+
+    def leftovers(self):
+        return list(self.tmp.glob(".runs-export-*"))
+
+    def test_setting_defaults_off_and_is_strict(self):
+        key = "RUN_ARCHIVE_CLEAR_AFTER_EXPORT"
+        self.assertFalse(load_file_settings_from_map({}).run_archive_clear_after_export)
+        self.assertTrue(load_file_settings_from_map({key: "true"}).run_archive_clear_after_export)
+        with self.assertRaises(ValueError):
+            load_file_settings_from_map({key: "maybe"})
+
+    def test_every_record_survives_archive_and_export(self):
+        for index, day in enumerate((*self.DAYS, "2026-12-30")):
+            self.add(f"r{index}", day, question=f"question {index} ✓")
+        before = list(iter_runs(self.settings))
+        self.run_archive()
+        report = runs.export_runs(self.settings, self.out)
+        self.assertEqual(report.rows, 4)
+        self.assertEqual(report.sha256, hashlib.sha256(self.out.read_bytes()).hexdigest())
+        self.assertEqual(self.out.stat().st_mode & 0o777, 0o600)
+        manifest = audit.verify_export(self.out)
+        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual([d["source"] for d in manifest["days"]], ["archive"] * 3 + ["live"])
+        self.assertEqual(list(audit._bundle_rows(self.out)), before)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_default_export_clears_nothing(self):
+        self.seed()
+        self.assertIsNone(runs.export_runs(self.settings, self.out).cleared)
+        self.assertEqual(self.archived(), list(self.DAYS))
+        self.assertEqual(self.tombstones(), [])
+
+    def test_range_is_inclusive_and_partial_export_clears_only_its_days(self):
+        self.seed()
+        report = runs.export_runs(self.auto, self.out, since=self.DAYS[1], until=self.DAYS[1])
+        self.assertEqual(report.days, [self.DAYS[1]])
+        self.assertEqual([r["id"] for r in audit._bundle_rows(self.out)], ["d1a", "d1b"])
+        self.assertEqual(report.cleared.days, [self.DAYS[1]])
+        self.assertEqual(self.archived(), [self.DAYS[0], self.DAYS[2]])
+        self.assertEqual(self.files(), ["20261101.jsonl.gz", "20261103.jsonl.gz"])
+        stones = self.tombstones()
+        self.assertEqual([s[2] for s in stones],
+                         ["[intent] cleared after export", "[completed] cleared after export"])
+        self.assertTrue(all(s[0] == self.DAYS[1] and s[1] and s[3] == report.sha256 for s in stones))
+
+    def test_auto_clear_never_touches_live_or_newly_archived_days(self):
+        self.seed()
+        self.add("later", "2026-11-20")
+
+        def hook(step):
+            if step == "export-published":
+                archive_runs(replace(self.settings, run_retention_days=5))
+
+        with _at(NOW), patch("mill.runs._checkpoint", side_effect=hook):
+            report = runs.export_runs(self.auto, self.out)
+        self.assertEqual(report.cleared.days, list(self.DAYS))
+        self.assertEqual(self.archived(), ["2026-11-20"])
+        self.assertEqual(self.live(), ["live"])
+
+    def test_auto_clear_keeps_changed_days(self):
+        self.seed()
+
+        def hook(step):
+            if step == "export-published":
+                self.sql(f"UPDATE run_archives SET sha256 = '{'0' * 64}' WHERE day_utc = '{OLD}'")
+
+        with patch("mill.runs._checkpoint", side_effect=hook):
+            report = runs.export_runs(self.auto, self.out)
+        self.assertEqual(report.cleared.kept, [OLD])
+        self.assertEqual(self.archived(), [OLD])
+        self.assertTrue(self.archive.exists())
+
+    def _assert_nothing_cleared(self):
+        self.assertEqual(self.archived(), list(self.DAYS))
+        self.assertEqual(self.tombstones(), [])
+        self.assertEqual(self.leftovers(), [])
+
+    def test_failed_exports_clear_nothing(self):
+        self.seed()
+        full = OSError(errno.ENOSPC, "No space left on device")
+        for target, error in (
+            ("mill.runs._day_lines", full),
+            ("mill.runs.os.fsync", full),
+            ("mill.runs.verify_export", RunArchiveError("bad")),
+            ("mill.runs._publish_export", full),
+        ):
+            with self.subTest(target=target), patch(target, side_effect=error):
+                with self.assertRaises(RunArchiveError):
+                    runs.export_runs(self.auto, self.out)
+                self.assertFalse(self.out.exists())
+                self._assert_nothing_cleared()
+
+        def tamper(step):
+            if step == "export-published":
+                self.out.write_bytes(b"damaged")
+
+        with patch("mill.runs._checkpoint", side_effect=tamper):
+            with self.assertRaises(RunArchiveError):
+                runs.export_runs(self.auto, self.out)
+        self.assertFalse(self.out.exists())
+        self._assert_nothing_cleared()
+        self.archive.write_bytes(gzip.compress(b'{"schema_version":1}\n'))
+        with self.assertRaisesRegex(RunArchiveError, "verification"):
+            runs.export_runs(self.auto, self.out)
+        self.assertFalse(self.out.exists())
+        self._assert_nothing_cleared()
+
+    def test_export_rejects_bad_targets_and_ranges(self):
+        with self.assertRaisesRegex(RunArchiveError, "no runs"):
+            runs.export_runs(self.settings, self.out)
+        self.assertFalse(self.db.exists())
+        self.seed()
+        self.out.write_bytes(b"keep")
+        for out, kwargs in (
+            (self.out, {}),
+            (self.root / "x.zip", {}),
+            (self.tmp / "missing" / "x.zip", {}),
+            (self.tmp / "x", {}),
+            (self.tmp / "x.zip", {"since": "2026-13-01"}),
+            (self.tmp / "x.zip", {"since": "20261101"}),
+            (self.tmp / "x.zip", {"since": "2026-11-02", "until": "2026-11-01"}),
+            (self.tmp / "x.zip", {"until": "2020-01-01"}),
+        ):
+            with self.subTest(out=out.name, kwargs=kwargs):
+                with self.assertRaises(RunArchiveError):
+                    runs.export_runs(self.settings, out, **kwargs)
+        self.assertEqual(self.out.read_bytes(), b"keep")
+        self.assertFalse((self.tmp / "x.zip").exists())
+        self.assertEqual(self.leftovers(), [])
+
+    def test_export_without_hard_links(self):
+        self.seed()
+        with patch("mill.runs.os.link", side_effect=OSError(errno.EPERM, "no links")):
+            self.assertEqual(runs.export_runs(self.settings, self.out).rows, 7)
+        self.assertEqual(self.out.stat().st_mode & 0o777, 0o600)
+
+    def test_appends_continue_during_export(self):
+        self.seed()
+        done = []
+
+        def hook(step):
+            if step == "export-day" and not done:
+                writer = threading.Thread(
+                    target=lambda: done.append(append_run(_record("during"), settings=self.settings))
+                )
+                writer.start()
+                writer.join(10)
+                self.assertEqual(len(done), 1)
+
+        with _at(NOW), patch("mill.runs._checkpoint", side_effect=hook):
+            report = runs.export_runs(self.auto, self.out)
+        self.assertEqual(report.rows, 7)
+        self.assertEqual(self.live(), ["during", "live"])
+
+    def test_explicit_clear_through_and_tombstones_persist(self):
+        self.seed()
+        report = runs.clear_run_archive(self.settings, through=self.DAYS[1])
+        self.assertEqual((report.days, report.rows), (list(self.DAYS[:2]), 4))
+        self.assertEqual(self.ids(), ["d2a", "d2b", "live"])
+        first = self.tombstones()
+        self.assertEqual(len(first), 4)
+        self.assertTrue(all(s[3] == "" for s in first))
+        runs.clear_run_archive(self.settings)
+        self.assertEqual(self.tombstones()[:4], first)
+        self.assertEqual(len(self.tombstones()), 6)
+        self.assertEqual(self.files(), [])
+        self.assertEqual(self.live(), ["live"])
+        self.assertEqual(runs.clear_run_archive(self.settings).days, [])
+        with _at(OLD), self.assertRaisesRegex(RunArchiveError, "clock"):
+            append_run(_record("late"), settings=self.settings)
+
+    def test_crash_at_each_clear_step_recovers(self):
+        steps = ("clear-selected", "clear-intending", "clear-intended",
+                 "clear-unlinked", "clear-completing", "clear-completed")
+        for index, step in enumerate(steps, 1):
+            with self.subTest(step=step):
+                day = f"2026-10-{index:02d}"
+                self.add(step, day)
+                self.run_archive()
+                with _crash_at(step), self.assertRaises(_Crash):
+                    runs.clear_run_archive(self.settings)
+                committed = index > 2
+                self.assertEqual(self.ids(), [] if committed else [step])
+                retry = runs.clear_run_archive(self.settings)
+                self.assertEqual(retry.recovered, [day] if 2 < index < 6 else [])
+                self.assertEqual(self.ids(), [])
+                self.assertEqual(self.files(), [])
+                self.assertEqual(
+                    [s[2] for s in self.tombstones() if s[0] == day],
+                    ["[intent] explicit clear", "[completed] explicit clear"],
+                )
+
+    def test_export_and_archive_finish_interrupted_clears(self):
+        self.seed()
+        for day, recover in (
+            (self.DAYS[0], lambda: runs.export_runs(self.settings, self.out)),
+            (self.DAYS[1], self.run_archive),
+        ):
+            with _crash_at("clear-intended"), self.assertRaises(_Crash):
+                runs.clear_run_archive(self.settings, through=day)
+            recover()
+            self.assertEqual(self.tombstones()[-1][2], "[completed] explicit clear")
+        self.assertEqual(self.files(), ["20261103.jsonl.gz"])
+
+    def test_gui_clear_requires_confirmation(self):
+        from app.gui import confirm_clear_run_archive
+
+        ask = MagicMock(return_value=False)
+        self.assertEqual(confirm_clear_run_archive(self.settings, ask), {})
+        ask.assert_not_called()
+        self.seed()
+        self.assertIsNone(confirm_clear_run_archive(self.settings, ask))
+        self.assertIn("6 archived runs over 3 days", ask.call_args.args[1])
+        ask.return_value = True
+        days = confirm_clear_run_archive(self.settings, ask)
+        self.add("extra", "2026-11-04")
+        self.run_archive()
+        runs.clear_run_archive(self.settings, expected=days)
+        self.assertEqual(self.archived(), ["2026-11-04"])
+
+
 if __name__ == "__main__":
     unittest.main()

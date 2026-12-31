@@ -6,7 +6,9 @@ Older UTC days move to verified `.jsonl.gz` files under `runs/archive/`.
 
 from __future__ import annotations
 
+import errno
 import fcntl
+import getpass
 import gzip
 import hashlib
 import json
@@ -17,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
@@ -28,14 +31,21 @@ from uuid import uuid4
 
 from mill.audit import (
     AUDIT_DB_NAME,
+    EXPORT_KIND,
+    EXPORT_MANIFEST,
+    EXPORT_SCHEMA_VERSION,
     RUN_SCHEMA_VERSION,
     RunArchiveError,
+    _archive_lines,
     archive_digest,
     archive_path,
     archive_rel_path,
     check_run_version,
+    export_member,
+    is_export_name,
     iter_stored_runs,
     storage_reason,
+    verify_export,
 )
 from mill.config import CONFIG_SPECS, DEFAULT_RUN_RETENTION_DAYS, ROOT, Settings
 from mill.stamp import index_stamp_for, stamp_for
@@ -45,14 +55,20 @@ RUNS_DIR = ROOT / "data" / "runs"
 __all__ = [
     "RUNS_DIR",
     "ArchiveReport",
+    "ClearReport",
+    "ExportReport",
     "RunArchiveError",
     "append_run",
     "archive_runs",
+    "archived_days",
     "audit_db_path",
     "citations_from_contexts",
+    "clear_run_archive",
+    "export_runs",
     "index_stamp_for",
     "iter_runs",
     "new_run_id",
+    "parse_day",
     "redact_error",
     "run_logging_enabled",
     "stamp_for",
@@ -243,7 +259,7 @@ def append_run(record: dict[str, Any], *, settings: Settings) -> Path | None:
             # day that was archived while this append waited.
             now = _now()
             day = now.date().isoformat()
-            latest = store.latest_archived_day(con)
+            latest = _latest_closed_day(con)
             if latest is not None and day <= latest:
                 raise RunArchiveError("system clock is behind the latest run archive")
             store.insert_run(
@@ -396,6 +412,8 @@ def _archive_day(con, corpus_root: Path, day: str) -> int:
     from grain.store import sqlite as store
 
     target = archive_path(corpus_root, day)
+    if con.execute("SELECT 1 FROM run_tombstones WHERE day_utc = ?", (day,)).fetchone():
+        raise RunArchiveError(f"runs for {day} were already cleared")
     if day in store.list_run_archives(con):
         raise RunArchiveError(f"runs for {day} exist both live and archived")
     if target.exists():
@@ -439,6 +457,7 @@ def _archive(con, corpus_root: Path, cutoff: str, limit: int | None = None) -> A
     report = ArchiveReport()
     with _archive_lock(corpus_root) as root:
         _sweep_temps(root)
+        _finish_clears(con, corpus_root)
         for day in store.run_days_before(con, cutoff)[:limit]:
             try:
                 report.rows += _archive_day(con, corpus_root, day)
@@ -492,3 +511,376 @@ def archive_runs(settings: Settings) -> ArchiveReport:
         ) from exc
     except (OSError, store.sqlite3.Error) as exc:
         raise RunArchiveError("storage error while archiving runs") from exc
+
+
+# --- export and clearing ----------------------------------------------------
+
+_INTENT = "[intent] "
+_COMPLETED = "[completed] "
+_NO_HARDLINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK}
+
+
+@dataclass
+class ClearReport:
+    days: list[str] = field(default_factory=list)
+    rows: int = 0
+    recovered: list[str] = field(default_factory=list)
+    kept: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ExportReport:
+    path: Path
+    days: list[str]
+    rows: int
+    sha256: str
+    cleared: ClearReport | None = None
+
+
+def parse_day(value: str | None) -> str | None:
+    """Validate a `YYYY-MM-DD` UTC day."""
+    if value is None:
+        return None
+    try:
+        archive_rel_path(value)
+    except RunArchiveError as exc:
+        raise RunArchiveError(f"expected a UTC date as YYYY-MM-DD, got {value!r}") from exc
+    return value
+
+
+def _exists(db_path: Path) -> bool:
+    return db_path.exists() or db_path.is_symlink()
+
+
+@contextmanager
+def _storage_errors(action: str) -> Iterator[None]:
+    from grain.store import sqlite as store
+    from grain.store.lifecycle import is_disk_full
+
+    try:
+        yield
+    except store.SchemaError as exc:
+        raise RunArchiveError(
+            f"cannot open audit database: {storage_reason(store, exc)}"
+        ) from exc
+    except (OSError, store.sqlite3.Error) as exc:
+        full = is_disk_full(exc) or "disk is full" in str(exc)
+        raise RunArchiveError(f"{'disk exhausted' if full else 'storage error'} while {action}") from exc
+
+
+def _latest_closed_day(con) -> str | None:
+    """Newest day that is archived or cleared. Appends must come after it."""
+    from grain.store.sqlite import latest_archived_day
+
+    cleared = con.execute("SELECT MAX(day_utc) FROM run_tombstones").fetchone()[0]
+    days = [day for day in (latest_archived_day(con), cleared) if day is not None]
+    return max(days) if days else None
+
+
+def _operator() -> str:
+    try:
+        return getpass.getuser()
+    except Exception:  # noqa: BLE001 — no login name available
+        return "unknown"
+
+
+def _tombstone(con, day: str, reason: str, operator: str, export_sha256: str) -> None:
+    con.execute(
+        "INSERT INTO run_tombstones (day_utc, cleared_utc, operator, reason, export_sha256) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (day, _stamp(_now()), operator, reason, export_sha256),
+    )
+
+
+def _pending_clears(con) -> list[tuple[str, str, str, str]]:
+    rows = con.execute(
+        "SELECT day_utc, reason, operator, export_sha256 FROM run_tombstones "
+        "WHERE id IN (SELECT MAX(id) FROM run_tombstones GROUP BY day_utc) ORDER BY day_utc"
+    ).fetchall()
+    return [tuple(row) for row in rows if row[1].startswith(_INTENT)]
+
+
+def _finish_clears(con, corpus_root: Path) -> list[str]:
+    """Remove files for recorded intents, then record completion. Idempotent."""
+    from grain.store import sqlite as store
+
+    pending = _pending_clears(con)
+    if not pending:
+        return []
+    archives = store.list_run_archives(con)
+    for day, *_ in pending:
+        if day in archives:
+            raise RunArchiveError(f"runs for {day} are both archived and being cleared")
+        target = archive_path(corpus_root, day)
+        target.unlink(missing_ok=True)
+        _checkpoint("clear-unlinked")
+        if target.parent.is_dir():
+            _fsync(target.parent)
+    with store.audit_transaction(con):
+        for day, reason, operator, sha in pending:
+            _tombstone(con, day, _COMPLETED + reason[len(_INTENT):], operator, sha)
+        _checkpoint("clear-completing")
+    return [row[0] for row in pending]
+
+
+def _recover_clears(con, corpus_root: Path) -> list[str]:
+    if not _pending_clears(con):
+        return []
+    with _archive_lock(corpus_root):
+        return _finish_clears(con, corpus_root)
+
+
+def archived_days(settings: Settings, through: str | None = None) -> dict[str, tuple[int, str]]:
+    """Archived days up to and including `through`, as `(row_count, sha256)`."""
+    through = parse_day(through)
+    db_path = audit_db_path(settings)
+    if not _exists(db_path):
+        return {}
+    from grain.store import sqlite as store
+
+    with _storage_errors("reading run archives"):
+        with closing(store.open_audit_db_readonly(db_path)) as con:
+            archives = store.list_run_archives(con)
+    return {
+        day: (count, sha)
+        for day, (_rel, count, sha) in archives.items()
+        if through is None or day <= through
+    }
+
+
+def _clear(
+    con,
+    corpus_root: Path,
+    *,
+    reason: str,
+    through: str | None = None,
+    expected: dict[str, tuple[int, str]] | None = None,
+    export_sha256: str = "",
+) -> ClearReport:
+    """Clear archived days. With `expected`, only days that still match it."""
+    from grain.store import sqlite as store
+
+    report = ClearReport()
+    operator = _operator()
+    with _archive_lock(corpus_root):
+        report.recovered = _finish_clears(con, corpus_root)
+        archives = store.list_run_archives(con)
+        if expected is None:
+            chosen = [day for day in archives if through is None or day <= through]
+        else:
+            chosen = []
+            for day, digest in sorted(expected.items()):
+                entry = archives.get(day)
+                if entry is not None and entry[1:] == digest and (
+                    not export_sha256
+                    or archive_digest(archive_path(corpus_root, day, entry[0]), day) == digest
+                ):
+                    chosen.append(day)
+                else:
+                    report.kept.append(day)
+        for day in chosen:
+            archive_path(corpus_root, day, archives[day][0])
+        if not chosen:
+            return report
+        _checkpoint("clear-selected")
+        with store.audit_transaction(con):
+            for day in chosen:
+                _tombstone(con, day, _INTENT + reason, operator, export_sha256)
+                con.execute("DELETE FROM run_archives WHERE day_utc = ?", (day,))
+            _checkpoint("clear-intending")
+        _checkpoint("clear-intended")
+        _finish_clears(con, corpus_root)
+        _checkpoint("clear-completed")
+    report.days = chosen
+    report.rows = sum(archives[day][1] for day in chosen)
+    return report
+
+
+def clear_run_archive(
+    settings: Settings,
+    *,
+    through: str | None = None,
+    expected: dict[str, tuple[int, str]] | None = None,
+    reason: str = "explicit clear",
+) -> ClearReport:
+    """Delete archived days. Callers confirm with the operator first."""
+    through = parse_day(through)
+    db_path = audit_db_path(settings)
+    if not _exists(db_path):
+        return ClearReport()
+    with _storage_errors("clearing run archives"), _open(db_path) as con:
+        return _clear(con, db_path.parent, reason=reason, through=through, expected=expected)
+
+
+def _file_sha256(path: Path) -> str:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as raw:
+        return hashlib.file_digest(raw, "sha256").hexdigest()
+
+
+def _export_target(settings: Settings, out: Path) -> Path:
+    target = Path(out).expanduser().absolute()
+    if not is_export_name(target):
+        raise RunArchiveError("export path must end in .zip")
+    if target.exists() or target.is_symlink():
+        raise RunArchiveError("export path already exists")
+    if not target.parent.is_dir():
+        raise RunArchiveError("export directory does not exist")
+    target = target.parent.resolve() / target.name
+    if target.is_relative_to(Path(settings.lance_dir).resolve()):
+        raise RunArchiveError("export path must be outside LANCE_DIR")
+    return target
+
+
+def _member(name: str) -> zipfile.ZipInfo:
+    info = zipfile.ZipInfo(name)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.external_attr = 0o600 << 16
+    return info
+
+
+def _write_export(con, corpus_root: Path, raw, since: str | None, until: str | None) -> dict:
+    from grain.store import sqlite as store
+
+    total = hashlib.sha256()
+    entries = []
+    with zipfile.ZipFile(raw, "w") as bundle, store.audit_transaction(con, write=False):
+        archives = store.list_run_archives(con)
+        live = set(store.live_run_days(con))
+        for day in sorted(live | set(archives)):
+            if (since is not None and day < since) or (until is not None and day > until):
+                continue
+            member = export_member(day)
+            if day in archives:
+                rel_path, _count, _sha = archives[day]
+                source, lines = "archive", _archive_lines(archive_path(corpus_root, day, rel_path), day)
+            else:
+                source, lines = "live", _day_lines(con, day)
+            digest = hashlib.sha256()
+            count = 0
+            with bundle.open(_member(member), "w", force_zip64=True) as stream:
+                for line in lines:
+                    stream.write(line)
+                    digest.update(line)
+                    total.update(line)
+                    count += 1
+            sha = digest.hexdigest()
+            if source == "archive" and archives[day][1:] != (count, sha):
+                raise RunArchiveError(f"run archive for {day} failed verification")
+            entries.append(
+                {"day": day, "file": member, "source": source, "row_count": count, "sha256": sha}
+            )
+            _checkpoint("export-day")
+        if not entries:
+            raise RunArchiveError("no runs in the selected range")
+        manifest = {
+            "schema_version": EXPORT_SCHEMA_VERSION,
+            "kind": EXPORT_KIND,
+            "corpus_id": corpus_root.name,
+            "created_utc": _stamp(_now()),
+            "since": since,
+            "until": until,
+            "row_count": sum(entry["row_count"] for entry in entries),
+            "sha256": total.hexdigest(),
+            "days": entries,
+        }
+        bundle.writestr(_member(EXPORT_MANIFEST), json.dumps(manifest, indent=2) + "\n")
+    return manifest
+
+
+def _publish_export(temp: Path, target: Path) -> None:
+    """Move `temp` to `target` without replacing an existing file."""
+    try:
+        os.link(temp, target)
+        return
+    except FileExistsError as exc:
+        raise RunArchiveError("export path already exists") from exc
+    except OSError as exc:
+        if exc.errno not in _NO_HARDLINKS:
+            raise
+    # Removable media may lack hard links.
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError as exc:
+        raise RunArchiveError("export path already exists") from exc
+    try:
+        with os.fdopen(fd, "wb") as dst, temp.open("rb") as src:
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+
+
+def _check_export(path: Path, manifest: dict) -> None:
+    if verify_export(path) != manifest:
+        raise RunArchiveError("run export does not match the exported runs")
+
+
+def export_runs(
+    settings: Settings,
+    out: Path,
+    *,
+    since: str | None = None,
+    until: str | None = None,
+) -> ExportReport:
+    """Write and verify a bundle of whole UTC days, both bounds inclusive."""
+    since, until = parse_day(since), parse_day(until)
+    if since is not None and until is not None and since > until:
+        raise RunArchiveError("--until must not be before --since")
+    db_path = audit_db_path(settings)
+    target = _export_target(settings, out)
+    if not _exists(db_path):
+        raise RunArchiveError("no runs in the selected range")
+    root = db_path.parent
+    with _storage_errors("exporting runs"), _open(db_path) as con:
+        _recover_clears(con, root)
+        fd, name = tempfile.mkstemp(prefix=".runs-export-", suffix=".tmp", dir=target.parent)
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "w+b") as raw:
+                # Holding the archive lock keeps a concurrent clear out.
+                with _archive_lock(root):
+                    manifest = _write_export(con, root, raw, since, until)
+                raw.flush()
+                os.fsync(raw.fileno())
+            _checkpoint("export-written")
+            _check_export(temp, manifest)
+            sha = _file_sha256(temp)
+            _publish_export(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
+        try:
+            try:
+                _fsync(target.parent)
+            except OSError as exc:
+                if exc.errno not in {errno.EINVAL, errno.ENOTSUP}:
+                    raise
+            _checkpoint("export-published")
+            _check_export(target, manifest)
+            if _file_sha256(target) != sha:
+                raise RunArchiveError("run export changed after it was written")
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
+    report = ExportReport(
+        path=target,
+        days=[entry["day"] for entry in manifest["days"]],
+        rows=manifest["row_count"],
+        sha256=sha,
+    )
+    if getattr(settings, "run_archive_clear_after_export", False) is True:
+        expected = {
+            entry["day"]: (entry["row_count"], entry["sha256"])
+            for entry in manifest["days"]
+            if entry["source"] == "archive"
+        }
+        try:
+            with _storage_errors("clearing run archives"), _open(db_path) as con:
+                report.cleared = _clear(
+                    con, root, reason="cleared after export", expected=expected, export_sha256=sha
+                )
+        except RunArchiveError as exc:
+            raise RunArchiveError(f"export was written and verified, but clearing failed: {exc}") from exc
+    return report

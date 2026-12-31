@@ -12,9 +12,11 @@ import os
 import re
 import sys
 import unicodedata
+import zipfile
 import zlib
 from collections import Counter
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -217,6 +219,8 @@ def iter_stored_runs(
                     except UnsupportedRunVersionError:
                         raise
                     except RunArchiveError as exc:
+                        if _cleared_since(store, db_path, day):
+                            continue
                         if on_error is None:
                             raise
                         on_error(day, str(exc))
@@ -236,6 +240,20 @@ def iter_stored_runs(
         con.close()
 
 
+def _cleared_since(store, db_path: Path, day: str) -> bool:
+    """True when a clear removed this day after the reader's snapshot."""
+    try:
+        con = store.open_audit_db_readonly(db_path)
+        try:
+            return con.execute(
+                "SELECT 1 FROM run_tombstones WHERE day_utc = ? LIMIT 1", (day,)
+            ).fetchone() is not None
+        finally:
+            con.close()
+    except (store.SchemaError, store.sqlite3.Error, OSError):
+        return False
+
+
 def storage_reason(store, exc: Exception) -> str:
     if isinstance(exc, store.SchemaError) and "symlink" not in str(exc):
         return str(exc)
@@ -251,6 +269,152 @@ def _verified_rows(path: Path, day: str, count: int, sha: str) -> list[dict]:
     if len(lines) != count or digest.hexdigest() != sha:
         raise RunArchiveError(f"run archive for {day} failed verification")
     return [_archive_payload(line, day) for line in lines]
+
+
+# --- export bundles ---------------------------------------------------------
+
+EXPORT_SCHEMA_VERSION = 1
+EXPORT_KIND = "aleo-mill-runs-export"
+EXPORT_MANIFEST = "manifest.json"
+EXPORT_SUFFIX = ".zip"
+_ZIP_MAGIC = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+_MAX_MANIFEST_BYTES = 64 * 1024 * 1024
+
+
+def export_member(day: str) -> str:
+    archive_rel_path(day)
+    return f"days/{day.replace('-', '')}.jsonl"
+
+
+def is_export_name(path: Path) -> bool:
+    return path.suffix.lower() == EXPORT_SUFFIX
+
+
+def _is_bundle(path: Path) -> bool:
+    """Match by name too, so a damaged bundle never reads as plain JSONL."""
+    if is_export_name(path):
+        return True
+    try:
+        with path.open("rb") as file:
+            return file.read(4) in _ZIP_MAGIC
+    except OSError:
+        return False
+
+
+def _check_manifest(manifest: Any) -> None:
+    if not isinstance(manifest, dict) or manifest.get("kind") != EXPORT_KIND:
+        raise RunArchiveError("not a run export bundle")
+    version = manifest.get("schema_version")
+    if type(version) is not int or version != EXPORT_SCHEMA_VERSION:
+        raise UnsupportedRunVersionError(
+            f"unsupported export schema version; expected {EXPORT_SCHEMA_VERSION}"
+        )
+    bad = RunArchiveError("run export manifest is invalid")
+    days = manifest.get("days")
+    if (
+        not isinstance(days, list)
+        or not days
+        or type(manifest.get("row_count")) is not int
+        or manifest["row_count"] < 1
+    ):
+        raise bad
+    since, until = manifest.get("since"), manifest.get("until")
+    for bound in (since, until):
+        if bound is None:
+            continue
+        if not isinstance(bound, str):
+            raise bad
+        try:
+            archive_rel_path(bound)
+        except RunArchiveError as exc:
+            raise bad from exc
+    if since is not None and until is not None and since > until:
+        raise bad
+    previous = ""
+    for entry in days:
+        if not isinstance(entry, dict) or not isinstance(entry.get("day"), str):
+            raise bad
+        day = entry["day"]
+        if (
+            entry.get("file") != export_member(day)
+            or day <= previous
+            or type(entry.get("row_count")) is not int
+            or entry["row_count"] < 1
+            or entry.get("source") not in ("live", "archive")
+            or (since is not None and day < since)
+            or (until is not None and day > until)
+        ):
+            raise bad
+        previous = day
+
+
+@contextmanager
+def _open_bundle(path: Path):
+    """Open a bundle and yield `(manifest, day_lines)` after checking its layout."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as raw, zipfile.ZipFile(raw) as bundle:
+            info = bundle.getinfo(EXPORT_MANIFEST)
+            if info.file_size > _MAX_MANIFEST_BYTES:
+                raise RunArchiveError("run export manifest is invalid")
+            body = bytearray()
+            with bundle.open(info) as stream:
+                while chunk := stream.read(min(1 << 20, _MAX_MANIFEST_BYTES + 1 - len(body))):
+                    body += chunk
+                    if len(body) > _MAX_MANIFEST_BYTES:
+                        raise RunArchiveError("run export manifest is invalid")
+            manifest = json.loads(body.decode("utf-8"))
+            _check_manifest(manifest)
+            expected = [EXPORT_MANIFEST, *(entry["file"] for entry in manifest["days"])]
+            if sorted(bundle.namelist()) != sorted(expected):
+                raise RunArchiveError("run export contents do not match its manifest")
+
+            def day_lines(entry: dict, total=None) -> Iterator[bytes]:
+                digest = hashlib.sha256()
+                count = 0
+                with bundle.open(entry["file"]) as stream:
+                    for line in stream:
+                        digest.update(line)
+                        if total is not None:
+                            total.update(line)
+                        count += 1
+                        yield line
+                if count != entry["row_count"] or digest.hexdigest() != entry.get("sha256"):
+                    raise RunArchiveError(f"run export for {entry['day']} failed verification")
+
+            yield manifest, day_lines
+    except RunArchiveError:
+        raise
+    except (OSError, KeyError, ValueError, EOFError, RuntimeError,
+            zipfile.BadZipFile, zlib.error) as exc:
+        raise RunArchiveError("run export bundle is unreadable") from exc
+
+
+def _verify_bundle(manifest: dict, day_lines) -> None:
+    total = hashlib.sha256()
+    count = 0
+    for entry in manifest["days"]:
+        for line in day_lines(entry, total):
+            _archive_payload(line, entry["day"])
+            count += 1
+    if count != manifest["row_count"] or total.hexdigest() != manifest.get("sha256"):
+        raise RunArchiveError("run export failed verification")
+
+
+def verify_export(path: Path) -> dict:
+    """Return the manifest of a bundle whose contents match it."""
+    with _open_bundle(Path(path)) as (manifest, day_lines):
+        _verify_bundle(manifest, day_lines)
+    return manifest
+
+
+def _bundle_rows(path: Path) -> Iterator[dict]:
+    with _open_bundle(path) as (manifest, day_lines):
+        _verify_bundle(manifest, day_lines)
+        for entry in manifest["days"]:
+            lines = list(day_lines(entry))
+            for line in lines:
+                yield _archive_payload(line, entry["day"])
 
 
 def _audit_db_for(path: Path) -> Path | None:
@@ -280,6 +444,7 @@ def _valid_run(row: Any) -> dict:
 
 def _read_runs(paths: list[Path], issues: list[dict]) -> Iterator[dict]:
     files = set()
+    bundles = set()
     databases = set()
     for path in paths:
         database = _audit_db_for(path)
@@ -298,6 +463,8 @@ def _read_runs(paths: list[Path], issues: list[dict]) -> Iterator[dict]:
             })
         else:
             files.add(path.resolve())
+            if is_export_name(path):
+                bundles.add(path.resolve())
     for database in sorted(databases):
         # An archive named beside its database is already covered.
         covered = database.parent / "runs" / "archive"
@@ -317,6 +484,13 @@ def _read_runs(paths: list[Path], issues: list[dict]) -> Iterator[dict]:
             except ValueError as exc:
                 issues.append({"file": str(database), "line": number, "reason": str(exc)})
     for path in sorted(files):
+        if path in bundles or _is_bundle(path):
+            for row in _bundle_rows(path):
+                try:
+                    yield _valid_run(row)
+                except ValueError as exc:
+                    issues.append({"file": str(path), "reason": str(exc)})
+            continue
         if path.name.endswith(ARCHIVE_SUFFIX):
             for line in _archive_lines(path, path.name):
                 try:
@@ -540,7 +714,7 @@ def audit_pdf_titles(root: Path, expected: dict[str, str]) -> list[dict]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("paths", nargs="*", type=Path, help="audit.db, its corpus directory, or run JSONL files or directories")
+    parser.add_argument("paths", nargs="*", type=Path, help="audit.db, its corpus directory, an export bundle, or run JSONL files or directories")
     parser.add_argument("--run-id", action="append", default=[], help="Select a Mill run ID (repeatable)")
     parser.add_argument("--since", type=_utc, help="Inclusive ISO date/time (UTC when unspecified)")
     parser.add_argument("--until", type=_utc, help="Exclusive ISO date/time (UTC when unspecified)")

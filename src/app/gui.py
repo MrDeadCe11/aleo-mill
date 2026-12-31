@@ -345,6 +345,23 @@ def import_paths_into_corpus(raw_docs_dir: Path, sources: list[Path]) -> list[Pa
     return out
 
 
+def confirm_clear_run_archive(settings, ask) -> dict | None:
+    """Return the archived days the operator agreed to delete, or None."""
+    from mill.runs import archived_days
+
+    days = archived_days(settings)
+    if not days:
+        return {}
+    rows = sum(count for count, _sha in days.values())
+    ordered = sorted(days)
+    message = (
+        f"Permanently delete {rows} archived runs over {len(days)} days "
+        f"({ordered[0]} to {ordered[-1]})?\n\n"
+        "This cannot be undone. Live runs are kept."
+    )
+    return days if ask("Clear run archive", message) else None
+
+
 def main() -> None:
     apply_private_umask()
     root: tk.Tk
@@ -530,6 +547,8 @@ def main() -> None:
     save_btn.pack(side="left")
     reset_btn = ttk.Button(cfg_btns, text="Reset tuning defaults")
     reset_btn.pack(side="left", padx=(8, 0))
+    clear_runs_btn = ttk.Button(cfg_btns, text="Clear run archive…", state="disabled")
+    clear_runs_btn.pack(side="right")
     test_llm_btn = ttk.Button(cfg_btns, text="Test LLM endpoint")
     test_llm_btn.pack(side="left", padx=(8, 0))
 
@@ -722,6 +741,7 @@ def main() -> None:
         use_root_btn.configure(state=state)
         save_btn.configure(state=state)
         reset_btn.configure(state=state)
+        clear_runs_btn.configure(state=state)
 
     def populate_config_form(settings) -> None:
         for spec in CONFIG_SPECS:
@@ -999,6 +1019,53 @@ def main() -> None:
                     set_inspector("No viable passages cleared the threshold.")
 
             ui(_show)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def clear_runs() -> None:
+        nonlocal busy
+        from mill.runs import clear_run_archive
+
+        mill = mill_ref["mill"]
+        if busy or mill is None:
+            return
+        settings = mill.settings
+        try:
+            days = confirm_clear_run_archive(
+                settings,
+                lambda title, text: messagebox.askyesno(
+                    title, text, icon="warning", default="no", parent=root
+                ),
+            )
+        except Exception as exc:
+            status_var.set(f"Clear run archive failed: {exc}")
+            return
+        if days is None:
+            return
+        if not days:
+            status_var.set("No archived runs to clear.")
+            return
+        busy = True
+        set_controls(False)
+        start_progress("Clearing run archive…")
+
+        def _worker() -> None:
+            try:
+                report = clear_run_archive(settings, expected=days, reason="explicit clear (GUI)")
+                message = f"Cleared {report.rows} archived runs over {len(report.days)} days."
+                if report.kept:
+                    message += f" {len(report.kept)} days had changed and were skipped."
+            except Exception as exc:
+                message = f"Clear run archive failed: {exc}"
+
+            def _done() -> None:
+                nonlocal busy
+                busy = False
+                set_controls(True)
+                hide_progress_bar()
+                status_var.set(message)
+
+            ui(_done)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1345,6 +1412,7 @@ def main() -> None:
     use_root_btn.configure(command=use_as_corpus_root)
     save_btn.configure(command=save_and_reload)
     reset_btn.configure(command=reset_tuning_defaults)
+    clear_runs_btn.configure(command=clear_runs)
     test_llm_btn.configure(command=test_llm)
 
     if _HAS_DND:

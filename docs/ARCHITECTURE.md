@@ -61,7 +61,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `mill/runtime.py` | Long-lived `Mill` caching embeddings, reranker, store, needle policy |
 | `mill/evidence.py` | Per-query `EvidenceStore`, filtering |
 | `mill/pipeline.py` | `run_query()` → `QueryResult` + stamped `Run` |
-| `mill/runs.py` | Append-only runs in `corpora/<id>/audit.db`; verified daily archives under `runs/archive/` |
+| `mill/runs.py` | Append-only runs in `corpora/<id>/audit.db`; verified daily archives under `runs/archive/`, export and clearing |
 | `app/cli.py`, `app/gui.py`, `app/lifecycle.py` | CLI + Workbench GUI (config/packs, drop-folder import, query). Step 4: Readers panel (active / disabled / unavailable), compare/diff, review queue |
 
 ## Plugin seams
@@ -74,7 +74,7 @@ Same pattern across packs, needles, and readers: **protocol + `register_*` + con
 | OCR / HTR | Tesseract print in `grain/readers/builtin/` | Multi-hypothesis `alts`, boxes, quality, English form handwriting |
 | Normalizer / hygiene | `grain/hygiene.py` + `grain/packs/` | Script normalizers (polytonic Greek, …) via `register_language` / `register_context` |
 | Embeddings | `LocalEmbeddings` | Embedder interface; in index stamp |
-| Store | `SpanStore` → `CorpusStore`: LanceDB strictly for `spans` (vectors + FTS + scalar BTree, batched writes); stdlib SQLite WAL `state.db` (meta, roots, documents, needles, curation, active pointer), plus `registry.json`, keyed by relative `source_key`. Separate `audit.db` for runs with rolling `.jsonl.gz` archives | 4B run export, archive clearing and tombstones |
+| Store | `SpanStore` → `CorpusStore`: LanceDB strictly for `spans` (vectors + FTS + scalar BTree, batched writes); stdlib SQLite WAL `state.db` (meta, roots, documents, needles, curation, active pointer), plus `registry.json`, keyed by relative `source_key`. Separate `audit.db` for runs with rolling `.jsonl.gz` archives, verified export and tombstoned clearing | — |
 | Exact / needles | `grain/needles/` + HITL overrides in `state.db` | Domain extractors via `register_extractor` |
 | Rerank | `LocalReranker` | Reranker interface |
 | Retrieval backend | `embeddings` | Later `pageindex` |

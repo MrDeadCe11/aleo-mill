@@ -119,6 +119,7 @@ class Settings:
     lance_rebuild_headroom_bytes: int = DEFAULT_LANCE_REBUILD_HEADROOM_BYTES
     run_log: str = DEFAULT_RUN_LOG  # "full" or "off"
     run_retention_days: int = DEFAULT_RUN_RETENTION_DAYS  # 0 never archives
+    run_archive_clear_after_export: bool = False
 
     @property
     def store_dir(self) -> Path:
@@ -555,6 +556,9 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
           "Archive run logs after (days, 0 = never)", "int",
           str(DEFAULT_RUN_RETENTION_DAYS), gui_section="paths",
           validate_fn=lambda v: _validate_int(v, minimum=0)),
+    _spec("RUN_ARCHIVE_CLEAR_AFTER_EXPORT", "run_archive_clear_after_export", "paths",
+          "Delete archived run logs after a verified export", "bool", "false",
+          gui_section="paths", gui_widget="checkbox"),
     _spec("TOP_K", "top_k", "retrieval", "TOP_K (recall pool)", "int", str(DEFAULT_TOP_K),
           gui_section="query_scoring", reset_tuning=True,
           validate_fn=lambda v: _validate_int(v, minimum=1)),
@@ -757,6 +761,11 @@ def _parse_loaded(spec: ConfigSpec, raw: str | None) -> Any:
         return value
     if spec.attr == "run_log":
         return _validate_run_log(spec.default if raw is None else raw)
+    if spec.attr == "run_archive_clear_after_export":
+        try:
+            return _normalize_bool(spec.default if raw is None else raw) == "true"
+        except ValueError as exc:
+            raise ValueError(f"{spec.env_key}: {exc}") from exc
     if spec.attr == "run_retention_days":
         try:
             return int(_validate_int(spec.default if raw is None else raw, minimum=0))

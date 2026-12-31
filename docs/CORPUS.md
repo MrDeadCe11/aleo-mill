@@ -85,6 +85,17 @@ days to `corpora/<id>/runs/archive/YYYY-MM/YYYYMMDD.jsonl.gz`. `0` never
 archives. Archiving deletes nothing. Each logged query archives at most one
 eligible day; `uv run aleo-mill maintenance archive-runs` archives all of them.
 
+`uv run aleo-mill runs export --out runs.zip --since 2026-12-01 --until 2026-12-31`
+writes a verified bundle of whole UTC days. Both dates are inclusive, while
+`aleo-mill-audit --until` is exclusive. `aleo-mill-audit runs.zip` reads the
+bundle directly.
+
+`uv run aleo-mill runs clear-archive --yes [--through 2026-11-30]` permanently
+deletes archived days, as does **Clear run archive…** on the GUI Config tab.
+Live runs stay. `RUN_ARCHIVE_CLEAR_AFTER_EXPORT=true` (default `false`) deletes
+exported archived days right after the bundle verifies. An export does not mean
+anyone audited it. Each cleared day leaves a permanent record in `audit.db`.
+
 ```bash
 # One chat turn: use run_id from aleo-mill query --json; --run-id can repeat.
 # A failed query still writes an error run and returns that run_id in --json.

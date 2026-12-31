@@ -15,6 +15,8 @@
   aleo-mill maintenance check-perms [--fix]
   aleo-mill maintenance purge
   aleo-mill maintenance archive-runs
+  aleo-mill runs export --out PATH [--since DAY] [--until DAY]
+  aleo-mill runs clear-archive --yes [--through DAY]
   aleo-mill gui
 """
 
@@ -1293,6 +1295,66 @@ def maintenance_archive_runs() -> None:
         return
     typer.echo(f"days archived: {len(report.days)}")
     typer.echo(f"runs archived: {report.rows}")
+
+
+runs_app = typer.Typer(
+    add_completion=False,
+    no_args_is_help=True,
+    help="Export query run logs or clear archived ones.",
+)
+app.add_typer(runs_app, name="runs")
+
+
+@runs_app.command("export")
+def runs_export(
+    out: Path = typer.Option(..., "--out", help="Bundle file (.zip) to create."),
+    since: str | None = typer.Option(None, "--since", help="First UTC day, YYYY-MM-DD."),
+    until: str | None = typer.Option(None, "--until", help="Last UTC day, YYYY-MM-DD (inclusive)."),
+) -> None:
+    """Write live and archived runs to a verified bundle."""
+    from grain.store.corpus import CorpusError
+    from mill.runs import RunArchiveError, export_runs
+
+    settings = load_settings()
+    try:
+        report = export_runs(settings, out, since=since, until=until)
+    except (CorpusError, RunArchiveError, OSError) as exc:
+        _fail(f"runs export: {exc}")
+    typer.echo(f"exported {report.rows} runs over {len(report.days)} days -> {report.path}")
+    typer.echo(f"sha256: {report.sha256}")
+    if report.cleared is not None:
+        typer.echo(f"archived days cleared: {len(report.cleared.days)}")
+        if report.cleared.kept:
+            typer.echo(f"kept because they changed: {', '.join(report.cleared.kept)}")
+
+
+@runs_app.command("clear-archive")
+def runs_clear_archive(
+    yes: bool = typer.Option(False, "--yes", help="Confirm permanent deletion."),
+    through: str | None = typer.Option(
+        None, "--through", help="Last UTC day to clear, YYYY-MM-DD. Default: all."
+    ),
+) -> None:
+    """Permanently delete archived run logs. Live runs are kept."""
+    from grain.store.corpus import CorpusError
+    from mill.runs import RunArchiveError, archived_days, clear_run_archive
+
+    settings = load_settings()
+    try:
+        if not yes:
+            days = archived_days(settings, through)
+            rows = sum(count for count, _sha in days.values())
+            _fail(
+                f"runs clear-archive: this permanently deletes {rows} runs over "
+                f"{len(days)} archived days; re-run with --yes"
+            )
+        report = clear_run_archive(settings, through=through)
+    except (CorpusError, RunArchiveError, OSError) as exc:
+        _fail(f"runs clear-archive: {exc}")
+    if report.recovered:
+        typer.echo(f"interrupted clears finished: {len(report.recovered)}")
+    typer.echo(f"days cleared: {len(report.days)}")
+    typer.echo(f"runs cleared: {report.rows}")
 
 
 @app.command("gui")

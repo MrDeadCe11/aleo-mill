@@ -288,6 +288,169 @@ class RunAuditTests(unittest.TestCase):
         wrong.write_bytes(b"not a database" * 100)
         self.assertEqual(subprocess.run([*cmd, str(wrong)], capture_output=True).returncode, 1)
 
+    def test_export_bundle_is_audited_and_verified(self):
+        import zipfile
+        from dataclasses import replace
+
+        from mill.runs import clear_run_archive, export_runs
+        from tests.test_pipeline import _settings
+
+        db = self._stored()
+        settings = replace(_settings(self.path.parent), corpus_id=db.parent.name)
+        out = self.path.with_name("export.zip")
+        export_runs(settings, out)
+        clear_run_archive(settings)
+        self.assertEqual(audit_runs([db])["summary"]["runs"], 1)
+        report = audit_runs([out])
+        self.assertEqual(report["issues"], [])
+        self.assertEqual([f["run_id"] for f in report["findings"]], ["old", "new"])
+        done = subprocess.run(
+            [sys.executable, "-S", str(ROOT / "scripts/audit_runs.py"), str(out)],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertEqual(json.loads(done.stdout)["summary"]["runs"], 2)
+
+        with zipfile.ZipFile(out) as bundle:
+            members = {name: bundle.read(name) for name in bundle.namelist()}
+        manifest = json.loads(members["manifest.json"])
+        day = manifest["days"][0]["file"]
+        for label, changes in (
+            ("tampered", {day: members[day].replace(b"empty", b"ready")}),
+            ("extra", {"days/extra.jsonl": b""}),
+            ("version", {"manifest.json": json.dumps({**manifest, "schema_version": 2}).encode()}),
+            ("total", {"manifest.json": json.dumps({**manifest, "row_count": 9}).encode()}),
+        ):
+            with self.subTest(label=label):
+                bad = self.path.with_name(f"{label}.zip")
+                with zipfile.ZipFile(bad, "w") as bundle:
+                    for name, body in {**members, **changes}.items():
+                        bundle.writestr(name, body)
+                with self.assertRaises(ValueError):
+                    audit_runs([bad])
+
+    def _export(self):
+        from dataclasses import replace
+
+        from mill.runs import export_runs
+        from tests.test_pipeline import _settings
+
+        db = self._stored()
+        settings = replace(_settings(self.path.parent), corpus_id=db.parent.name)
+        out = self.path.with_name("export.zip")
+        export_runs(settings, out)
+        return out
+
+    def test_damaged_or_empty_bundle_fails_closed(self):
+        from mill.audit import RunArchiveError, main
+
+        body = self._export().read_bytes()
+        empty_zip = b"PK\x05\x06" + bytes(18)
+        for name, data in (
+            ("blank.zip", b""),
+            ("magic.zip", b"XXXX" + body[4:]),
+            ("UPPER.ZIP", b"XXXX" + body[4:]),
+            ("cut.zip", body[: len(body) // 2]),
+            ("empty.zip", empty_zip),
+            ("empty.bin", empty_zip),
+            ("spanned.bin", b"PK\x07\x08junk"),
+        ):
+            with self.subTest(name=name):
+                bad = self.path.with_name(name)
+                bad.write_bytes(data)
+                with self.assertRaises(RunArchiveError):
+                    audit_runs([bad])
+        link = self.path.with_name("link.zip")
+        target = self.path.with_name("target.bin")
+        target.write_bytes(b"")
+        link.symlink_to(target)
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as stop:
+            main([str(link)])
+        self.assertEqual(stop.exception.code, 1)
+
+    def test_bundle_manifest_rejects_empty_days_and_bad_ranges(self):
+        import hashlib
+        import zipfile
+
+        from mill.audit import RunArchiveError, verify_export
+
+        with zipfile.ZipFile(self._export()) as bundle:
+            members = {name: bundle.read(name) for name in bundle.namelist()}
+        manifest = json.loads(members.pop("manifest.json"))
+        nothing = hashlib.sha256(b"").hexdigest()
+        first, second = manifest["days"]
+        hollow = {**second, "row_count": 0, "sha256": nothing}
+        only_first = {first["file"]: members[first["file"]]}
+        cases = (
+            ({"days": [], "row_count": 0, "sha256": nothing}, {}),
+            ({"days": [first, hollow], "row_count": 1,
+              "sha256": first["sha256"]}, {**only_first, second["file"]: b""}),
+            ({"since": ""}, members),
+            ({"until": "9999"}, members),
+            ({"since": 20261101}, members),
+            ({"since": "2027-01-01", "until": "2026-01-01"}, members),
+        )
+
+        def write(changes, files):
+            path = self.path.with_name("case.zip")
+            with zipfile.ZipFile(path, "w") as bundle:
+                bundle.writestr("manifest.json", json.dumps({**manifest, **changes}))
+                for name, data in files.items():
+                    bundle.writestr(name, data)
+            return path
+
+        good = {"since": first["day"], "until": second["day"]}
+        self.assertEqual(verify_export(write(good, members))["row_count"], 2)
+        for changes, files in cases:
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(RunArchiveError, "manifest is invalid"):
+                    verify_export(write(changes, files))
+
+        path = write({}, members)
+        size = len(json.dumps(manifest))
+        with patch("mill.audit._MAX_MANIFEST_BYTES", size):
+            verify_export(path)
+        real = zipfile.ZipFile.getinfo
+
+        def understated(bundle, name):
+            info = real(bundle, name)
+            if name == "manifest.json" and not getattr(bundle, "lied", False):
+                bundle.lied = True
+                return SimpleNamespace(file_size=1, filename=name)
+            return info
+
+        real_open = zipfile.ZipFile.open
+
+        def opened(bundle, name, *args, **kwargs):
+            return real_open(bundle, getattr(name, "filename", name), *args, **kwargs)
+
+        with (
+            patch("mill.audit._MAX_MANIFEST_BYTES", size - 1),
+            patch.object(zipfile.ZipFile, "getinfo", understated),
+            patch.object(zipfile.ZipFile, "open", opened),
+            self.assertRaisesRegex(RunArchiveError, "manifest is invalid"),
+        ):
+            verify_export(path)
+
+    def test_clear_during_audit_is_not_an_issue(self):
+        from dataclasses import replace
+
+        from mill import audit
+        from mill.runs import clear_run_archive
+        from tests.test_pipeline import _settings
+
+        db = self._stored()
+        settings = replace(_settings(self.path.parent), corpus_id=db.parent.name)
+        real = audit._verified_rows
+
+        def racing(*args):
+            clear_run_archive(settings)
+            return real(*args)
+
+        with patch("mill.audit._verified_rows", side_effect=racing):
+            report = audit_runs([db])
+        self.assertEqual(report["issues"], [])
+        self.assertEqual(report["summary"]["runs"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

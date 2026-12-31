@@ -753,6 +753,39 @@ class CliTests(unittest.TestCase):
             self.assertIn("days archived: 1", done.stdout)
             self.assertIn("runs archived: 1", done.stdout)
 
+    def test_runs_export_and_clear_archive(self):
+        from datetime import datetime, timezone
+
+        from grain.store.corpus import init_corpus
+        from mill.runs import append_run, archive_runs, iter_runs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir()
+            init_corpus(settings)
+            for day in (1, 2):
+                with patch("mill.runs._now", return_value=datetime(2020, 1, day, tzinfo=timezone.utc)):
+                    append_run({"id": f"r{day}", "outcome": "empty"}, settings=settings)
+            archive_runs(settings)
+            out = str(Path(tmp) / "runs.zip")
+            with patch("app.cli.load_settings", return_value=settings):
+                def call(*args):
+                    return self.runner.invoke(app, ["runs", *args])
+
+                exported = call("export", "--out", out, "--since", "2020-01-02", "--until", "2020-01-02")
+                self.assertEqual(exported.exit_code, 0, exported.output)
+                self.assertIn("exported 1 runs over 1 days", exported.stdout)
+                self.assertEqual(call("export", "--out", out).exit_code, 1)
+                self.assertEqual(call("export", "--out", out + "2", "--since", "soon").exit_code, 1)
+                refused = call("clear-archive")
+                self.assertEqual(refused.exit_code, 1)
+                self.assertIn("--yes", refused.output)
+                self.assertEqual(len(list(iter_runs(settings))), 2)
+                cleared = call("clear-archive", "--yes", "--through", "2020-01-01")
+                self.assertEqual(cleared.exit_code, 0, cleared.output)
+                self.assertIn("days cleared: 1", cleared.stdout)
+            self.assertEqual([run["id"] for run in iter_runs(settings)], ["r2"])
+
 
 if __name__ == "__main__":
     unittest.main()
