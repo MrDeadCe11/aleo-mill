@@ -333,7 +333,8 @@ def ingest_cmd(
         typer.echo("; ".join(report.errors) or "embeddings failed", err=True)
         raise typer.Exit(code=1)
 
-    from grain.ingest import StampMismatchError
+    from grain.ingest import RebuildAbortedError
+    from grain.store.corpus import CorpusError
     from mill.models import ModelError
 
     try:
@@ -341,7 +342,7 @@ def ingest_cmd(
             rebuild=rebuild, on_status=bar.status, on_progress=bar.progress
         )
         bar.close()
-    except (StampMismatchError, ModelError) as exc:
+    except (CorpusError, RebuildAbortedError, ModelError) as exc:
         bar.close()
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc

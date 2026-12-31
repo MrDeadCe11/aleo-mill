@@ -23,6 +23,7 @@ from grain.changes import (
 )
 from grain.ingest import (
     Ingestor,
+    RebuildAbortedError,
     StampMismatchError,
     corpus_coverage_for,
     format_coverage,
@@ -1450,14 +1451,102 @@ class IngestFailureTests(unittest.TestCase):
         self.assertGreater(self.mill.ingest(), 0)
         self.assertEqual(self._entry("doc.txt").status, "ok")
 
-    def test_runtime_failure_during_rebuild_is_retried(self) -> None:
+    def test_runtime_failure_aborts_rebuild(self) -> None:
+        self._write("a.txt", self.NEW)
         self._write("doc.txt", self.OLD)
         self.mill.ingest()
-        with self._fail_after_write(), patch("grain.store.lifecycle.REBUILD_BATCH_SIZE", 1):
-            self.mill.ingest(rebuild=True)
-        self.assertEqual(self._entry("doc.txt").status, MANIFEST_STATUS_FAILED)
-        self.assertGreater(self.mill.ingest(), 0)
+        before = _snapshot(self.settings)
+        cache = self._cache()
+        for failure, prefix in (
+            (self._fail_only("doc.txt"), "upsert:"),
+            (self._fail_sidecar(), "sidecar:"),
+        ):
+            with self.subTest(prefix=prefix):
+                with failure, patch("grain.store.lifecycle.REBUILD_BATCH_SIZE", 1):
+                    with self.assertRaisesRegex(RebuildAbortedError, prefix):
+                        self.mill.ingest(rebuild=True)
+                self.assertEqual(_snapshot(self.settings), before)
+                self.assertEqual(self._cache().keys(), cache.keys())
+                # The same handle still serves the live generation.
+                self.assertEqual(self.mill.store.count(), before["count"])
+                self.assertEqual(self._entry("doc.txt").status, "ok")
+        self.assertGreater(self.mill.ingest(rebuild=True), 0)
         self.assertEqual(self._entry("doc.txt").status, "ok")
+        self.assertEqual(_active(self.settings)[1], before["active"][1] + 1)
+
+    def test_cli_reports_aborted_rebuild(self) -> None:
+        from typer.testing import CliRunner
+
+        from app.cli import app
+        from grain.store.corpus import CorpusError
+
+        self._write("doc.txt", self.OLD)
+        self.mill.ingest()
+        for patch_target, expected in (
+            (self._fail_after_write(), ("rebuild aborted", "upsert: embedder unavailable")),
+            (
+                patch.object(
+                    Ingestor,
+                    "_refresh_needles",
+                    side_effect=CorpusError("disk exhausted during rebuild"),
+                ),
+                ("disk exhausted during rebuild",),
+            ),
+        ):
+            with self.subTest(expected=expected):
+                with (
+                    patch_target,
+                    patch("app.cli.load_settings", return_value=self.settings),
+                    patch("app.cli.open_mill", return_value=(self.mill, None)),
+                ):
+                    result = CliRunner().invoke(app, ["ingest", "--rebuild"])
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertIsInstance(result.exception, SystemExit)
+                for text in expected:
+                    self.assertIn(text, result.output)
+
+    def test_corpus_error_mid_rebuild_is_not_wrapped(self) -> None:
+        from grain.store.corpus import CorpusError
+
+        self._write("doc.txt", self.OLD)
+        self.mill.ingest()
+        before = _snapshot(self.settings)
+        with patch.object(
+            Ingestor,
+            "_refresh_needles",
+            side_effect=CorpusError("disk exhausted during rebuild"),
+        ):
+            with self.assertRaises(CorpusError) as raised:
+                self.mill.ingest(rebuild=True)
+        self.assertNotIsInstance(raised.exception, RebuildAbortedError)
+        self.assertIn("disk exhausted", str(raised.exception))
+        self.assertEqual(_snapshot(self.settings), before)
+
+    def test_content_failure_does_not_abort_rebuild(self) -> None:
+        from grain.readers import read_mill_document
+
+        self._write("doc.txt", self.OLD)
+        self._write("big.txt", self.NEW * 3)
+        self._write("bad.txt", "Corrupt draft note.")
+        self.mill.ingest()
+        gen_before = _active(self.settings)[1]
+        self.mill = self._mill(
+            replace(self.settings, ingest_max_file_bytes=len(self.OLD))
+        )
+
+        def fail_bad(path, *args, **kwargs):
+            if Path(path).name == "bad.txt":
+                raise ValueError("unreadable draft")
+            return read_mill_document(path, *args, **kwargs)
+
+        with patch("grain.ingest.read_mill_document", side_effect=fail_bad):
+            self.assertGreater(self.mill.ingest(rebuild=True), 0)
+        self.assertEqual(_active(self.settings)[1], gen_before + 1)
+        self.assertEqual(self._entry("doc.txt").status, "ok")
+        self.assertEqual(self._entry("big.txt").status, MANIFEST_STATUS_FAILED)
+        self.assertTrue(self._entry("big.txt").error.startswith("file too large:"))
+        self.assertEqual(self._entry("bad.txt").status, MANIFEST_STATUS_FAILED)
+        self.assertTrue(self._entry("bad.txt").error.startswith("read:"))
 
     def test_runtime_failure_keeps_duplicates_consistent(self) -> None:
         canonical = self._write("a.txt", self.OLD)

@@ -36,6 +36,7 @@ from grain.readers.base import MillDocument, MillItem
 from grain.readers.codec import document_from_dict
 from grain.spans import normalize_source, span_id
 from grain.store.corpus import (
+    CorpusError,
     CorpusStore,
     SavepointError,
     StampMismatchError,
@@ -71,6 +72,10 @@ from mill.stamp import index_stamp_for
 UPSERT_ERROR = "upsert:"
 SIDECAR_ERROR = "sidecar:"
 SIZE_CAP_ERROR = "file too large:"
+
+
+class RebuildAbortedError(RuntimeError):
+    """A runtime or storage failure stopped a rebuild before publication."""
 
 
 def is_transient_error(error: str) -> bool:
@@ -1672,7 +1677,8 @@ class Ingestor:
             try:
                 # The cache write is atomic and goes last, so a failure at
                 # either stage leaves spans, needles and cache as they were.
-                with self._source_savepoint(source):
+                # A rebuild drops its whole staged generation instead.
+                with nullcontext() if rebuild else self._source_savepoint(source):
                     wrote = self.sync_file(packaged) if packaged else 0
                     if not packaged:
                         self._clear_source_content(source)
@@ -1683,6 +1689,13 @@ class Ingestor:
                 raise
             except Exception as exc:
                 error = f"{stage} {exc}"
+                if rebuild:
+                    if isinstance(exc, CorpusError):
+                        raise
+                    # Publishing would replace the live index with a partial one.
+                    raise RebuildAbortedError(
+                        f"rebuild aborted, previous index kept: {file}: {error}"
+                    ) from exc
                 if existing is not None and existing.status in {
                     MANIFEST_STATUS_OK,
                     MANIFEST_STATUS_DUPLICATE,
