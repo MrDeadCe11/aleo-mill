@@ -360,8 +360,10 @@ def ingest_cmd(
 @app.command("query")
 def query_cmd(
     question: str = typer.Argument(...),
-    k: int | None = typer.Option(None, "--k", help="Override TOP_K recall pool."),
-    top_n: int | None = typer.Option(None, "--top-n", help="Max spans returned after rerank."),
+    k: int | None = typer.Option(None, "--k", min=1, help="Override TOP_K recall pool."),
+    top_n: int | None = typer.Option(
+        None, "--top-n", min=1, help="Max spans returned after rerank."
+    ),
     full: bool = typer.Option(
         False,
         "--full",
@@ -482,7 +484,7 @@ def query_cmd(
 @app.command("retrieve")
 def retrieve_cmd(
     question: str = typer.Argument(...),
-    k: int | None = typer.Option(None, "--k", help="Override TOP_K."),
+    k: int | None = typer.Option(None, "--k", min=1, help="Override TOP_K."),
     min_cosine: float | None = typer.Option(
         None, "--min-cosine", help="Override MIN_COSINE for this run."
     ),

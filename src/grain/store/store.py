@@ -68,6 +68,7 @@ class SpanStore(Protocol):
         keys: Sequence[str],
         *,
         limit: int = 50,
+        truncated: list[str] | None = None,
     ) -> list[dict[str, Any]]: ...
 
     def clear_needles(self) -> None: ...

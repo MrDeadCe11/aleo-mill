@@ -146,6 +146,12 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(len(hits), 1)
             self.assertEqual(hits[0]["id"], "id1")
 
+    def test_retrieve_rejects_nonpositive_k(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(_settings(Path(tmp)))
+            with self.assertRaises(ValueError):
+                mill.retrieve("lockout", k=0)
+
     def test_warmup_partial_on_chat_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             mill = Mill(_settings(Path(tmp)))

@@ -317,6 +317,164 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(result.run["query_settings"]["role_penalty_noise"], 0.1)
             self.assertEqual(original.filter_min_score, 0.2)
 
+    def test_rerank_recall_uses_requested_counts_first(self):
+        hits = [{
+            "id": "candidate", "text": "Torque spec for the mixer.", "cosine": 0.4,
+            "metadata": {"source": "/raw/manual.pdf", "page": 1, "role": "body"},
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(_settings(Path(tmp), top_k=5, reranker_top_n=4))
+            mill.retrieve = MagicMock(return_value=hits)
+            mill._reranker = MagicMock()
+            mill._reranker.score.return_value = [1.0]
+            mill.query("Torque spec", top_n=20, write_run=False)
+            self.assertEqual(mill.retrieve.call_args.kwargs["k"], 20)
+
+            mill.retrieve.reset_mock()
+            mill.query("Torque spec", k=3, write_run=False)
+            self.assertEqual(mill.retrieve.call_args.kwargs["k"], 4)
+
+            mill.retrieve.reset_mock()
+            mill.query("Torque spec", write_run=False)
+            self.assertEqual(mill.retrieve.call_args.kwargs["k"], 5)
+
+    def test_no_reranker_keeps_requested_final_limit(self):
+        hits = [
+            {
+                "id": f"hit{i}",
+                "text": f"Torque spec passage {i}.",
+                "cosine": 0.8,
+                "metadata": {"source": f"/raw/manual{i}.pdf", "page": 1, "role": "body"},
+            }
+            for i in range(3)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(_settings(Path(tmp), reranker_model=None, retrieve_max_per_source=0))
+            mill.retrieve = MagicMock(return_value=hits)
+            result = mill.query("Torque spec", k=5, top_n=1, write_run=False)
+        self.assertEqual(mill.retrieve.call_args.kwargs["k"], 5)
+        self.assertEqual(result.span_ids, ["hit0"])
+        self.assertIn("top_n", result.run["retrievals"][0]["truncated"])
+
+    def test_no_reranker_large_top_n_raises_retrieve_k(self):
+        hits = [{
+            "id": "hit0", "text": "Torque spec passage.", "cosine": 0.8,
+            "metadata": {"source": "/raw/manual.pdf", "page": 1, "role": "body"},
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(_settings(Path(tmp), reranker_model=None, top_k=5))
+            mill.retrieve = MagicMock(return_value=hits)
+            mill.query("Torque spec", top_n=20, write_run=False)
+        self.assertEqual(mill.retrieve.call_args.kwargs["k"], 20)
+
+    def test_legacy_retrieve_stub_without_truncated_still_queries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(_settings(Path(tmp), reranker_model=None))
+
+            def fake_retrieve(q, k=None, min_cosine=None):
+                return [{
+                    "id": "hit0", "text": "Torque spec passage.", "cosine": 0.8,
+                    "metadata": {"source": "/raw/manual.pdf", "page": 1, "role": "body"},
+                }]
+
+            mill.retrieve = fake_retrieve  # type: ignore[method-assign]
+            result = mill.query("Torque spec", write_run=False)
+        self.assertEqual(result.span_ids, ["hit0"])
+
+    def test_budget_settings_and_truncation_causes(self):
+        hits = [
+            {
+                "id": f"hit{i}",
+                "text": f"Torque spec passage {i}.",
+                "cosine": 0.9,
+                "metadata": {
+                    "source": "/raw/same.pdf" if i < 3 else f"/raw/other{i}.pdf",
+                    "page": 1,
+                    "role": "body",
+                },
+            }
+            for i in range(6)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(
+                _settings(
+                    Path(tmp),
+                    reranker_model=None,
+                    retrieve_max_per_source=0,
+                    filter_precap_mult=1,
+                    top_k=5,
+                )
+            )
+            mill.retrieve = MagicMock(return_value=hits)
+            precap = mill.query("Torque spec", top_n=2, write_run=False)
+            mill = Mill(
+                _settings(
+                    Path(tmp),
+                    reranker_model=None,
+                    retrieve_max_per_source=1,
+                    filter_precap_mult=3,
+                    top_k=5,
+                )
+            )
+            mill.retrieve = MagicMock(return_value=hits)
+            result = mill.query("Torque spec", top_n=2, write_run=False)
+        self.assertIn("filter_precap", precap.run["retrievals"][0]["truncated"])
+        self.assertEqual(precap.run["query_settings"]["filter_precap_mult"], 1)
+        truncated = result.run["retrievals"][0]["truncated"]
+        self.assertIn("per_source", truncated)
+
+        ranked = [
+            {
+                "id": f"keep{i}",
+                "text": f"Torque spec ranked {i}.",
+                "cosine": 0.9,
+                "metadata": {"source": f"/raw/r{i}.pdf", "page": 1, "role": "body"},
+            }
+            for i in range(5)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(
+                _settings(
+                    Path(tmp),
+                    top_k=2,
+                    reranker_top_n=1,
+                    retrieve_max_per_source=0,
+                    rerank_pool_min=4,
+                )
+            )
+            mill.retrieve = MagicMock(return_value=ranked)
+            mill._reranker = MagicMock()
+            mill._reranker.score.return_value = [5.0, 4.0, 3.0, 2.0]
+            result = mill.query("Torque spec", write_run=False)
+        self.assertEqual(mill.retrieve.call_args.kwargs["k"], 2)
+        self.assertEqual(result.run["retrievals"][0]["candidate_limit"], 4)
+        self.assertIn("candidate_limit", result.run["retrievals"][0]["truncated"])
+        self.assertIn("top_n", result.run["retrievals"][0]["truncated"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(
+                _settings(Path(tmp), top_k=2, reranker_top_n=1, retrieve_max_per_source=0)
+            )
+            mill.retrieve = MagicMock(return_value=ranked[:3])
+            mill.ensure_reranker = MagicMock(return_value=None)  # type: ignore[method-assign]
+            result = mill.query("Torque spec", write_run=False)
+        self.assertEqual(result.run["retrievals"][0]["candidate_limit"], 12)
+        self.assertIn("top_n", result.run["retrievals"][0]["truncated"])
+
+    def test_filter_score_keeps_cosine_when_bm25_overlaps(self):
+        from mill.evidence import EvidenceStore, filter_score
+
+        store = EvidenceStore()
+        ids = store.add_hits([{
+            "id": "overlap",
+            "text": "Torque spec for the mixer.",
+            "cosine": 0.4,
+            "bm25": 12.0,
+            "metadata": {"source": "manual.pdf", "page": 1, "role": "body"},
+        }])
+        cosine_only = filter_score(ids[0], store, "torque spec", overlap_weight=0.0)
+        self.assertAlmostEqual(cosine_only, 0.4)
+
     def test_query_override_logs_fractional_min_cosine(self):
         hits = [{
             "id": "candidate", "text": "Torque spec for the mixer.", "cosine": 0.4,

@@ -415,10 +415,13 @@ class Mill:
         *,
         k: int | None = None,
         min_cosine: float | None = None,
+        truncated: list[str] | None = None,
     ) -> list[dict]:
         """Raw hybrid retrieval hits (vector + FTS + needles), before filter/rerank."""
         from grain.retrieve import retrieve
 
+        if k is not None and int(k) < 1:
+            raise ValueError(f"k must be >= 1, got {k}")
         if self._store is not None:
             self._store.checkout_latest()
         query_settings = (
@@ -434,6 +437,7 @@ class Mill:
             store=self.store,
             needle_phrases=self.needle_phrases(),
             needle_overrides=self.needle_overrides(),
+            truncated=truncated,
         )
 
     def query(

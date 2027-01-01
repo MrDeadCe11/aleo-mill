@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from grain.ingest import Ingestor
@@ -185,6 +186,175 @@ class NeedleStoreTests(unittest.TestCase):
             hits = retrieve(settings, "1910.147", embeddings=emb, store=store)
             self.assertTrue(hits)
             self.assertTrue(any("1910.147" in (h.get("text") or "") for h in hits))
+
+    def test_retrieve_keeps_bm25_when_cosine_overlaps(self):
+        class _Store:
+            def vector_search(self, qvec, k, min_cosine):
+                return [{
+                    "id": "span1",
+                    "text": "OSHA 1910.147 lockout",
+                    "cosine": 0.9,
+                    "distance": 0.1,
+                    "metadata": {"source": "osha.txt", "page": 1},
+                }]
+
+            def lexical_search(self, query, k):
+                return [{
+                    "id": "span1",
+                    "text": "OSHA 1910.147 lockout",
+                    "bm25": 4.5,
+                    "distance": None,
+                    "metadata": {"source": "osha.txt", "page": 1},
+                }]
+
+            def needle_search(self, keys, limit=50, truncated=None):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            hits = retrieve(
+                settings,
+                "lockout",
+                embeddings=_FakeEmbeddings(),
+                store=_Store(),
+                needle_phrases=[],
+                needle_overrides=NeedleOverrides(exclude=set(), aliases={}),
+            )
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["cosine"], 0.9)
+        self.assertEqual(hits[0]["bm25"], 4.5)
+
+    def test_retrieve_rejects_nonpositive_k(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            with self.assertRaises(ValueError):
+                retrieve(settings, "lockout", k=0, embeddings=_FakeEmbeddings(), store=object())
+
+    def test_retrieve_does_not_mark_exact_k_as_truncated(self):
+        class _Store:
+            def vector_search(self, qvec, k, min_cosine):
+                return [{
+                    "id": "span1",
+                    "text": "lockout",
+                    "cosine": 0.9,
+                    "distance": 0.1,
+                    "metadata": {"source": "osha.txt", "page": 1},
+                }][:k]
+
+            def lexical_search(self, query, k):
+                return []
+
+            def needle_search(self, keys, limit=50):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            truncated: list[str] = []
+            hits = retrieve(
+                settings,
+                "lockout",
+                k=1,
+                embeddings=_FakeEmbeddings(),
+                store=_Store(),
+                needle_phrases=[],
+                needle_overrides=NeedleOverrides(exclude=set(), aliases={}),
+                truncated=truncated,
+            )
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(truncated, [])
+
+    def test_needle_limit_and_budget_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(
+                _settings(Path(tmp)),
+                needle_limit_mult=1,
+                needle_limit_min=1,
+            )
+            settings.raw_docs_dir.mkdir(parents=True)
+            store = open_store_for_write(settings)
+            import json
+            from grain.store.corpus import corpus_stamp
+
+            store.write_stamp(json.dumps(corpus_stamp(settings), sort_keys=True))
+            chunks = []
+            for i in range(3):
+                source = str((settings.raw_docs_dir / f"n{i}.txt").resolve())
+                (settings.raw_docs_dir / f"n{i}.txt").write_text(
+                    f"Needle LOTO item {i}.", encoding="utf-8"
+                )
+                chunks.append({
+                    "id": f"span{i}",
+                    "chunk": f"Needle LOTO item {i}.",
+                    "path": source,
+                    "page_number": 1,
+                    "ordinal": 0,
+                    "role": "body",
+                })
+            store.upsert(chunks, [_unit([1.0, 0.0, 0.0, 0.0]) for _ in chunks])
+            from grain.needles import needles_for_chunks
+
+            store.upsert_needles(needles_for_chunks(chunks))
+            truncated: list[str] = []
+            hits = retrieve(
+                replace(settings, top_k=2),
+                "LOTO",
+                k=2,
+                embeddings=_FakeEmbeddings(),
+                store=store,
+                needle_phrases=[],
+                needle_overrides=NeedleOverrides(exclude=set(), aliases={}),
+                truncated=truncated,
+            )
+            needle_hits = [hit for hit in hits if hit.get("needle")]
+            self.assertEqual(len(needle_hits), 2)
+            self.assertIn("needle_limit", truncated)
+            store.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fetch_settings = replace(
+                _settings(Path(tmp)),
+                needle_fetch_mult=1,
+                needle_fetch_min=1,
+            )
+            fetch_settings.raw_docs_dir.mkdir(parents=True)
+            store = open_store_for_write(fetch_settings)
+            import json
+            from grain.store.corpus import corpus_stamp
+
+            store.write_stamp(json.dumps(corpus_stamp(fetch_settings), sort_keys=True))
+            source = str((fetch_settings.raw_docs_dir / "dup.txt").resolve())
+            dups = [
+                {
+                    "id": "dupspan0",
+                    "chunk": "Needle LOTO first.",
+                    "path": source,
+                    "page_number": 1,
+                    "ordinal": 0,
+                    "role": "body",
+                },
+                {
+                    "id": "dupspan1",
+                    "chunk": "Needle LOTO second.",
+                    "path": source,
+                    "page_number": 1,
+                    "ordinal": 1,
+                    "role": "body",
+                },
+            ]
+            store.upsert(dups, [_unit([1.0, 0.0, 0.0, 0.0]) for _ in dups])
+            from grain.needles.model import Needle
+
+            store.upsert_needles([
+                Needle(key="loto", raw="LOTO", kind="acronym", span_id="dupspan0", source=source),
+                Needle(key="loto", raw="LOTO", kind="acronym", span_id="dupspan0", source=source, is_alt=True),
+                Needle(key="loto", raw="LOTO", kind="acronym", span_id="dupspan1", source=source),
+                Needle(key="loto", raw="LOTO", kind="acronym", span_id="dupspan1", source=source, is_alt=True),
+            ])
+            fetch_truncated: list[str] = []
+            fetched = store.needle_search(["loto"], limit=3, truncated=fetch_truncated)
+            self.assertEqual(len(fetched), 2)
+            self.assertIn("needle_fetch", fetch_truncated)
+            store.close()
 
 
 if __name__ == "__main__":

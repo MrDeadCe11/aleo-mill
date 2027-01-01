@@ -297,6 +297,14 @@ class CliTests(unittest.TestCase):
         groups = {row["group"] for row in json.loads(grouped.stdout)}
         self.assertEqual(groups, {"scoring"})
 
+    def test_query_and_retrieve_reject_nonpositive_counts(self):
+        query_k = self.runner.invoke(app, ["query", "loto", "--k", "0"])
+        query_n = self.runner.invoke(app, ["query", "loto", "--top-n", "0"])
+        retrieve_k = self.runner.invoke(app, ["retrieve", "loto", "--k", "0"])
+        self.assertNotEqual(query_k.exit_code, 0, query_k.output)
+        self.assertNotEqual(query_n.exit_code, 0, query_n.output)
+        self.assertNotEqual(retrieve_k.exit_code, 0, retrieve_k.output)
+
     def test_config_set_valid_invalid_and_rebuild_warning(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

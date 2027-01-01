@@ -6,6 +6,11 @@ from collections.abc import Sequence
 from typing import Any
 
 
+def needle_fetch_limit(limit: int, *, mult: int, minimum: int) -> int:
+    """Rows to read from the needle index before unique-span truncation."""
+    return max(int(limit) * int(mult), int(minimum))
+
+
 def sqlite_needle_source_keys(con) -> set[str]:
     """Independently enumerate needle `source_key` values from `state.db`."""
     rows = con.execute("SELECT DISTINCT source_key FROM needles").fetchall()

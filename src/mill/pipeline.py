@@ -10,6 +10,7 @@ Optional LLM stages (configured via `MILL_LLM_STAGES=rewrite,assess`):
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from collections.abc import Callable
@@ -111,9 +112,46 @@ class QueryError(RuntimeError):
         self.run = run
 
 
+def _require_positive_count(name: str, value: int | None) -> None:
+    if value is not None and int(value) < 1:
+        raise ValueError(f"{name} must be >= 1, got {value}")
+
+
+def _resolved_k(settings, k: int | None) -> int:
+    return settings.top_k if k is None else int(k)
+
+
+def _retrieve_k(settings, *, k: int | None, max_results: int) -> int:
+    return max(_resolved_k(settings, k), max_results)
+
+
+def _candidate_limit(settings, *, k: int | None, max_results: int) -> int:
+    retrieve_k = _retrieve_k(settings, k=k, max_results=max_results)
+    if settings.reranker_model:
+        return max(retrieve_k, settings.rerank_pool_min)
+    return max_results
+
+
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return True
+    if name in params:
+        return True
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
+def _call_retrieve(mill, query: str, *, k: int, min_cosine: float, truncated: list[str]):
+    kwargs: dict[str, Any] = {"k": k, "min_cosine": min_cosine}
+    if _accepts_kwarg(mill.retrieve, "truncated"):
+        kwargs["truncated"] = truncated
+    return mill.retrieve(query, **kwargs)
+
+
 def _query_settings(settings, *, k: int | None, max_results: int) -> dict[str, Any]:
     return {
-        "top_k": k if k is not None else settings.top_k,
+        "top_k": _resolved_k(settings, k),
         "min_cosine": settings.min_cosine,
         "filter_min_score": settings.filter_min_score,
         "max_per_source": settings.retrieve_max_per_source,
@@ -122,6 +160,8 @@ def _query_settings(settings, *, k: int | None, max_results: int) -> dict[str, A
         "filter_overlap_weight": settings.filter_overlap_weight,
         "role_penalty_table": settings.role_penalty_table,
         "role_penalty_noise": settings.role_penalty_noise,
+        "rerank_pool_min": settings.rerank_pool_min,
+        "filter_precap_mult": settings.filter_precap_mult,
     }
 
 
@@ -156,7 +196,11 @@ def run_query(
             message=text,
             stage="Query",
         )
+    _require_positive_count("k", k)
+    _require_positive_count("top_n", top_n)
     max_results = top_n if top_n is not None else settings.reranker_top_n
+    recall_k = _retrieve_k(settings, k=k, max_results=max_results)
+    base_limit = _candidate_limit(settings, k=k, max_results=max_results)
 
     trace: list[str] = []
     queries_run: list[str] = []
@@ -176,7 +220,10 @@ def run_query(
             status(f"Searching: {q}")
             trace.append("search")
             queries_run.append(q)
-            hits = mill.retrieve(q, k=k, min_cosine=settings.min_cosine)
+            truncated: list[str] = []
+            hits = _call_retrieve(
+                mill, q, k=recall_k, min_cosine=settings.min_cosine, truncated=truncated
+            )
             new_ids = store.add_hits(hits)
             hit_ids = durable_ids_for(store, new_ids)
             candidates = []
@@ -195,6 +242,7 @@ def run_query(
                 "filter_survivors": [],
                 "rerank_scores": None,
                 "selected": [],
+                "truncated": truncated,
             }
             retrievals.append(attempt)
             status(f"Found {len(hits)} passages.")
@@ -203,8 +251,7 @@ def run_query(
 
             trace.append("filter")
             # Over-fetch before per-source cap so high-scoring needle hits survive.
-            base_limit = max(k or settings.top_k, 12) if settings.reranker_model else max_results
-            pre_cap = max(base_limit * 3, base_limit)
+            pre_cap = max(base_limit * settings.filter_precap_mult, base_limit)
             attempt["filter_limit"] = pre_cap
             attempt["candidate_limit"] = base_limit
             filtered = filter_candidates(
@@ -216,6 +263,7 @@ def run_query(
                 overlap_weight=settings.filter_overlap_weight,
                 table_penalty=settings.role_penalty_table,
                 noise_penalty=settings.role_penalty_noise,
+                truncated=truncated,
             )
             status(f"Filtered to {len(filtered)} passages.")
             if not filtered:
@@ -225,12 +273,16 @@ def run_query(
                 hit = store.chunks[store.spans[sid].chunk_id]
                 return str((hit.get("metadata") or {}).get("source") or "")
 
-            filtered = diversify_ids_by_source(
+            diversified = diversify_ids_by_source(
                 filtered,
                 _source_for,
                 max_per_source=settings.retrieve_max_per_source,
             )
-            filtered = filtered[:base_limit]
+            if len(diversified) < len(filtered):
+                truncated.append("per_source")
+            filtered = diversified[:base_limit]
+            if len(diversified) > base_limit:
+                truncated.append("candidate_limit" if settings.reranker_model else "top_n")
             attempt["filter_survivors"] = durable_ids_for(store, filtered)
             if not filtered:
                 return []
@@ -238,6 +290,8 @@ def run_query(
             rr = mill.reranker
             if rr is None:
                 kept = filtered[:max_results]
+                if len(filtered) > max_results:
+                    truncated.append("top_n")
                 attempt["selected"] = durable_ids_for(store, kept)
                 return kept
 
@@ -251,9 +305,10 @@ def run_query(
                 store.spans[sid].chunk_id: float(sc) for sid, sc in zip(filtered, scores)
             }
             ranked = sorted(zip(scores, filtered), key=lambda item: item[0], reverse=True)
-            kept = [sid for sc, sid in ranked if sc >= settings.reranker_min_score][
-                :max_results
-            ]
+            viable = [sid for sc, sid in ranked if sc >= settings.reranker_min_score]
+            kept = viable[:max_results]
+            if len(viable) > max_results:
+                truncated.append("top_n")
             attempt["selected"] = durable_ids_for(store, kept)
             status(f"Reranked to {len(kept)} passages.")
             return kept

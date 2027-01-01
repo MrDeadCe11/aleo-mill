@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
 from grain.embeddings import LocalEmbeddings
@@ -24,6 +25,7 @@ def retrieve(
     store: SpanStore | None = None,
     needle_phrases: list[str] | None = None,
     needle_overrides: NeedleOverrides | None = None,
+    truncated: list[str] | None = None,
 ) -> list[dict]:
     """Hybrid retrieval: vector top-k + FTS top-k + indexed needle hits.
 
@@ -33,29 +35,46 @@ def retrieve(
     Pass warmed `embeddings` / `store` / needle overrides from a Mill runtime
     to avoid reloading models, reopening indexes, or re-parsing YAML per call.
     """
+    if k is not None and int(k) < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
     active = store if store is not None else open_store(settings)
     if isinstance(active, CorpusStore):
         active.rebind(settings)
     emb = embeddings if embeddings is not None else LocalEmbeddings(settings)
 
     n_results = k if k is not None else settings.top_k
+    probe = n_results + 1 if truncated is not None else n_results
     qvec = emb.embed_query(question)
 
     hits: list[dict] = []
     seen: set[str] = set()
+    by_id: dict[str, dict] = {}
 
-    for hit in active.vector_search(qvec, k=n_results, min_cosine=settings.min_cosine):
+    vector_hits = active.vector_search(
+        qvec, k=probe, min_cosine=settings.min_cosine
+    )
+    if truncated is not None and len(vector_hits) > n_results:
+        truncated.append("vector_k")
+    for hit in vector_hits[:n_results]:
         cid = hit["id"]
         if cid in seen:
             continue
         seen.add(cid)
+        by_id[cid] = hit
         hits.append(hit)
 
-    for hit in active.lexical_search(question, k=n_results):
+    lexical_hits = active.lexical_search(question, k=probe)
+    if truncated is not None and len(lexical_hits) > n_results:
+        truncated.append("lexical_k")
+    for hit in lexical_hits[:n_results]:
         cid = hit["id"]
         if cid in seen:
+            prior = by_id.get(cid)
+            if prior is not None and hit.get("bm25") is not None:
+                prior["bm25"] = hit["bm25"]
             continue
         seen.add(cid)
+        by_id[cid] = hit
         hits.append(hit)
 
     phrases = (
@@ -74,9 +93,11 @@ def retrieve(
         overrides=overrides,
     )
     if needle_keys:
-        needle_limit = max(n_results * 3, 25)
-        by_id = {h["id"]: h for h in hits}
-        for hit in active.needle_search(needle_keys, limit=needle_limit):
+        needle_limit = max(n_results * settings.needle_limit_mult, settings.needle_limit_min)
+        needle_hits = _needle_search(
+            active, needle_keys, limit=needle_limit, truncated=truncated
+        )
+        for hit in needle_hits:
             cid = hit["id"]
             if cid in seen:
                 # Exact needle match upgrades an earlier vector/FTS hit.
@@ -90,6 +111,25 @@ def retrieve(
             hits.append(hit)
 
     return hits
+
+
+def _needle_search(store, keys, *, limit: int, truncated: list[str] | None):
+    search = store.needle_search
+    if truncated is None:
+        return search(keys, limit=limit)
+    try:
+        params = inspect.signature(search).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts = "truncated" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    if accepts:
+        return search(keys, limit=limit, truncated=truncated)
+    hits = search(keys, limit=limit + 1)
+    if len(hits) > limit:
+        truncated.append("needle_limit")
+    return hits[:limit]
 
 
 def passage_label(hit: dict) -> str:

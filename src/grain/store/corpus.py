@@ -65,7 +65,11 @@ from grain.store.spans import (
     span_schema,
     table_has_fts,
 )
-from grain.store.needles import replace_sqlite_needles, sqlite_needle_source_keys
+from grain.store.needles import (
+    needle_fetch_limit,
+    replace_sqlite_needles,
+    sqlite_needle_source_keys,
+)
 from grain.store.sqlite import (
     STATE_USER_VERSION,
     OutdatedSchemaError,
@@ -2412,6 +2416,7 @@ class CorpusStore:
         keys: Sequence[str],
         *,
         limit: int = 50,
+        truncated: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         self._revalidate()
         if not keys or limit <= 0:
@@ -2419,16 +2424,27 @@ class CorpusStore:
         unique_keys = list(dict.fromkeys(str(k) for k in keys if k))
         if not unique_keys:
             return []
+        fetch = needle_fetch_limit(
+            limit,
+            mult=self.settings.needle_fetch_mult,
+            minimum=self.settings.needle_fetch_min,
+        )
         span_ids: list[str] = []
         seen: set[str] = set()
+        fetch_capped = False
+        probe = fetch + 1 if truncated is not None else fetch
+        stop_at = limit + 1 if truncated is not None else limit
         for start in range(0, len(unique_keys), _IN_BATCH_SIZE):
             batch = unique_keys[start : start + _IN_BATCH_SIZE]
             placeholders = ", ".join("?" for _ in batch)
             rows = self._con.execute(
                 f"SELECT span_id, is_alt, key FROM needles WHERE key IN ({placeholders}) "
                 f"LIMIT ?",
-                [*batch, max(limit * 4, 50)],
+                [*batch, probe],
             ).fetchall()
+            if truncated is not None and len(rows) > fetch:
+                fetch_capped = True
+                rows = rows[:fetch]
             rows = sorted(rows, key=lambda row: (bool(row[1]), str(row[2] or "")))
             for span_id, _is_alt, _key in rows:
                 sid = str(span_id or "")
@@ -2436,10 +2452,15 @@ class CorpusStore:
                     continue
                 seen.add(sid)
                 span_ids.append(sid)
-                if len(span_ids) >= limit:
+                if len(span_ids) >= stop_at:
                     break
-            if len(span_ids) >= limit:
+            if len(span_ids) >= stop_at:
                 break
+        if truncated is not None:
+            if len(span_ids) > limit:
+                truncated.append("needle_limit")
+            if fetch_capped:
+                truncated.append("needle_fetch")
         if not span_ids:
             return []
         hits = self.resolve(span_ids[:limit])

@@ -67,6 +67,12 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.role_penalty_table, DEFAULT_ROLE_PENALTY_TABLE)
         self.assertEqual(settings.role_penalty_noise, DEFAULT_ROLE_PENALTY_NOISE)
         self.assertEqual(settings.expand_max_chars, DEFAULT_EXPAND_MAX_CHARS)
+        self.assertEqual(settings.rerank_pool_min, 12)
+        self.assertEqual(settings.filter_precap_mult, 3)
+        self.assertEqual(settings.needle_limit_mult, 3)
+        self.assertEqual(settings.needle_limit_min, 25)
+        self.assertEqual(settings.needle_fetch_mult, 4)
+        self.assertEqual(settings.needle_fetch_min, 50)
 
     def test_load_settings_invalid_store_backend_raises(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -285,6 +291,51 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(file_settings.chunk_size, 500)
             self.assertEqual(file_settings.chunk_overlap, 120)
 
+    def test_load_set_and_override_share_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text("TOP_K=0\n", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ValueError) as raised:
+                    load_settings(dotenv_path=env_path)
+                self.assertIn("TOP_K", str(raised.exception))
+                settings = load_settings(
+                    dotenv_path=env_path, overrides={"TOP_K": "8"}
+                )
+            self.assertEqual(settings.top_k, 8)
+            with self.assertRaises(ValueError):
+                validate_config_updates(settings, {"TOP_K": "0"})
+            save_env_values({"TOP_K": "8"}, dotenv_path=env_path)
+            with patch.dict(os.environ, {}, clear=True):
+                loaded = load_settings(dotenv_path=env_path)
+            self.assertEqual(loaded.top_k, 8)
+            env_path.write_text("MIN_COSINE=2\n", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ValueError) as cosine:
+                    load_settings(dotenv_path=env_path)
+            self.assertIn("MIN_COSINE", str(cosine.exception))
+            env_path.write_text("INGEST_BATCH_SIZE=0\n", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ValueError):
+                    load_settings(dotenv_path=env_path)
+            env_path.write_text("CHUNK_SIZE=100\nCHUNK_OVERLAP=120\n", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ValueError) as chunks:
+                    load_settings(dotenv_path=env_path)
+            self.assertIn("CHUNK_OVERLAP", str(chunks.exception))
+            env_path.write_text(
+                "ALLOW_EXTERNAL_CALLS=maybe\nMILL_LLM_STAGES=rewrit\nLANGUAGE_PACKS=zz\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ValueError):
+                    load_settings(dotenv_path=env_path)
+                updates = reset_env_values(["ALLOW_EXTERNAL_CALLS"], dotenv_path=env_path)
+            self.assertEqual(updates["ALLOW_EXTERNAL_CALLS"], "false")
+            text = env_path.read_text(encoding="utf-8")
+            self.assertIn("MILL_LLM_STAGES=rewrit", text)
+            self.assertIn("LANGUAGE_PACKS=zz", text)
+
     def test_load_settings_rejects_nonfinite_floats(self):
         with tempfile.TemporaryDirectory() as tmp:
             env_path = Path(tmp) / "nan.env"
@@ -307,6 +358,10 @@ class ConfigTests(unittest.TestCase):
         updated = apply_query_overrides(settings, min_cosine=0.65)
         self.assertEqual(updated.min_cosine, 0.65)
         self.assertEqual(settings.min_cosine, 0)
+        with self.assertRaises(ValueError):
+            apply_query_overrides(settings, retrieve_max_per_source=True)
+        with self.assertRaises(ValueError):
+            apply_query_overrides(settings, retrieve_max_per_source=1.9)
 
     def test_auto_model_form_value_is_not_a_runtime_reload(self):
         with tempfile.TemporaryDirectory() as tmp:

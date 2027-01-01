@@ -43,6 +43,12 @@ DEFAULT_CHUNK_SIZE = 800
 DEFAULT_CHUNK_OVERLAP = 120
 DEFAULT_RERANKER_TOP_N = 4
 DEFAULT_RERANKER_MIN_SCORE = -4.0
+DEFAULT_RERANK_POOL_MIN = 12
+DEFAULT_FILTER_PRECAP_MULT = 3
+DEFAULT_NEEDLE_LIMIT_MULT = 3
+DEFAULT_NEEDLE_LIMIT_MIN = 25
+DEFAULT_NEEDLE_FETCH_MULT = 4
+DEFAULT_NEEDLE_FETCH_MIN = 50
 DEFAULT_RETRIEVE_MAX_PER_SOURCE = 3
 DEFAULT_LLM_TEMPERATURE = 0.1
 DEFAULT_LLM_MAX_TOKENS = 512
@@ -96,6 +102,12 @@ class Settings:
     reranker_model: str | None = DEFAULT_RERANKER_MODEL
     reranker_top_n: int = DEFAULT_RERANKER_TOP_N
     reranker_min_score: float = DEFAULT_RERANKER_MIN_SCORE
+    rerank_pool_min: int = DEFAULT_RERANK_POOL_MIN
+    filter_precap_mult: int = DEFAULT_FILTER_PRECAP_MULT
+    needle_limit_mult: int = DEFAULT_NEEDLE_LIMIT_MULT
+    needle_limit_min: int = DEFAULT_NEEDLE_LIMIT_MIN
+    needle_fetch_mult: int = DEFAULT_NEEDLE_FETCH_MULT
+    needle_fetch_min: int = DEFAULT_NEEDLE_FETCH_MIN
     llm_stages: tuple[str, ...] = ()  # opt-in: "rewrite", "assess"
     store_backend: str = DEFAULT_STORE_BACKEND  # registered in grain.store.open_store
     lance_dir: Path = ROOT / "data" / "processed" / "lance"
@@ -264,11 +276,6 @@ def save_env_values(
             pass
         raise
     return path
-
-
-def _flag_from_raw(raw: str | None, default: str) -> bool:
-    text = default if raw is None else raw
-    return text.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _path_from_raw(raw: str | None, default: str) -> Path:
@@ -595,6 +602,30 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
     _spec("RERANKER_MIN_SCORE", "reranker_min_score", "retrieval", "Reranker min score",
           "float", str(DEFAULT_RERANKER_MIN_SCORE), gui_section="query_scoring",
           reset_tuning=True, validate_fn=lambda v: _validate_float(v)),
+    _spec("RERANK_POOL_MIN", "rerank_pool_min", "retrieval",
+          "Rerank candidate pool minimum", "int", str(DEFAULT_RERANK_POOL_MIN),
+          gui_section="query_scoring", reset_tuning=True,
+          validate_fn=lambda v: _validate_int(v, minimum=1)),
+    _spec("FILTER_PRECAP_MULT", "filter_precap_mult", "retrieval",
+          "Filter over-fetch multiplier", "int", str(DEFAULT_FILTER_PRECAP_MULT),
+          gui_section="query_scoring", reset_tuning=True,
+          validate_fn=lambda v: _validate_int(v, minimum=1)),
+    _spec("NEEDLE_LIMIT_MULT", "needle_limit_mult", "retrieval",
+          "Needle hit multiplier", "int", str(DEFAULT_NEEDLE_LIMIT_MULT),
+          gui_section="query_scoring", reset_tuning=True,
+          validate_fn=lambda v: _validate_int(v, minimum=1)),
+    _spec("NEEDLE_LIMIT_MIN", "needle_limit_min", "retrieval",
+          "Needle hit minimum", "int", str(DEFAULT_NEEDLE_LIMIT_MIN),
+          gui_section="query_scoring", reset_tuning=True,
+          validate_fn=lambda v: _validate_int(v, minimum=1)),
+    _spec("NEEDLE_FETCH_MULT", "needle_fetch_mult", "retrieval",
+          "Needle SQLite fetch multiplier", "int", str(DEFAULT_NEEDLE_FETCH_MULT),
+          gui_section="query_scoring", reset_tuning=True,
+          validate_fn=lambda v: _validate_int(v, minimum=1)),
+    _spec("NEEDLE_FETCH_MIN", "needle_fetch_min", "retrieval",
+          "Needle SQLite fetch minimum", "int", str(DEFAULT_NEEDLE_FETCH_MIN),
+          gui_section="query_scoring", reset_tuning=True,
+          validate_fn=lambda v: _validate_int(v, minimum=1)),
     _spec("EXPAND_MAX_CHARS", "expand_max_chars", "retrieval",
           "Expand max chars (0 = derived)", "int", str(DEFAULT_EXPAND_MAX_CHARS),
           gui_section="query_scoring", reset_tuning=True,
@@ -656,18 +687,6 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
 
 SPEC_BY_KEY: dict[str, ConfigSpec] = {spec.env_key: spec for spec in CONFIG_SPECS}
 SPEC_BY_ATTR: dict[str, ConfigSpec] = {spec.attr: spec for spec in CONFIG_SPECS}
-
-_LOAD_CLAMP_MIN = {
-    "retrieve_max_per_source": 0,
-    "ingest_max_file_bytes": 0,
-    "ingest_max_pages": 0,
-    "ingest_max_extracted_bytes": 0,
-    "reader_timeout_s": 0,
-    "expand_max_chars": 0,
-    "lance_cleanup_grace_min": 0,
-    "lance_rebuild_headroom_bytes": 0,
-}
-
 
 def spec_for(key: str) -> ConfigSpec:
     spec = SPEC_BY_KEY.get(key) or SPEC_BY_KEY.get(key.upper())
@@ -756,64 +775,42 @@ def env_value(key: str, *, dotenv_path: Path | None = None) -> str | None:
     return _dotenv_file_map(dotenv_path or default_dotenv_path()).get(key)
 
 
+def _validated_loaded(spec: ConfigSpec, raw: str | None) -> str:
+    text = spec.default if raw is None else str(raw)
+    try:
+        return spec.validate(text)
+    except ValueError as exc:
+        message = str(exc)
+        if spec.env_key in message:
+            raise
+        raise ValueError(f"{spec.env_key}: {exc}") from exc
+
+
 def _parse_loaded(spec: ConfigSpec, raw: str | None) -> Any:
+    validated = _validated_loaded(spec, raw)
     if spec.attr == "openai_base_url":
-        return (raw or spec.default).strip() or spec.default
+        return validated.strip() or spec.default
     if spec.attr == "llm_model":
-        return ((raw or spec.default).strip() or spec.default)
-    if spec.attr == "store_backend":
-        value = (raw if raw is not None else spec.default).strip().lower()
-        if value not in VALID_STORE_BACKENDS:
-            raise ValueError(
-                f"Unsupported STORE_BACKEND={value!r} "
-                f"(expected one of {sorted(VALID_STORE_BACKENDS)})"
-            )
-        return value
-    if spec.attr == "run_log":
-        return _validate_run_log(spec.default if raw is None else raw)
-    if spec.attr == "run_archive_clear_after_export":
-        try:
-            return _normalize_bool(spec.default if raw is None else raw) == "true"
-        except ValueError as exc:
-            raise ValueError(f"{spec.env_key}: {exc}") from exc
-    if spec.attr == "run_retention_days":
-        try:
-            return int(_validate_int(spec.default if raw is None else raw, minimum=0))
-        except ValueError as exc:
-            raise ValueError(f"RUN_RETENTION_DAYS: {exc}") from exc
+        return validated.strip() or spec.default
     if spec.attr == "reranker_model":
-        return _parse_reranker_model(raw if raw is not None else spec.default)
+        return _parse_reranker_model(validated)
     if spec.attr == "pdf_reader_fallback":
-        return parse_pdf_reader_fallback(raw)
+        return parse_pdf_reader_fallback(validated)
     if spec.attr == "context_window":
-        return _parse_context_window(raw)
+        return _parse_context_window(validated)
     if spec.attr == "llm_stages":
-        return parse_llm_stages(raw if raw is not None else spec.default)
+        return parse_llm_stages(validated)
     if spec.kind == "path":
-        return _path_from_raw(raw, spec.default)
+        return _path_from_raw(validated, spec.default)
     if spec.kind == "bool":
-        return _flag_from_raw(raw, spec.default)
+        return validated == "true"
     if spec.kind == "csv" and spec.attr in {"readers", "readers_disable"}:
-        return parse_reader_ids(raw if raw is not None else spec.default)
-    text = spec.default if raw is None else raw
-    if spec.attr in {"embedding_model", "collection_name"} and not str(text).strip():
-        raise ValueError(f"{spec.env_key} must be non-empty")
+        return parse_reader_ids(validated)
     if spec.kind == "int":
-        value = int(text)
-        if spec.attr == "ingest_batch_size":
-            return max(1, min(1024, value))
-        minimum = _LOAD_CLAMP_MIN.get(spec.attr)
-        if minimum is not None:
-            return max(minimum, value)
-        return value
+        return int(validated)
     if spec.kind == "float":
-        value = float(text)
-        if not math.isfinite(value):
-            raise ValueError(
-                f"{spec.env_key} must be a finite number, got {text!r}"
-            )
-        return value
-    return text
+        return float(validated)
+    return validated
 
 
 def _settings_from_raw(
@@ -827,10 +824,10 @@ def _settings_from_raw(
     for spec in CONFIG_SPECS:
         raw = raw_for(spec)
         if spec.attr == "language_packs":
-            language_raw = raw if raw is not None else spec.default
+            language_raw = _validated_loaded(spec, raw)
             continue
         if spec.attr == "context_packs":
-            context_raw = raw if raw is not None else spec.default
+            context_raw = _validated_loaded(spec, raw)
             continue
         values[spec.attr] = _parse_loaded(spec, raw)
     if activate_packs:
@@ -842,6 +839,7 @@ def _settings_from_raw(
         context_packs = parse_context_packs(context_raw)
     values["language_packs"] = language_packs
     values["context_packs"] = context_packs
+    _validate_chunk_pair(values["chunk_size"], values["chunk_overlap"])
     return values
 
 
@@ -1007,20 +1005,14 @@ def apply_query_overrides(settings: Settings, **overrides: Any) -> Settings:
             continue
         if attr not in QUERY_OVERRIDE_BOUNDS:
             raise ValueError(f"Unknown query override {attr!r}")
-        minimum, maximum = QUERY_OVERRIDE_BOUNDS[attr]
         spec = SPEC_BY_ATTR[attr]
-        number: float | int
-        if spec.kind == "int":
-            number = int(value)
-        else:
-            number = float(value)
-            if not math.isfinite(number):
-                raise ValueError(f"{attr} must be a finite number, got {value!r}")
-        if minimum is not None and number < minimum:
-            raise ValueError(f"{attr} must be >= {minimum}, got {number}")
-        if maximum is not None and number > maximum:
-            raise ValueError(f"{attr} must be <= {maximum}, got {number}")
-        updates[attr] = number
+        if isinstance(value, bool):
+            raise ValueError(f"{attr} must be a number, got {value!r}")
+        try:
+            validated = spec.validate(str(value))
+        except ValueError as exc:
+            raise ValueError(f"{attr}: {exc}") from exc
+        updates[attr] = int(validated) if spec.kind == "int" else float(validated)
     if not updates:
         return settings
     return replace(settings, **updates)

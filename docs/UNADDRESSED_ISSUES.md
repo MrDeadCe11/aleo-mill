@@ -23,3 +23,7 @@ Known issues deferred during the private data hardening plan. Review them once t
 
 - [ ] **Extract caps apply only when a file is read.** Lowering `INGEST_MAX_PAGES` or `INGEST_MAX_EXTRACTED_BYTES` does not restamp the index or re-read an unchanged file.
 - [ ] **Compare does not reorder files reader-first.** Persistent workers still reuse a reader across compare calls, but `src/grain/compare.py` is outside the 5B file list, so compare keeps its existing file order.
+
+## 6A — Validation and retrieval budgets
+
+- [ ] **`filter_score` still ignores BM25 when cosine is present.** Retrieve now keeps the BM25 score on an overlapping hit, but candidate ranking still uses cosine until an eval decides otherwise.

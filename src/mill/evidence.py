@@ -237,6 +237,7 @@ def filter_candidates(
     overlap_weight: float = DEFAULT_FILTER_OVERLAP_WEIGHT,
     table_penalty: float = DEFAULT_ROLE_PENALTY_TABLE,
     noise_penalty: float = DEFAULT_ROLE_PENALTY_NOISE,
+    truncated: list[str] | None = None,
 ) -> list[str]:
     """Rank candidates by score and drop anything below min_score (fail closed)."""
     if not ids:
@@ -261,4 +262,7 @@ def filter_candidates(
         key=lambda item: item[0],
         reverse=True,
     )
-    return [sid for score, sid in ranked if score >= min_score][:limit]
+    kept = [sid for score, sid in ranked if score >= min_score]
+    if truncated is not None and len(kept) > limit:
+        truncated.append("filter_precap")
+    return kept[:limit]
