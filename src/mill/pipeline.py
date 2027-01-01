@@ -264,6 +264,7 @@ def run_query(
                 table_penalty=settings.role_penalty_table,
                 noise_penalty=settings.role_penalty_noise,
                 truncated=truncated,
+                hygiene=getattr(mill, "hygiene", None),
             )
             status(f"Filtered to {len(filtered)} passages.")
             if not filtered:

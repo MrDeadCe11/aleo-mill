@@ -13,7 +13,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from grain.packs import active as active_language
+from grain.packs import ActiveHygiene, resolve_hygiene
 
 # Soft hyphen + common Latin ligatures → expanded forms.
 _LIGATURES = str.maketrans(
@@ -62,9 +62,9 @@ def normalize_text(text: str) -> str:
     return out
 
 
-def tokenize(text: str) -> list[str]:
-    """Unicode word tokens (letters/digits), casefolded; stopwords from active packs."""
-    stops = active_language().stopwords
+def tokenize(text: str, hygiene: ActiveHygiene | None = None) -> list[str]:
+    """Unicode word tokens (letters/digits), casefolded; stopwords from packs."""
+    stops = resolve_hygiene(hygiene).stopwords
     return [
         tok
         for tok in _TOKEN.findall(text.casefold())
@@ -72,8 +72,8 @@ def tokenize(text: str) -> list[str]:
     ]
 
 
-def infer_role(text: str) -> str:
-    """Chunk role: layout cues in core, language cues from active packs."""
+def infer_role(text: str, hygiene: ActiveHygiene | None = None) -> str:
+    """Chunk role: layout cues in core, language cues from packs."""
     sample = (text or "").strip()
     if not sample:
         return "body"
@@ -88,7 +88,7 @@ def infer_role(text: str) -> str:
         and len(sample) < 800
     ):
         return "boilerplate"
-    pack_role = active_language().infer_role(sample)
+    pack_role = resolve_hygiene(hygiene).infer_role(sample)
     if pack_role:
         return pack_role
     return "body"

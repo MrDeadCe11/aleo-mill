@@ -122,13 +122,10 @@ def failed_extract_cap_retry(
     return False
 
 
-def _activate_packs(settings) -> None:
-    from grain.packs import activate
+def _hygiene_for(settings):
+    from grain.packs import hygiene_from_settings
 
-    activate(
-        getattr(settings, "language_packs", ("en",)),
-        getattr(settings, "context_packs", ("base",)),
-    )
+    return hygiene_from_settings(settings)
 
 
 def _accept_corpus_path(path: Path, raw_docs_dir: Path) -> Path | None:
@@ -656,7 +653,7 @@ class Ingestor:
         plan=None,
     ):
         self.settings = settings
-        _activate_packs(settings)
+        self.hygiene = _hygiene_for(settings)
         self.paths = list(paths) if paths else []
         self.plan = plan
         self._reconcile = plan is None and not self.paths
@@ -740,7 +737,7 @@ class Ingestor:
                     "page_number": page_number,
                     "ordinal": ordinal,
                     "chunk": text,
-                    "role": infer_role(text),
+                    "role": infer_role(text, self.hygiene),
                     "headings": crumb,
                     "id": span_id(source_key, page_number, ordinal, text),
                 }
@@ -849,7 +846,9 @@ class Ingestor:
         source = str(chunks[0]["path"])
         self.store.delete_needles_for_source(source)
         self.store.upsert_needles(
-            needles_for_chunk_dicts(chunks, self._needle_policy_cached())
+            needles_for_chunk_dicts(
+                chunks, self._needle_policy_cached(), hygiene=self.hygiene
+            )
         )
 
     def _run_rebuild_bakeoff(

@@ -107,10 +107,10 @@ class Mill:
     """
 
     def __init__(self, settings: Settings) -> None:
-        from grain.packs import activate
+        from grain.packs import hygiene_from_settings
 
         self._settings = settings
-        activate(settings.language_packs, settings.context_packs)
+        self._hygiene = hygiene_from_settings(settings)
         apply_offline_env(settings.allow_external_calls)
         self._embeddings: LocalEmbeddings | None = None
         self._reranker: LocalReranker | None = None
@@ -127,9 +127,13 @@ class Mill:
     def settings(self) -> Settings:
         return self._settings
 
+    @property
+    def hygiene(self):
+        return self._hygiene
+
     def apply_settings(self, settings: Settings) -> None:
         """Swap query-time settings. Corpus identity changes drop the store and caches."""
-        from grain.packs import activate
+        from grain.packs import hygiene_from_settings
 
         incoming = settings
         if self._chat_probed:
@@ -153,7 +157,7 @@ class Mill:
             self._needle_overrides = None
             self._needle_phrases = None
         self._settings = incoming
-        activate(incoming.language_packs, incoming.context_packs)
+        self._hygiene = hygiene_from_settings(incoming)
         apply_offline_env(incoming.allow_external_calls)
         self._profile_resolved = False
 
@@ -383,6 +387,7 @@ class Mill:
             max_df_fraction=max_df_fraction,
             on_status=on_status,
             on_progress=on_progress,
+            hygiene=self.hygiene,
         )
         path = write_discovered(self.settings, candidates)
         return candidates, path
@@ -402,6 +407,7 @@ class Mill:
             overrides=ov,
             on_status=on_status,
             on_progress=on_progress,
+            hygiene=self.hygiene,
         )
         checkout = getattr(self.store, "checkout_latest", None)
         if callable(checkout):
@@ -438,6 +444,7 @@ class Mill:
             needle_phrases=self.needle_phrases(),
             needle_overrides=self.needle_overrides(),
             truncated=truncated,
+            hygiene=self.hygiene,
         )
 
     def query(

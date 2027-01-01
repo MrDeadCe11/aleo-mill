@@ -16,7 +16,13 @@ from grain.needles import (
     phrase_in_text,
     register_extractor,
 )
-from grain.needles import NeedleOverrides, keys_from_query_with_overrides
+from grain.needles import NeedleOverrides, canonical_needle_key, keys_from_query_with_overrides
+from grain.needles.review import (
+    DiscoveredCandidate,
+    NeedlePolicy,
+    _accepted_layer2_keys,
+    needles_for_span,
+)
 from grain.retrieve import retrieve
 from grain.store import open_store_for_write
 from mill.config import Settings
@@ -103,6 +109,169 @@ class NeedleExtractTests(unittest.TestCase):
             ),
         )
         self.assertNotIn("pm", keys)
+
+    def test_canonical_key_drops_excluded_alias_and_target(self):
+        self.assertEqual(
+            canonical_needle_key("lock-out", aliases={"lock-out": "loto"}),
+            "loto",
+        )
+        self.assertIsNone(canonical_needle_key("LOTO", exclude={"loto"}))
+        self.assertIsNone(
+            canonical_needle_key(
+                "lock-out", exclude={"lock-out"}, aliases={"lock-out": "loto"}
+            )
+        )
+        self.assertIsNone(
+            canonical_needle_key(
+                "lock-out", exclude={"loto"}, aliases={"lock-out": "loto"}
+            )
+        )
+
+    def test_excluded_layer1_key_stays_out_of_query_and_index(self):
+        overrides = NeedleOverrides(exclude={"loto"})
+        keys = keys_from_query_with_overrides(
+            "Follow LOTO 1910.147",
+            overrides=overrides,
+        )
+        self.assertIn("1910.147", keys)
+        self.assertNotIn("loto", keys)
+        indexed = needles_for_span(
+            "Follow LOTO before service.",
+            span_id="s1",
+            source="a.txt",
+            policy=NeedlePolicy(overrides=overrides, layer2={}, include_keys={}),
+        )
+        self.assertFalse(any(n.key == "loto" for n in indexed))
+
+    def test_excluded_alias_does_not_emit_canonical(self):
+        overrides = NeedleOverrides(
+            exclude={"lock-out"},
+            aliases={"lock-out": "loto"},
+            include=[
+                {
+                    "raw": "lock-out",
+                    "key": "loto",
+                    "kind": "custom",
+                    "aliases": ["lock-out"],
+                }
+            ],
+        )
+        keys = keys_from_query_with_overrides(
+            "Follow lock-out 1910.147",
+            overrides=overrides,
+        )
+        self.assertIn("1910.147", keys)
+        self.assertNotIn("loto", keys)
+        self.assertNotIn("lock-out", keys)
+        indexed = needles_for_span(
+            "Follow lock-out before service.",
+            span_id="s1",
+            source="a.txt",
+            policy=NeedlePolicy(
+                overrides=overrides,
+                layer2={},
+                include_keys={"loto": overrides.include[0]},
+            ),
+        )
+        self.assertFalse(any(n.key in {"loto", "lock-out"} for n in indexed))
+        self.assertNotIn("lock-out", NeedlePolicy(
+            overrides=overrides, layer2={}, include_keys={"loto": overrides.include[0]}
+        ).phrase_keys)
+
+    def test_excluded_canonical_drops_alias_from_query_index_and_policy(self):
+        overrides = NeedleOverrides(
+            exclude={"loto"},
+            aliases={"lock-out": "loto", "lockout": "loto"},
+        )
+        keys = keys_from_query_with_overrides(
+            "Follow lock-out lockout 1910.147",
+            overrides=overrides,
+        )
+        self.assertIn("1910.147", keys)
+        self.assertNotIn("loto", keys)
+        self.assertNotIn("lock-out", keys)
+        indexed = needles_for_span(
+            "Follow lock-out before service.",
+            span_id="s1",
+            source="a.txt",
+            policy=NeedlePolicy(overrides=overrides, layer2={}, include_keys={}),
+        )
+        self.assertFalse(any(n.key in {"loto", "lock-out"} for n in indexed))
+        accepted = _accepted_layer2_keys(
+            [
+                DiscoveredCandidate(
+                    key="lock-out",
+                    kind="custom",
+                    df=2,
+                    count=2,
+                    samples=("lock-out",),
+                    layer=2,
+                )
+            ],
+            overrides,
+        )
+        self.assertEqual(accepted, {})
+        policy = NeedlePolicy(
+            overrides=overrides,
+            layer2={},
+            include_keys={},
+        )
+        self.assertNotIn("loto", policy.phrase_keys)
+        self.assertNotIn("lock-out", policy.phrase_keys)
+
+    def test_include_raw_and_alias_map_to_key_without_alias_table(self):
+        overrides = NeedleOverrides(
+            include=[
+                {
+                    "raw": "lockout tagout",
+                    "key": "loto",
+                    "kind": "custom",
+                    "aliases": ["lock-out"],
+                }
+            ],
+        )
+        keys = keys_from_query_with_overrides(
+            "Follow lockout tagout and lock-out",
+            overrides=overrides,
+        )
+        self.assertIn("loto", keys)
+        indexed = needles_for_span(
+            "Perform lockout tagout before service.",
+            span_id="s1",
+            source="a.txt",
+            policy=NeedlePolicy(
+                overrides=overrides,
+                layer2={},
+                include_keys={"loto": overrides.include[0]},
+            ),
+        )
+        self.assertTrue(any(n.key == "loto" for n in indexed))
+
+        excluded = NeedleOverrides(
+            exclude={"lock-out"},
+            include=overrides.include,
+        )
+        keys = keys_from_query_with_overrides(
+            "Follow lock-out",
+            overrides=excluded,
+        )
+        self.assertNotIn("loto", keys)
+
+    def test_blank_discover_sample_does_not_drop_candidate(self):
+        accepted = _accepted_layer2_keys(
+            [
+                DiscoveredCandidate(
+                    key="bay 4",
+                    kind="custom",
+                    df=2,
+                    count=2,
+                    samples=("", "Bay 4"),
+                    layer=2,
+                )
+            ],
+            NeedleOverrides(),
+        )
+        self.assertEqual(accepted, {"bay 4": "custom"})
 
     def test_register_extractor_plugin(self):
         def shelfmarks(text: str):

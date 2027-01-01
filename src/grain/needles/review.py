@@ -16,7 +16,13 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from grain.needles.extract import extract_needles
-from grain.needles.model import Needle, normalize_needle, phrase_in_text
+from grain.needles.model import (
+    Needle,
+    canonical_needle_key,
+    normalize_needle,
+    phrase_in_text,
+)
+from grain.packs import ActiveHygiene, hygiene_from_settings, resolve_hygiene
 from grain.store.corpus import (
     CorpusError,
     CorpusNotInitialized,
@@ -267,10 +273,11 @@ def save_applied_phrases(settings: Settings, phrases: Sequence[str]) -> Path:
     return phrases_path(settings)
 
 
-def _layer2_candidates(text: str) -> list[tuple[str, str, str]]:
-    """Layer-2 shapes: active language packs + structural odd tokens."""
-    from grain.packs import active as active_language
-
+def _layer2_candidates(
+    text: str, hygiene: ActiveHygiene | None = None
+) -> list[tuple[str, str, str]]:
+    """Layer-2 shapes: language packs + structural odd tokens."""
+    hyg = resolve_hygiene(hygiene)
     found: list[tuple[str, str, str]] = []
     seen: set[str] = set()
 
@@ -281,7 +288,7 @@ def _layer2_candidates(text: str) -> list[tuple[str, str, str]]:
         seen.add(key)
         found.append((raw.strip(), kind, key))
 
-    for raw, kind, key in active_language().layer2_candidates(text or ""):
+    for raw, kind, key in hyg.layer2_candidates(text or ""):
         if key in seen:
             continue
         seen.add(key)
@@ -289,7 +296,7 @@ def _layer2_candidates(text: str) -> list[tuple[str, str, str]]:
 
     for match in _ODD_TOKEN.finditer(text or ""):
         raw = match.group(0)
-        if extract_needles(raw):
+        if extract_needles(raw, hygiene=hyg):
             continue
         add(raw, "custom")
     return found
@@ -335,9 +342,15 @@ def discover_needles(
     max_df_fraction: float = 0.2,
     on_status=None,
     on_progress=None,
+    hygiene: ActiveHygiene | None = None,
 ) -> list[DiscoveredCandidate]:
     """Scan spans; return Layer-1 corpus stats + Layer-2 candidates in the df band."""
     from mill.progress import notify
+
+    if hygiene is None:
+        store_settings = getattr(store, "settings", None)
+        if store_settings is not None:
+            hygiene = hygiene_from_settings(store_settings)
 
     doc_numbers: dict[str, int] = {}
     stats: dict[tuple[str, str, int], _Tally] = {}
@@ -375,9 +388,9 @@ def discover_needles(
         text = str(row.get("text") or "")
         if not text.strip():
             continue
-        for needle in extract_needles(text):
+        for needle in extract_needles(text, hygiene=hygiene):
             bump(needle.key, needle.kind, 1, needle.raw, doc)
-        for raw, kind, key in _layer2_candidates(text):
+        for raw, kind, key in _layer2_candidates(text, hygiene):
             bump(key, kind, 2, raw, doc)
     if seen > reported:
         report(seen, seen)
@@ -481,9 +494,12 @@ def _accepted_layer2_keys(
     for cand in discovered:
         if cand.layer != 2:
             continue
-        if overrides.is_excluded(cand.key):
+        if _canonical_from_overrides(cand.key, overrides) is None:
             continue
-        if any(overrides.is_excluded(s) for s in cand.samples):
+        if any(
+            normalize_needle(s) and _canonical_from_overrides(s, overrides) is None
+            for s in cand.samples
+        ):
             continue
         accepted[cand.key] = cand.kind
     return accepted
@@ -499,10 +515,29 @@ class NeedlePolicy:
 
     @property
     def phrase_keys(self) -> set[str]:
-        keys: set[str] = set(self.layer2)
-        keys.update(self.include_keys)
-        keys.update(self.overrides.aliases.keys())
-        keys.update(self.overrides.aliases.values())
+        keys: set[str] = set()
+
+        def keep(surface: str) -> None:
+            if (
+                canonical_needle_key(
+                    surface,
+                    exclude=self.overrides.exclude,
+                    aliases=self.overrides.aliases,
+                )
+                is None
+            ):
+                return
+            norm = normalize_needle(surface)
+            if norm:
+                keys.add(norm)
+
+        for key in self.layer2:
+            keep(key)
+        for key in self.include_keys:
+            keep(key)
+        for alias, canonical in self.overrides.aliases.items():
+            keep(alias)
+            keep(canonical)
         return keys
 
 
@@ -519,10 +554,26 @@ def load_needle_policy(
     include_keys: dict[str, dict[str, Any]] = {}
     for item in ov.include:
         key = normalize_needle(str(item.get("key") or ""))
-        if not key or ov.is_excluded(key):
+        if not key or _canonical_from_overrides(key, ov) is None:
             continue
         include_keys[key] = item
     return NeedlePolicy(overrides=ov, layer2=layer2, include_keys=include_keys)
+
+
+def _canonical_from_overrides(raw: str, overrides: NeedleOverrides) -> str | None:
+    return canonical_needle_key(
+        raw, exclude=overrides.exclude, aliases=overrides.aliases
+    )
+
+
+def _canonical_include_surface(
+    surface: str, key: str, overrides: NeedleOverrides
+) -> str | None:
+    """Map an include surface to its canonical key unless the surface is excluded."""
+    if not surface or overrides.is_excluded(surface):
+        return None
+    mapped = overrides.aliases.get(normalize_needle(surface), key)
+    return _canonical_from_overrides(mapped, overrides)
 
 
 def needles_for_span(
@@ -531,6 +582,7 @@ def needles_for_span(
     span_id: str,
     source: str,
     policy: NeedlePolicy,
+    hygiene: ActiveHygiene | None = None,
 ) -> list[Needle]:
     """Build Layer-1 + Layer-2 + include needles for one span (shared by apply/ingest)."""
     if not (text or "").strip() or not span_id:
@@ -546,57 +598,60 @@ def needles_for_span(
         seen.add(rid)
         out.append(needle)
 
-    for needle in extract_needles(text, span_id=span_id, source=source):
-        if overrides.is_excluded(needle.key) or overrides.is_excluded(needle.raw):
-            continue
-        canonical = overrides.aliases.get(needle.key, needle.key)
-        if canonical != needle.key:
-            add(
-                Needle(
-                    key=canonical,
-                    raw=needle.raw,
-                    kind=needle.kind,
-                    span_id=span_id,
-                    source=source,
-                )
+    def add_canonical(raw_key: str, raw: str, kind: str) -> None:
+        canonical = _canonical_from_overrides(raw_key, overrides)
+        if canonical is None:
+            return
+        add(
+            Needle(
+                key=canonical,
+                raw=raw,
+                kind=kind,
+                span_id=span_id,
+                source=source,
             )
-        else:
-            add(needle)
+        )
+
+    for needle in extract_needles(
+        text, span_id=span_id, source=source, hygiene=hygiene
+    ):
+        if needle.raw and _canonical_from_overrides(needle.raw, overrides) is None:
+            continue
+        add_canonical(needle.key, needle.raw, needle.kind)
 
     # Intersect Layer-2 extractors on this span with accepted keys (avoid full key scan).
     if policy.layer2:
-        for raw, kind, key in _layer2_candidates(text):
+        for raw, kind, key in _layer2_candidates(text, hygiene):
             accepted_kind = policy.layer2.get(key)
             if not accepted_kind:
                 continue
-            add(
-                Needle(
-                    key=key,
-                    raw=raw,
-                    kind=accepted_kind or kind,
-                    span_id=span_id,
-                    source=source,
-                )
-            )
+            add_canonical(key, raw, accepted_kind or kind)
 
     for key, item in policy.include_keys.items():
-        surfaces = [str(item.get("raw") or key), key, *(item.get("aliases") or [])]
-        if any(phrase_in_text(s, text) for s in surfaces if s):
-            add(
-                Needle(
-                    key=key,
-                    raw=str(item.get("raw") or key),
-                    kind=str(item.get("kind") or "custom"),
-                    span_id=span_id,
-                    source=source,
+        raw = str(item.get("raw") or key)
+        kind = str(item.get("kind") or "custom")
+        surfaces = [raw, key, *(item.get("aliases") or [])]
+        for surface in surfaces:
+            if surface and phrase_in_text(str(surface), text):
+                canonical = _canonical_include_surface(str(surface), key, overrides)
+                if canonical is None:
+                    continue
+                add(
+                    Needle(
+                        key=canonical,
+                        raw=raw,
+                        kind=kind,
+                        span_id=span_id,
+                        source=source,
+                    )
                 )
-            )
     return out
 
 
 def needles_for_chunk_dicts(
     chunks: Sequence[dict[str, Any]],
     policy: NeedlePolicy,
+    hygiene: ActiveHygiene | None = None,
 ) -> list[Needle]:
     """Build needles for ingest chunk dicts using the shared policy."""
     out: list[Needle] = []
@@ -610,6 +665,7 @@ def needles_for_chunk_dicts(
                 span_id=str(chunk.get("id") or ""),
                 source=str(chunk.get("path") or ""),
                 policy=policy,
+                hygiene=hygiene,
             )
         )
     return out
@@ -623,14 +679,11 @@ def apply_needles(
     discovered: Sequence[DiscoveredCandidate] | None = None,
     on_status=None,
     on_progress=None,
+    hygiene: ActiveHygiene | None = None,
 ) -> dict[str, int]:
     """Rebuild needles table from spans + Layer-2/overrides. No re-embed."""
-    from grain.packs import activate
-
-    activate(
-        getattr(settings, "language_packs", ("en",)),
-        getattr(settings, "context_packs", ("base",)),
-    )
+    if hygiene is None:
+        hygiene = hygiene_from_settings(settings)
 
     def collect(active_policy) -> tuple[list[Needle], int]:
         collected: list[Needle] = []
@@ -661,6 +714,7 @@ def apply_needles(
                     span_id=str(row.get("id") or ""),
                     source=str(row.get("source") or ""),
                     policy=active_policy,
+                    hygiene=hygiene,
                 )
             )
         return collected, span_count
@@ -705,42 +759,47 @@ def keys_from_query_with_overrides(
     *,
     phrases: Sequence[str] | None = None,
     overrides: NeedleOverrides | None = None,
+    hygiene: ActiveHygiene | None = None,
 ) -> list[str]:
     """Layer-1 keys + phrase/alias hits from applied overrides."""
     from grain.needles.extract import keys_from_query
 
-    keys = keys_from_query(query)
-    seen = set(keys)
     overrides = overrides or NeedleOverrides()
+    keys: list[str] = []
+    seen: set[str] = set()
 
-    def add(key: str) -> None:
-        key = normalize_needle(key)
-        if not key or key in seen or overrides.is_excluded(key):
-            return
-        # Fold aliases to canonical
-        key = overrides.aliases.get(key, key)
-        if key in seen:
+    def add(surface: str) -> None:
+        key = _canonical_from_overrides(surface, overrides)
+        if not key or key in seen:
             return
         seen.add(key)
         keys.append(key)
 
+    for key in keys_from_query(query, hygiene=hygiene):
+        add(key)
+
     for phrase in phrases or []:
         p = normalize_needle(phrase)
         if p and phrase_in_text(p, query):
-            add(overrides.aliases.get(p, p))
+            add(p)
 
     for alias, canonical in overrides.aliases.items():
         if alias and phrase_in_text(alias, query):
+            add(alias)
+        if canonical and phrase_in_text(canonical, query):
             add(canonical)
 
     for item in overrides.include:
         raw = normalize_needle(str(item.get("raw") or ""))
         key = normalize_needle(str(item.get("key") or raw))
-        if raw and phrase_in_text(raw, query):
-            add(key)
-        for alias in item.get("aliases") or []:
-            a = normalize_needle(str(alias))
-            if a and phrase_in_text(a, query):
-                add(key)
+        surfaces = [raw, key, *(item.get("aliases") or [])]
+        for surface in surfaces:
+            text = normalize_needle(str(surface))
+            if not text or not phrase_in_text(text, query):
+                continue
+            canonical = _canonical_include_surface(text, key, overrides)
+            if canonical and canonical not in seen:
+                seen.add(canonical)
+                keys.append(canonical)
 
     return keys

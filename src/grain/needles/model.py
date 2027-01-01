@@ -46,6 +46,25 @@ def normalize_needle(raw: str) -> str:
     return " ".join(str(raw or "").casefold().split())
 
 
+def canonical_needle_key(
+    raw: str,
+    *,
+    exclude: set[str] | None = None,
+    aliases: dict[str, str] | None = None,
+) -> str | None:
+    """Normalize, drop excluded surfaces, alias, then drop excluded canonicals."""
+    key = normalize_needle(raw)
+    if not key:
+        return None
+    excluded = exclude or set()
+    if key in excluded:
+        return None
+    canonical = normalize_needle((aliases or {}).get(key, key))
+    if not canonical or canonical in excluded:
+        return None
+    return canonical
+
+
 @lru_cache(maxsize=4096)
 def _phrase_pattern(needle: str) -> re.Pattern[str]:
     parts = [re.escape(part) for part in needle.split() if part]

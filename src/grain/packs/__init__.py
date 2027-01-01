@@ -16,7 +16,7 @@ from grain.packs.language import EN
 
 _LANGUAGE: dict[str, Pack] = {}
 _CONTEXT: dict[str, Pack] = {}
-_ACTIVE: ActiveHygiene | None = None
+_DEFAULT_HYGIENE: ActiveHygiene | None = None
 
 DEFAULT_LANGUAGE_PACKS: tuple[str, ...] = ("en",)
 DEFAULT_CONTEXT_PACKS: tuple[str, ...] = ("base",)
@@ -114,8 +114,7 @@ def activate(
     language_ids: Sequence[str] | None = None,
     context_ids: Sequence[str] | None = None,
 ) -> ActiveHygiene:
-    """Activate language + context packs. Defaults: `en` + `base`."""
-    global _ACTIVE
+    """Build a merged hygiene view. Defaults: `en` + `base`."""
     if language_ids is None:
         lang_ids, lang_default = DEFAULT_LANGUAGE_PACKS, [EN]
     else:
@@ -138,7 +137,7 @@ def activate(
         stop |= set(pack.stopwords)
         query_stop |= set(pack.query_stopwords)
         acronym |= set(pack.acronym_stop)
-    _ACTIVE = ActiveHygiene(
+    return ActiveHygiene(
         language_ids=tuple(p.id for p in langs),
         context_ids=tuple(p.id for p in ctxs),
         stopwords=frozenset(stop),
@@ -146,14 +145,26 @@ def activate(
         acronym_stop=frozenset(acronym),
         packs=tuple(packs),
     )
-    return _ACTIVE
 
 
-def active() -> ActiveHygiene:
-    """Current packs; activates defaults (`en` + `base`) if unset."""
-    if _ACTIVE is None:
-        return activate(DEFAULT_LANGUAGE_PACKS, DEFAULT_CONTEXT_PACKS)
-    return _ACTIVE
+def default_hygiene() -> ActiveHygiene:
+    """Immutable default packs (`en` + `base`) for callers that omit hygiene."""
+    global _DEFAULT_HYGIENE
+    if _DEFAULT_HYGIENE is None:
+        _DEFAULT_HYGIENE = activate(DEFAULT_LANGUAGE_PACKS, DEFAULT_CONTEXT_PACKS)
+    return _DEFAULT_HYGIENE
+
+
+def hygiene_from_settings(settings) -> ActiveHygiene:
+    """Build hygiene from settings pack ids. Does not store process state."""
+    return activate(
+        getattr(settings, "language_packs", DEFAULT_LANGUAGE_PACKS),
+        getattr(settings, "context_packs", DEFAULT_CONTEXT_PACKS),
+    )
+
+
+def resolve_hygiene(hygiene: ActiveHygiene | None) -> ActiveHygiene:
+    return default_hygiene() if hygiene is None else hygiene
 
 
 def parse_pack_ids(

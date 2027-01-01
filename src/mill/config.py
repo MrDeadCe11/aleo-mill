@@ -322,16 +322,13 @@ def _parse_context_window(raw: str | None) -> int | None:
     return int(str(raw).strip())
 
 
-def _parse_packs_and_activate(
+def _parse_packs(
     language_raw: str | None,
     context_raw: str | None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    from grain.packs import activate, parse_context_packs, parse_language_packs
+    from grain.packs import parse_context_packs, parse_language_packs
 
-    languages = parse_language_packs(language_raw)
-    contexts = parse_context_packs(context_raw)
-    activate(languages, contexts)
-    return languages, contexts
+    return parse_language_packs(language_raw), parse_context_packs(context_raw)
 
 
 def _csv(values: tuple[str, ...] | list[str]) -> str:
@@ -815,8 +812,6 @@ def _parse_loaded(spec: ConfigSpec, raw: str | None) -> Any:
 
 def _settings_from_raw(
     raw_for: Callable[[ConfigSpec], str | None],
-    *,
-    activate_packs: bool,
 ) -> dict[str, Any]:
     values: dict[str, Any] = {}
     language_raw = None
@@ -830,13 +825,7 @@ def _settings_from_raw(
             context_raw = _validated_loaded(spec, raw)
             continue
         values[spec.attr] = _parse_loaded(spec, raw)
-    if activate_packs:
-        language_packs, context_packs = _parse_packs_and_activate(language_raw, context_raw)
-    else:
-        from grain.packs import parse_context_packs, parse_language_packs
-
-        language_packs = parse_language_packs(language_raw)
-        context_packs = parse_context_packs(context_raw)
+    language_packs, context_packs = _parse_packs(language_raw, context_raw)
     values["language_packs"] = language_packs
     values["context_packs"] = context_packs
     _validate_chunk_pair(values["chunk_size"], values["chunk_overlap"])
@@ -855,7 +844,7 @@ def load_settings(
     win over both.
     """
     env_map = effective_env(dotenv_path=dotenv_path, overrides=overrides)
-    values = _settings_from_raw(lambda spec: env_map.get(spec.env_key), activate_packs=True)
+    values = _settings_from_raw(lambda spec: env_map.get(spec.env_key))
     values["llm_thinking_budget"] = thinking_budget_for(values["llm_model"])
     return Settings(**values)
 
@@ -866,7 +855,7 @@ def load_file_settings_from_map(env_map: dict[str, str]) -> Settings:
     def raw_for(spec: ConfigSpec) -> str | None:
         return env_map.get(spec.env_key)
 
-    values = _settings_from_raw(raw_for, activate_packs=False)
+    values = _settings_from_raw(raw_for)
     values["llm_thinking_budget"] = thinking_budget_for(values["llm_model"])
     return Settings(**values)
 

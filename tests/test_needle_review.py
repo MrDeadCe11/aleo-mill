@@ -19,7 +19,7 @@ from grain.needles import (
     needles_for_chunks,
     write_discovered,
 )
-from grain.packs import activate, active
+from grain.packs import activate
 from grain.retrieve import retrieve
 from grain.store import open_store_for_write
 from mill.config import Settings
@@ -98,10 +98,6 @@ def _seed_store(settings: Settings):
 
 
 class NeedleReviewTests(unittest.TestCase):
-    def setUp(self) -> None:
-        previous = active()
-        self.addCleanup(activate, previous.language_ids, previous.context_ids)
-
     def test_load_overrides_include_exclude_aliases(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "needles.yaml"
@@ -134,10 +130,12 @@ class NeedleReviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             settings = _settings(root)
-            activate(settings.language_packs, settings.context_packs)
+            hygiene = activate(settings.language_packs, settings.context_packs)
             store = _seed_store(settings)
 
-            candidates = discover_needles(store, min_df=2, max_df_fraction=0.9)
+            candidates = discover_needles(
+                store, min_df=2, max_df_fraction=0.9, hygiene=hygiene
+            )
             layer1 = [c for c in candidates if c.layer == 1]
             layer2 = [c for c in candidates if c.layer == 2]
             self.assertTrue(any(c.key == "sop-412" for c in layer1))
@@ -154,10 +152,12 @@ class NeedleReviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             settings = _settings(root)
-            activate(settings.language_packs, settings.context_packs)
+            hygiene = activate(settings.language_packs, settings.context_packs)
             store = _seed_store(settings)
 
-            candidates = discover_needles(store, min_df=2, max_df_fraction=0.9)
+            candidates = discover_needles(
+                store, min_df=2, max_df_fraction=0.9, hygiene=hygiene
+            )
             write_discovered(settings, candidates)
 
             overrides = NeedleOverrides(
@@ -222,9 +222,11 @@ class NeedleReviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             settings = _settings(root)
-            activate(settings.language_packs, settings.context_packs)
+            hygiene = activate(settings.language_packs, settings.context_packs)
             store = _seed_store(settings)
-            candidates = discover_needles(store, min_df=2, max_df_fraction=0.9)
+            candidates = discover_needles(
+                store, min_df=2, max_df_fraction=0.9, hygiene=hygiene
+            )
             write_discovered(settings, candidates)
             apply_needles(store, settings, overrides=NeedleOverrides())
 
@@ -290,7 +292,6 @@ class NeedleReviewTests(unittest.TestCase):
     def test_apply_needles_bumps_revision_and_commits_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = _settings(Path(tmp))
-            activate(settings.language_packs, settings.context_packs)
             store = _seed_store(settings)
             try:
                 before = int(
@@ -326,7 +327,6 @@ class NeedleReviewTests(unittest.TestCase):
     def test_apply_needles_rolls_back_overrides_with_the_transaction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = _settings(Path(tmp))
-            activate(settings.language_packs, settings.context_packs)
             store = _seed_store(settings)
             try:
                 before = load_overrides(settings)
@@ -347,7 +347,7 @@ class NeedleReviewTests(unittest.TestCase):
                 store.close()
 
 
-def _reference_discover(spans, *, min_df, max_df_fraction):
+def _reference_discover(spans, *, min_df, max_df_fraction, hygiene):
     """The pre-streaming algorithm, kept as an oracle."""
     from grain.needles import review
     from grain.needles.extract import extract_needles
@@ -370,9 +370,9 @@ def _reference_discover(spans, *, min_df, max_df_fraction):
         text, source = str(row.get("text") or ""), str(row.get("source") or "")
         if not text.strip():
             continue
-        for needle in extract_needles(text):
+        for needle in extract_needles(text, hygiene=hygiene):
             bump(needle.key, needle.kind, 1, needle.raw, source)
-        for raw, kind, key in review._layer2_candidates(text):
+        for raw, kind, key in review._layer2_candidates(text, hygiene):
             bump(key, kind, 2, raw, source)
     out = []
     for (key, kind, layer), slot in stats.items():
@@ -400,9 +400,7 @@ class _StreamStore:
 
 class StreamingDiscoveryTests(unittest.TestCase):
     def setUp(self):
-        previous = active()
-        self.addCleanup(activate, previous.language_ids, previous.context_ids)
-        activate(("en",), ("base", "industrial"))
+        self.hygiene = activate(("en",), ("base", "industrial"))
 
     def _rows(self):
         import random
@@ -432,11 +430,21 @@ class StreamingDiscoveryTests(unittest.TestCase):
         for rows in (grouped, mixed, []):
             for min_df, fraction in ((0, 0.5), (1, 1.0), (2, 0.2), (3, 0.6)):
                 with self.subTest(n=len(rows), min_df=min_df, fraction=fraction):
-                    expected = _reference_discover(rows, min_df=min_df, max_df_fraction=fraction)
-                    got = discover_needles(_StreamStore(rows), min_df=min_df, max_df_fraction=fraction)
+                    expected = _reference_discover(
+                        rows,
+                        min_df=min_df,
+                        max_df_fraction=fraction,
+                        hygiene=self.hygiene,
+                    )
+                    got = discover_needles(
+                        _StreamStore(rows),
+                        min_df=min_df,
+                        max_df_fraction=fraction,
+                        hygiene=self.hygiene,
+                    )
                     self.assertEqual(got, expected)
         self.assertTrue(any(c.layer == 2 for c in discover_needles(
-            _StreamStore(grouped), min_df=2, max_df_fraction=1.0)))
+            _StreamStore(grouped), min_df=2, max_df_fraction=1.0, hygiene=self.hygiene)))
 
     def test_discovery_consumes_spans_as_they_arrive(self):
         from grain.needles import review
@@ -446,8 +454,8 @@ class StreamingDiscoveryTests(unittest.TestCase):
         real = review._layer2_candidates
         events = []
         with patch.object(review, "_layer2_candidates",
-                          lambda text: seen.append(store.pulled) or real(text)):
-            discover_needles(store, on_progress=events.append)
+                          lambda text, hygiene=None: seen.append(store.pulled) or real(text, hygiene)):
+            discover_needles(store, on_progress=events.append, hygiene=self.hygiene)
         self.assertLessEqual(seen[0], 7)
         self.assertEqual((events[0].current, events[0].total), (1, len(store.rows)))
         self.assertEqual((events[-1].current, events[-1].total), (len(store.rows), len(store.rows)))

@@ -7,7 +7,12 @@ from grain.needles.extract import (
     needles_for_chunks,
     register_extractor,
 )
-from grain.needles.model import Needle, normalize_needle, phrase_in_text
+from grain.needles.model import (
+    Needle,
+    canonical_needle_key,
+    normalize_needle,
+    phrase_in_text,
+)
 from grain.needles.review import (
     DiscoveredCandidate,
     NeedleOverrides,
@@ -49,6 +54,7 @@ __all__ = [
     "needles_for_chunk_dicts",
     "needles_for_chunks",
     "needles_for_span",
+    "canonical_needle_key",
     "normalize_needle",
     "overrides_path",
     "phrase_in_text",

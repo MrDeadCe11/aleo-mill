@@ -43,7 +43,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 |---|---|
 | `grain/readers/` | `DocumentReader` registry; `builtin/` extractors; optional PDF modules each in their own file (`docling.py`, `marker.py`, `mineru.py`, `unstructured.py`, `pymupdf4llm.py`) |
 | `grain/hygiene.py` | NFKC/ligature/de-hyphen, Unicode tokenize, layout roles, header/footer strip, path guards, diversity |
-| `grain/packs/` | `language/` + `context/` packs; `LANGUAGE_PACKS` (default `en`) / `CONTEXT_PACKS` (default `base`) |
+| `grain/packs/` | `language/` + `context/` packs; `LANGUAGE_PACKS` (default `en`) / `CONTEXT_PACKS` (default `base`). Each `Mill` owns its merged hygiene; packs are not process-global |
 | `grain/spans.py` | Content-addressed `span_id`, `SpanRef` builders |
 | `grain/expand.py` | Query-time `resolve(..., expand=True)` section context, heading-bounded. Reads neighbors outward from the hit in `(page, ordinal, id)` order, in small batches, until the section or char budget ends |
 | `grain/bbox.py` | On-demand `resolve()` page-local boxes from the active structure sidecar |
@@ -51,7 +51,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `grain/changes.py` | `ChangeBatch` validation, reconciliation diffs, and `ingest_changes` incremental apply; empty batches do not scan |
 | `grain/embeddings.py` | Local SentenceTransformer embedder, loaded by path from the verified model store |
 | `grain/store/` | `SpanStore` protocol + `CorpusStore` (Lance `spans` generation, SQLite documents/needles/meta) |
-| `grain/needles/` | Layer-1 extractors, Layer-2 discover over streamed spans, HITL overrides, apply, query matcher |
+| `grain/needles/` | Layer-1 extractors, Layer-2 discover over streamed spans, HITL overrides, apply, query matcher. Indexing and queries share `canonical_needle_key` (normalize, exclude, alias, exclude canonical) |
 | `grain/rerank.py` | Local CrossEncoder reranker, loaded the same way |
 | `grain/procenv.py` | Allowlisted child-process environments (`tool`, `worker`, `desktop` profiles); one-way Hugging Face offline switch; library telemetry always off |
 | `grain/retrieve.py` | Hybrid retrieval: vector + FTS + needle lookup. A hit found by both cosine and BM25 keeps both scores |

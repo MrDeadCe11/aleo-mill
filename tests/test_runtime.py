@@ -13,6 +13,19 @@ from mill.config import ChatProbe, Settings
 from mill.runtime import Mill, WarmupReport
 
 
+def _unit(v: list[float]) -> list[float]:
+    n = sum(x * x for x in v) ** 0.5 or 1.0
+    return [x / n for x in v]
+
+
+class _FakeRuntimeEmbeddings:
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [_unit([1.0, 0.0, 0.0, 0.0]) for _ in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return _unit([1.0, 0.0, 0.0, 0.0])
+
+
 def _settings(tmp: Path) -> Settings:
     return Settings(
         openai_base_url="http://127.0.0.1:8888/v1",
@@ -406,6 +419,87 @@ class RuntimeTests(unittest.TestCase):
                 client.close.assert_called()
                 self.assertFalse(mill.chat_ready)
                 self.assertEqual(mill.settings, incoming)
+
+    def test_two_mills_keep_independent_packs_under_threads(self):
+        import threading
+
+        from mill.evidence import query_terms
+
+        industrial_text = "Equipment ID: UNIT-99A\nWork near Bay 4. Follow SOP-412."
+        with tempfile.TemporaryDirectory() as left, tempfile.TemporaryDirectory() as right:
+            base = replace(
+                _settings(Path(left)),
+                llm_model="test",
+                language_packs=("en",),
+                context_packs=("base",),
+                reranker_model=None,
+                min_cosine=0.0,
+            )
+            industrial = replace(
+                _settings(Path(right)),
+                llm_model="test",
+                language_packs=("en",),
+                context_packs=("base", "industrial"),
+                reranker_model=None,
+                min_cosine=0.0,
+            )
+            for settings in (base, industrial):
+                settings.raw_docs_dir.mkdir(parents=True)
+                (settings.raw_docs_dir / "a.txt").write_text(
+                    industrial_text, encoding="utf-8"
+                )
+                (settings.raw_docs_dir / "b.txt").write_text(
+                    industrial_text, encoding="utf-8"
+                )
+
+            mill_base = Mill(base)
+            mill_ind = Mill(industrial)
+            try:
+                mill_base._embeddings = _FakeRuntimeEmbeddings()
+                mill_ind._embeddings = _FakeRuntimeEmbeddings()
+                self.assertEqual(mill_base.hygiene.context_ids, ("base",))
+                self.assertEqual(mill_ind.hygiene.context_ids, ("base", "industrial"))
+                self.assertIn("jsa", query_terms("jsa lockout", mill_base.hygiene))
+                self.assertNotIn("jsa", query_terms("jsa lockout", mill_ind.hygiene))
+
+                errors: list[BaseException] = []
+                found: dict[str, list] = {}
+
+                def run_mill(name: str, mill: Mill, expect_bay: bool) -> None:
+                    try:
+                        mill.ingest()
+                        candidates, _path = mill.needles_discover(
+                            min_df=1, max_df_fraction=1.0
+                        )
+                        found[name] = candidates
+                        mill.needles_apply()
+                        hits = mill.retrieve("Bay 4")
+                        result = mill.query("Bay 4 jsa", write_run=False)
+                        self.assertTrue(hits)
+                        self.assertTrue(result.span_ids)
+                        needle_hit = any(hit.get("needle") for hit in hits)
+                        self.assertEqual(needle_hit, expect_bay)
+                        self.assertEqual(
+                            any(c.key == "bay 4" for c in candidates),
+                            expect_bay,
+                        )
+                    except BaseException as exc:  # noqa: BLE001
+                        errors.append(exc)
+
+                threads = [
+                    threading.Thread(target=run_mill, args=("base", mill_base, False)),
+                    threading.Thread(target=run_mill, args=("ind", mill_ind, True)),
+                ]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+                self.assertEqual(errors, [])
+                self.assertFalse(any(c.key == "bay 4" for c in found["base"]))
+                self.assertTrue(any(c.key == "bay 4" for c in found["ind"]))
+            finally:
+                mill_base.close()
+                mill_ind.close()
 
 
 class OfflineModelLoadTests(unittest.TestCase):

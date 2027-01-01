@@ -26,6 +26,7 @@ def retrieve(
     needle_phrases: list[str] | None = None,
     needle_overrides: NeedleOverrides | None = None,
     truncated: list[str] | None = None,
+    hygiene=None,
 ) -> list[dict]:
     """Hybrid retrieval: vector top-k + FTS top-k + indexed needle hits.
 
@@ -87,10 +88,15 @@ def retrieve(
         if needle_overrides is not None
         else load_overrides(settings)
     )
+    if hygiene is None:
+        from grain.packs import hygiene_from_settings
+
+        hygiene = hygiene_from_settings(settings)
     needle_keys = keys_from_query_with_overrides(
         question,
         phrases=phrases,
         overrides=overrides,
+        hygiene=hygiene,
     )
     if needle_keys:
         needle_limit = max(n_results * settings.needle_limit_mult, settings.needle_limit_min)

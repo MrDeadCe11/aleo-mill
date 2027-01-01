@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable, Sequence
 
 from grain.needles.model import Needle, normalize_needle
+from grain.packs import ActiveHygiene, resolve_hygiene
 
 _CAS = re.compile(r"\b\d{2,7}-\d{2}-\d\b")
 _DECIMAL_CODE = re.compile(r"\b\d{3,4}\.\d{1,4}\b")
@@ -23,7 +24,9 @@ def register_extractor(fn: Extractor) -> Extractor:
     return fn
 
 
-def _structural_extract(text: str) -> list[tuple[str, str, str]]:
+def _structural_extract(
+    text: str, hygiene: ActiveHygiene | None = None
+) -> list[tuple[str, str, str]]:
     found: list[tuple[str, str, str]] = []
     seen: set[str] = set()
 
@@ -43,9 +46,7 @@ def _structural_extract(text: str) -> list[tuple[str, str, str]]:
         if not re.search(r"[A-Za-z]", raw) or not re.search(r"\d", raw):
             continue
         add(raw, "code")
-    from grain.packs import active as active_language
-
-    acronym_stop = active_language().acronym_stop
+    acronym_stop = resolve_hygiene(hygiene).acronym_stop
     for match in _ACRONYM.finditer(text):
         raw = match.group(0)
         if raw in acronym_stop:
@@ -64,12 +65,19 @@ def extract_needles(
     source: str = "",
     is_alt: bool = False,
     confidence: float = 1.0,
+    hygiene: ActiveHygiene | None = None,
 ) -> list[Needle]:
     """Run all Layer-1 extractors on `text` and attach span locus."""
+    hyg = resolve_hygiene(hygiene)
     out: list[Needle] = []
     seen: set[str] = set()
     for extractor in _EXTRACTORS:
-        for raw, kind, key in extractor(text or ""):
+        rows = (
+            _structural_extract(text or "", hyg)
+            if extractor is _structural_extract
+            else extractor(text or "")
+        )
+        for raw, kind, key in rows:
             needle = Needle(
                 key=key,
                 raw=raw,
@@ -87,11 +95,13 @@ def extract_needles(
     return out
 
 
-def keys_from_query(query: str) -> list[str]:
+def keys_from_query(
+    query: str, hygiene: ActiveHygiene | None = None
+) -> list[str]:
     """Layer-1 keys present in a query (order preserved, deduped)."""
     keys: list[str] = []
     seen: set[str] = set()
-    for needle in extract_needles(query or ""):
+    for needle in extract_needles(query or "", hygiene=hygiene):
         if needle.key in seen:
             continue
         seen.add(needle.key)
@@ -104,6 +114,7 @@ def needles_for_chunks(
     *,
     is_alt: bool = False,
     confidence: float = 1.0,
+    hygiene: ActiveHygiene | None = None,
 ) -> list[Needle]:
     """Extract Layer-1 needles for a batch of ingest chunk dicts."""
     out: list[Needle] = []
@@ -115,6 +126,7 @@ def needles_for_chunks(
                 source=str(chunk.get("path") or ""),
                 is_alt=is_alt,
                 confidence=confidence,
+                hygiene=hygiene,
             )
         )
     return out

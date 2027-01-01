@@ -17,7 +17,7 @@ from grain.hygiene import (
     role_penalty,
     tokenize,
 )
-from grain.packs import active as active_language
+from grain.packs import ActiveHygiene
 from mill.config import DEFAULT_FILTER_MIN_SCORE, DEFAULT_FILTER_OVERLAP_WEIGHT
 
 
@@ -173,12 +173,15 @@ def hits_for_ids(store: EvidenceStore, ids: list[str]) -> list[dict]:
     return out
 
 
-def query_terms(query: str) -> set[str]:
+def query_terms(query: str, hygiene: ActiveHygiene | None = None) -> set[str]:
     """Query tokens after pack stopwords + pack query_stopwords."""
-    extra = active_language().query_stopwords
+    from grain.packs import resolve_hygiene
+
+    hyg = resolve_hygiene(hygiene)
+    extra = hyg.query_stopwords
     return {
         token
-        for token in tokenize(query)
+        for token in tokenize(query, hyg)
         if len(token) > 2 and token not in extra
     }
 
@@ -198,6 +201,7 @@ def filter_score(
     overlap_weight: float = DEFAULT_FILTER_OVERLAP_WEIGHT,
     table_penalty: float = DEFAULT_ROLE_PENALTY_TABLE,
     noise_penalty: float = DEFAULT_ROLE_PENALTY_NOISE,
+    hygiene: ActiveHygiene | None = None,
 ) -> float:
     """Corpus-agnostic candidate score: vector similarity + lexical overlap + role."""
     span = store.spans[sid]
@@ -216,12 +220,12 @@ def filter_score(
         score = 1.0
     else:
         score = 0.0
-    q_terms = query_terms(query) if terms is None else terms
+    q_terms = query_terms(query, hygiene) if terms is None else terms
     if q_terms:
         score += float(overlap_weight) * (
             sum(1 for t in q_terms if t in text_cf or t in source) / len(q_terms)
         )
-    role = str(meta.get("role") or "") or infer_role(text)
+    role = str(meta.get("role") or "") or infer_role(text, hygiene)
     return score * role_penalty(
         role, table_penalty=table_penalty, noise_penalty=noise_penalty
     )
@@ -238,11 +242,12 @@ def filter_candidates(
     table_penalty: float = DEFAULT_ROLE_PENALTY_TABLE,
     noise_penalty: float = DEFAULT_ROLE_PENALTY_NOISE,
     truncated: list[str] | None = None,
+    hygiene: ActiveHygiene | None = None,
 ) -> list[str]:
     """Rank candidates by score and drop anything below min_score (fail closed)."""
     if not ids:
         return []
-    terms = query_terms(query)
+    terms = query_terms(query, hygiene)
     ranked = sorted(
         (
             (
@@ -254,6 +259,7 @@ def filter_candidates(
                     overlap_weight=overlap_weight,
                     table_penalty=table_penalty,
                     noise_penalty=noise_penalty,
+                    hygiene=hygiene,
                 ),
                 sid,
             )
