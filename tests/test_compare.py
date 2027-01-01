@@ -14,6 +14,7 @@ from threading import Event
 from unittest.mock import patch
 
 from grain.compare import (
+    HOT_PAGES,
     compare_readers,
     flagged_rows,
     format_side_by_side,
@@ -21,6 +22,7 @@ from grain.compare import (
     load_diff_rows,
     sidecar_path,
 )
+from grain.structure import parse_cfg_hash, reader_cfg_hash
 from grain.readers import (
     MillDocument,
     MillItem,
@@ -251,13 +253,28 @@ class ComparePhase2Tests(unittest.TestCase):
             raw.mkdir()
             dest = synthetic_pdf(raw / HOT_PDF_NAME, pages=6)
             settings = _settings(root)
+            production = compare_readers(
+                settings,
+                readers_raw=".pdf:pypdf",
+                disable_raw="",
+                paths=[dest],
+                report_path=root / "hot-prod.jsonl",
+            )
             result = compare_readers(
                 settings,
                 readers_raw=".pdf:pypdf",
                 disable_raw="",
                 paths=[dest],
                 report_path=root / "hot-diff.jsonl",
+                hot_pages=((HOT_PDF_NAME, 5),),
             )
+        self.assertEqual(HOT_PAGES, ())
+        self.assertFalse(
+            any(
+                row.get("kind") == "page_flag" and "hot_page" in (row.get("reasons") or [])
+                for row in production.rows
+            )
+        )
         pages = [
             row
             for row in flagged_rows(result.rows)
@@ -530,6 +547,23 @@ class ComparePhase2Tests(unittest.TestCase):
             self.assertEqual(right.calls, [])
             self.assertEqual(second.report_path, first.report_path)
             self.assertEqual(second.flagged_files, first.flagged_files)
+            third = compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-reuse-a,cmp-reuse-b",
+                disable_raw="",
+                hot_pages=(("reuse.pdf", 1),),
+            )
+            self.assertEqual(
+                third.rows[0].get("hot_pages"),
+                [{"file": "reuse.pdf", "page": 1}],
+            )
+            self.assertTrue(
+                any(
+                    row.get("kind") == "page_flag"
+                    and "hot_page" in (row.get("reasons") or [])
+                    for row in third.rows
+                )
+            )
 
     def test_compare_keeps_only_the_latest_default_report(self):
         reader = _StubPdf("cmp-prune", "Shared lockout procedure text " * 12)
@@ -860,6 +894,158 @@ class StreamingReportTests(unittest.TestCase):
         self.assertTrue(created)
         self.assertTrue(created[-1]._body.closed)
         self.assertEqual(list(self.scratch().iterdir()), [])
+
+    def test_reader_cfg_hash_invalidates_on_material_changes_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+        pypdf = reader_cfg_hash(settings, "pypdf")
+        unstructured = reader_cfg_hash(settings, "unstructured")
+        self.assertNotEqual(
+            pypdf, reader_cfg_hash(replace(settings, ocr_dpi=300), "pypdf")
+        )
+        self.assertEqual(
+            unstructured,
+            reader_cfg_hash(replace(settings, ocr_dpi=300), "unstructured"),
+        )
+        self.assertNotEqual(
+            unstructured,
+            reader_cfg_hash(
+                replace(settings, unstructured_strategy="fast"), "unstructured"
+            ),
+        )
+        self.assertEqual(
+            pypdf,
+            reader_cfg_hash(
+                replace(settings, unstructured_strategy="fast"), "pypdf"
+            ),
+        )
+        image = reader_cfg_hash(settings, "image")
+        self.assertEqual(image, reader_cfg_hash(replace(settings, ocr_dpi=300), "image"))
+        self.assertNotEqual(
+            image, reader_cfg_hash(replace(settings, ocr_languages="deu"), "image")
+        )
+        spliced = parse_cfg_hash(settings, "pypdf", {1: "docling"})
+        self.assertNotEqual(
+            spliced,
+            parse_cfg_hash(
+                replace(settings, docling_artifacts_path="/models/docling"),
+                "pypdf",
+                {1: "docling"},
+            ),
+        )
+        disabled = replace(settings, readers_disable=("docling",))
+        self.assertEqual(
+            parse_cfg_hash(disabled, "pypdf", {1: "docling"}),
+            reader_cfg_hash(disabled, "pypdf"),
+        )
+
+    def test_compare_rereads_when_reader_cfg_hash_changes(self):
+        reader = _StubPdf("pypdf", "Shared lockout procedure text " * 12)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "hash.pdf").write_bytes(b"%PDF-1.4 stub")
+            settings = _settings(root)
+            with patch("grain.readers.get_reader", return_value=reader), patch(
+                "grain.compare.enabled_readers_for_path", return_value=(reader,)
+            ):
+                first = compare_readers(
+                    settings,
+                    readers_raw=".pdf:pypdf",
+                    disable_raw="",
+                    report_path=root / "first.jsonl",
+                )
+                reader.calls.clear()
+                compare_readers(
+                    replace(settings, ocr_dpi=300),
+                    readers_raw=".pdf:pypdf",
+                    disable_raw="",
+                    report_path=root / "second.jsonl",
+                )
+        self.assertTrue(first.rows)
+        self.assertEqual(reader.calls, ["pypdf"])
+
+    def test_llm_shortlist_stamped_only_when_llm_ran(self):
+        left = _StubPdf("cmp-llm-off-a", "Alpha text " * 40)
+        right = _StubPdf("cmp-llm-off-b", "Beta")
+        register_reader(left)
+        register_reader(right)
+        self.addCleanup(unregister_reader, "cmp-llm-off-a")
+        self.addCleanup(unregister_reader, "cmp-llm-off-b")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "diff.pdf").write_bytes(b"%PDF-1.4 stub")
+            settings = _settings(root)
+            result = compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-llm-off-a,cmp-llm-off-b",
+                disable_raw="",
+                report_path=root / "llm-down.jsonl",
+                llm=True,
+                llm_probe=lambda settings: type(
+                    "Probe",
+                    (),
+                    {"ok": False, "settings": None, "error": "down"},
+                )(),
+            )
+        self.assertFalse(result.rows[0].get("llm_shortlist"))
+        self.assertFalse(result.rows[0].get("llm_ok"))
+
+    def test_llm_shortlist_retries_when_completer_leaves_pending(self):
+        left = _StubPdf("cmp-llm-pend-a", "Alpha text " * 40)
+        right = _StubPdf("cmp-llm-pend-b", "Beta")
+        register_reader(left)
+        register_reader(right)
+        self.addCleanup(unregister_reader, "cmp-llm-pend-a")
+        self.addCleanup(unregister_reader, "cmp-llm-pend-b")
+        probes = {"n": 0}
+
+        def probe(settings):
+            probes["n"] += 1
+            return type(
+                "Probe",
+                (),
+                {"ok": True, "settings": settings, "error": "", "served_model": "dummy"},
+            )()
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("completer down")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "diff.pdf").write_bytes(b"%PDF-1.4 stub")
+            settings = _settings(root)
+            first = compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-llm-pend-a,cmp-llm-pend-b",
+                disable_raw="",
+                report_path=root / "llm-pending.jsonl",
+                llm=True,
+                llm_probe=probe,
+                llm_complete=boom,
+            )
+            self.assertFalse(first.rows[0].get("llm_shortlist"))
+            self.assertGreater(int(first.rows[0].get("llm_pending") or 0), 0)
+            left.calls.clear()
+            right.calls.clear()
+            second = compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-llm-pend-a,cmp-llm-pend-b",
+                disable_raw="",
+                report_path=root / "llm-pending.jsonl",
+                llm=True,
+                llm_probe=probe,
+                llm_complete=boom,
+            )
+        self.assertEqual(left.calls, [])
+        self.assertEqual(right.calls, [])
+        self.assertGreaterEqual(probes["n"], 2)
+        self.assertFalse(second.rows[0].get("llm_shortlist"))
 
 
 if __name__ == "__main__":

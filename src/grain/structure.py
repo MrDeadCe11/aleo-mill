@@ -60,8 +60,10 @@ def _reader_hash_uses_external(reader_id: str) -> bool:
     return bool(getattr(reader, "unpinned_downloads", False))
 
 
-def reader_cfg_hash(settings: Settings, reader_id: str | None = None) -> str:
-    """Stable hash of settings that change one reader's flour."""
+def _reader_cfg_payload(
+    settings: Settings, reader_id: str | None = None
+) -> dict[str, Any]:
+    """Settings that change one reader's flour."""
     reader = str(reader_id or "").strip().lower()
     payload: dict[str, Any] = {
         "reader_id": reader,
@@ -69,17 +71,39 @@ def reader_cfg_hash(settings: Settings, reader_id: str | None = None) -> str:
     }
     if _reader_hash_uses_external(reader):
         payload["allow_external_calls"] = bool(settings.allow_external_calls)
+    generic = not reader
+    if generic or reader in {"pypdf", "image", "docling"}:
+        payload["ocr_languages"] = settings.ocr_languages
+    if generic or reader == "pypdf":
+        payload["ocr_dpi"] = int(settings.ocr_dpi)
+    if generic or reader == "docling":
+        payload["docling_artifacts_path"] = settings.docling_artifacts_path
+    if generic or reader == "unstructured":
+        payload["unstructured_strategy"] = settings.unstructured_strategy
+        payload["unstructured_languages"] = settings.unstructured_languages
+    if generic or reader == "mineru":
+        payload["mineru_tier"] = settings.mineru_tier
+        payload["mineru_ocr_mode"] = settings.mineru_ocr_mode
+        payload["mineru_image_dir"] = settings.mineru_image_dir
+    return payload
+
+
+def reader_cfg_hash(settings: Settings, reader_id: str | None = None) -> str:
+    """Stable hash of settings that change one reader's flour."""
+    payload = _reader_cfg_payload(settings, reader_id)
     body = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
 
 
 def _normalized_page_prefers(
     page_prefers: dict[int, str] | dict[str, str] | None,
+    settings: Settings | None = None,
 ) -> dict[str, str]:
+    disabled = set(getattr(settings, "readers_disable", ()) or ()) if settings else set()
     out: dict[str, str] = {}
     for page, reader in (page_prefers or {}).items():
         rid = str(reader or "").strip().lower()
-        if not rid:
+        if not rid or rid in disabled:
             continue
         out[str(int(page))] = rid
     return dict(sorted(out.items(), key=lambda item: int(item[0])))
@@ -91,17 +115,14 @@ def parse_cfg_hash(
     page_prefers: dict[int, str] | dict[str, str] | None = None,
 ) -> str:
     """Parse-cache config hash, including per-source page prefers when set."""
-    prefs = _normalized_page_prefers(page_prefers)
+    prefs = _normalized_page_prefers(page_prefers, settings)
     if not prefs:
         return reader_cfg_hash(settings, reader_id)
-    reader = str(reader_id or "").strip().lower()
-    payload: dict[str, Any] = {
-        "reader_id": reader,
-        "reader_timeout_s": settings.reader_timeout_s,
-        "page_prefers": prefs,
+    payload = _reader_cfg_payload(settings, reader_id)
+    payload["page_prefers"] = prefs
+    payload["page_prefer_hashes"] = {
+        rid: reader_cfg_hash(settings, rid) for rid in sorted(set(prefs.values()))
     }
-    if _reader_hash_uses_external(reader):
-        payload["allow_external_calls"] = bool(settings.allow_external_calls)
     body = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
 
@@ -116,10 +137,12 @@ def _source_page_prefers(
     )
     if entry is None:
         return {}
+    disabled = set(getattr(settings, "readers_disable", ()) or ())
     return {
         int(page): str(decision.prefer).strip().lower()
         for page, decision in entry.pages.items()
         if str(decision.prefer or "").strip()
+        and str(decision.prefer).strip().lower() not in disabled
     }
 
 

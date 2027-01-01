@@ -199,8 +199,15 @@ class IsolationEnvironmentTests(unittest.TestCase):
     def test_environment_is_sanitized(self) -> None:
         from mill.config import CONFIG_SPECS
 
-        leaked = sorted(s.env_key for s in CONFIG_SPECS if s.env_key in os.environ)
+        leaked = sorted(
+            s.env_key
+            for s in CONFIG_SPECS
+            if s.env_key in os.environ and s.env_key != _isolation.ENV_DOCLING_ARTIFACTS
+        )
         self.assertEqual(leaked, [])
+        artifacts = os.environ.get(_isolation.ENV_DOCLING_ARTIFACTS)
+        if artifacts:
+            self.assertTrue(_inside(artifacts, self.sandbox), artifacts)
         for key in ("HOME", "XDG_CACHE_HOME", "HF_HOME", "TMPDIR"):
             self.assertTrue(_inside(os.environ[key], self.sandbox), key)
         self.assertTrue(_inside(tempfile.gettempdir(), self.sandbox))

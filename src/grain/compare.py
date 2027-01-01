@@ -93,9 +93,7 @@ _MD_CHROME_RE = re.compile(r"[|\-]+")
 _WS_RE = re.compile(r"\s+")
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
-HOT_PAGES: tuple[tuple[str, int], ...] = (
-    ("niosh-87-113-confined-spaces.pdf", 5),
-)
+HOT_PAGES: tuple[tuple[str, int], ...] = ()
 
 READER_LICENSE_NOTES: dict[str, str] = {
     "docling": "MIT",
@@ -263,11 +261,14 @@ def document_from_bakeoff_shadows(
             allow_external_calls=settings.allow_external_calls,
         )
     )
+    _allow, disabled = configured_allow_disable(readers_raw, disable_raw)
     prefer_id = (prefer or "").strip().lower()
+    if prefer_id in disabled:
+        prefer_id = ""
     page_pref_map = {
         int(page): str(rid).strip().lower()
         for page, rid in (page_prefers or {}).items()
-        if str(rid or "").strip()
+        if str(rid or "").strip() and str(rid).strip().lower() not in disabled
     }
     wanted = [reader.id for reader in enabled]
     for rid in (prefer_id, *page_pref_map.values()):
@@ -676,9 +677,13 @@ def _page_reasons(
     return reasons
 
 
-def _is_hot_page(source: str, page: int) -> bool:
+def _is_hot_page(
+    source: str,
+    page: int,
+    hot_pages: tuple[tuple[str, int], ...] = HOT_PAGES,
+) -> bool:
     name = Path(source).name
-    return any(name == hot_name and page == hot_page for hot_name, hot_page in HOT_PAGES)
+    return any(name == hot_name and page == hot_page for hot_name, hot_page in hot_pages)
 
 
 def _samples_for_file(runs: Sequence[ReaderRun]) -> dict[str, str]:
@@ -745,7 +750,7 @@ def sidecar_is_current(
     digest = sha256 if sha256 is not None else file_fingerprint(path)[0]
     stored = str(raw.get("sha256") or "")
     stored_cfg = str(raw.get("reader_cfg_hash") or "")
-    if stored_cfg and stored_cfg != reader_cfg_hash(settings, reader_id):
+    if stored_cfg != reader_cfg_hash(settings, reader_id):
         return False
     if stored:
         return stored == digest
@@ -793,6 +798,17 @@ def _report_covers(
     return wanted == reported
 
 
+def _header_hot_pages(header: dict[str, Any]) -> tuple[tuple[str, int], ...]:
+    raw = header.get("hot_pages") or ()
+    pages: list[tuple[str, int]] = []
+    for item in raw:
+        if isinstance(item, dict):
+            pages.append((str(item.get("file") or ""), int(item.get("page") or 0)))
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            pages.append((str(item[0]), int(item[1])))
+    return tuple(pages)
+
+
 def _serve_existing_report(
     *,
     pdfs: Sequence[Path],
@@ -803,6 +819,7 @@ def _serve_existing_report(
     allow_external_calls: bool,
     skipped: list[dict[str, str]],
     settings: Settings | None = None,
+    hot_pages: tuple[tuple[str, int], ...] | None = None,
 ) -> CompareResult | None:
     candidate = (
         report_path
@@ -826,6 +843,8 @@ def _serve_existing_report(
         or header.get("allow_external_calls") != allow_external_calls
         or header.get("skipped_readers") != skipped
         or (llm and not header.get("llm_shortlist"))
+        or _header_hot_pages(header)
+        != (HOT_PAGES if hot_pages is None else tuple(hot_pages))
     ):
         return None
     rows = ReportRows(header)
@@ -879,6 +898,7 @@ def _flag_runs(
     runs: Sequence[ReaderRun],
     *,
     settings: Settings,
+    hot_pages: tuple[tuple[str, int], ...] = HOT_PAGES,
 ) -> tuple[list[dict[str, Any]], int, int]:
     """Build file/page flag rows for one source. Returns (rows, file_flags, page_flags)."""
     successes = [run for run in runs if run.doc is not None]
@@ -940,7 +960,7 @@ def _flag_runs(
     for mapped in page_maps.values():
         pages.update(mapped.keys())
     name = Path(source).name
-    for hot_name, hot_page in HOT_PAGES:
+    for hot_name, hot_page in hot_pages:
         if name == hot_name:
             pages.add(hot_page)
     structured = {
@@ -971,7 +991,7 @@ def _flag_runs(
                     ):
                         if reason == "empty_page" and reason not in reasons:
                             reasons.append(reason)
-        if _is_hot_page(source, page) and "hot_page" not in reasons:
+        if _is_hot_page(source, page, hot_pages) and "hot_page" not in reasons:
             reasons.append("hot_page")
         if not reasons:
             continue
@@ -1004,10 +1024,12 @@ def compare_readers(
     llm_client: Any = None,
     llm_complete: Callable[..., Any] | None = None,
     llm_probe: Callable[..., Any] | None = None,
+    hot_pages: tuple[tuple[str, int], ...] | None = None,
 ) -> CompareResult:
+    from grain.readers.optional import reader_settings_scope
     from grain.readers.timed import corpus_scratch
 
-    with corpus_scratch(settings):
+    with reader_settings_scope(settings), corpus_scratch(settings):
         return _compare_readers(
             settings,
             readers_raw=readers_raw,
@@ -1023,6 +1045,7 @@ def compare_readers(
             llm_client=llm_client,
             llm_complete=llm_complete,
             llm_probe=llm_probe,
+            hot_pages=hot_pages,
         )
 
 
@@ -1042,6 +1065,7 @@ def _compare_readers(
     llm_client: Any = None,
     llm_complete: Callable[..., Any] | None = None,
     llm_probe: Callable[..., Any] | None = None,
+    hot_pages: tuple[tuple[str, int], ...] | None = None,
 ) -> CompareResult:
     """Run enabled PDF readers sequentially and write sidecars + a diff report.
 
@@ -1055,6 +1079,7 @@ def _compare_readers(
     """
     corpus_id = resolve_corpus_id(settings)
     timeout_s = settings.reader_timeout_s if timeout_s is None else timeout_s
+    hot_pages = HOT_PAGES if hot_pages is None else tuple(hot_pages)
     readers_raw = (
         readers_raw if readers_raw is not None else ",".join(settings.readers)
     )
@@ -1110,6 +1135,7 @@ def _compare_readers(
                 allow_external_calls=settings.allow_external_calls,
                 skipped=skipped,
                 settings=settings,
+                hot_pages=hot_pages,
             )
             if served is not None:
                 served.structure_dir = structure_root(settings)
@@ -1160,7 +1186,7 @@ def _compare_readers(
         "air_gap": (not settings.allow_external_calls),
         "license_notes": READER_LICENSE_NOTES,
         "skipped_readers": skipped,
-        "hot_pages": [{"file": name, "page": page} for name, page in HOT_PAGES],
+        "hot_pages": [{"file": name, "page": page} for name, page in hot_pages],
         "llm_shortlist": False,
         "llm_model": "",
     }
@@ -1263,7 +1289,9 @@ def _compare_readers(
                         runs.append(run)
                         rows._append(_metrics_row(source, run))
 
-                file_rows, file_n, page_n = _flag_runs(source, runs, settings=settings)
+                file_rows, file_n, page_n = _flag_runs(
+                    source, runs, settings=settings, hot_pages=hot_pages
+                )
                 rows._extend(file_rows)
                 flagged_files += file_n
                 flagged_pages += page_n
@@ -1294,7 +1322,9 @@ def _compare_readers(
                 on_progress=on_progress,
             )
             stamp_compare_report(out, shortlist)
-            header["llm_shortlist"] = True
+            from grain.readers.shortlist import shortlist_ran
+
+            header["llm_shortlist"] = shortlist_ran(shortlist)
             header["llm_model"] = shortlist.llm_model
             header["llm_ok"] = shortlist.llm_ok
             header["llm_error"] = shortlist.error

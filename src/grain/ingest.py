@@ -460,7 +460,7 @@ def _pack_table_rows(prefix: str, rows: Sequence[str], size: int) -> list[str]:
     return chunks
 
 
-def split_table_chunks(text: str, size: int) -> list[str]:
+def split_table_chunks(text: str, size: int, overlap: int = 0) -> list[str]:
     """Split a table, repeating the header on each chunk when one is present."""
     body = (text or "").strip()
     if not body:
@@ -472,12 +472,13 @@ def split_table_chunks(text: str, size: int) -> list[str]:
         return _pack_table_rows(f"{lines[0]}\n{lines[1]}", lines[2:], size)
     if len(lines) >= 2 and "|" in lines[0]:
         return _pack_table_rows(lines[0], lines[1:], size)
-    return split_text_windows(body, size, 0)
+    return split_text_windows(body, size, overlap)
 
 
 def pack_structure_items(
     items: Sequence[MillItem],
     size: int,
+    overlap: int = 0,
 ) -> list[tuple[str, list[str]]]:
     """Pack items on heading/item/table boundaries. Oversized items window-split."""
     packed: list[tuple[str, list[str]]] = []
@@ -505,10 +506,10 @@ def pack_structure_items(
             length = 0
         else:
             flush()
-        pieces = split_table_chunks(text, size) if table else pack_blocks(
+        pieces = split_table_chunks(text, size, overlap) if table else pack_blocks(
             [block.strip() for block in text.split("\n\n") if block.strip()] or [text],
             size,
-            0,
+            overlap,
         )
         if prefix and pieces:
             pieces = [f"{prefix}\n\n{pieces[0]}", *pieces[1:]]
@@ -695,7 +696,11 @@ class Ingestor:
         )
         packed_headings: list[list[str]] | None = None
         if structured and structured_items:
-            packed = pack_structure_items(structured_items, self.settings.chunk_size)
+            packed = pack_structure_items(
+                structured_items,
+                self.settings.chunk_size,
+                self.settings.chunk_overlap,
+            )
             texts = [text for text, _crumb in packed]
             packed_headings = [crumb for _text, crumb in packed]
             if missing_lines(content, texts):
@@ -864,10 +869,31 @@ class Ingestor:
         pdfs = [path for path in files if path.suffix.lower() == ".pdf"]
         if not pdfs:
             return False
+        from grain.readers.review import file_review_for, load_review
+
+        review = load_review(self.settings)
+        max_bytes = int(self.settings.ingest_max_file_bytes or 0)
+        eligible: list[Path] = []
+        for path in pdfs:
+            entry = file_review_for(
+                review, normalize_source(path), raw_docs_dir=self.settings.raw_docs_dir
+            )
+            if entry is not None and entry.skip_index:
+                continue
+            if max_bytes > 0:
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
+                if size > max_bytes:
+                    continue
+            eligible.append(path)
+        if not eligible:
+            return False
         readers_raw = ",".join(self.settings.readers)
         disable_raw = ",".join(self.settings.readers_disable)
         enabled = enabled_readers_for_path(
-            pdfs[0], readers_raw=readers_raw, disable_raw=disable_raw,
+            eligible[0], readers_raw=readers_raw, disable_raw=disable_raw,
             allow_external_calls=self.settings.allow_external_calls,
         )
         if len(enabled) < 2:
@@ -886,7 +912,7 @@ class Ingestor:
             self.settings,
             readers_raw=readers_raw,
             disable_raw=disable_raw,
-            paths=self.paths or None,
+            paths=eligible,
             on_status=on_status,
             on_progress=on_progress,
             force=True,
@@ -906,7 +932,14 @@ class Ingestor:
                 review, normalize_source(path), raw_docs_dir=self.settings.raw_docs_dir
             )
             if entry is not None and not entry.skip_index:
-                named |= {entry.prefer, *(page.prefer for page in entry.pages.values())}
+                named |= {
+                    reader_id
+                    for reader_id in (
+                        entry.prefer,
+                        *(page.prefer for page in entry.pages.values()),
+                    )
+                    if reader_id and reader_id not in self.settings.readers_disable
+                }
         fallback = parse_pdf_reader_fallback(self.settings.pdf_reader_fallback)
         if fallback not in self.settings.readers_disable:
             named.add(fallback)
@@ -1000,8 +1033,13 @@ class Ingestor:
         doc: MillDocument,
         file_review,
     ) -> None:
+        disabled = set(self.settings.readers_disable)
         page_prefers = (
-            {p: d.prefer for p, d in file_review.pages.items() if d.prefer}
+            {
+                p: d.prefer
+                for p, d in file_review.pages.items()
+                if d.prefer and d.prefer not in disabled
+            }
             if file_review is not None
             else {}
         )
@@ -1073,7 +1111,11 @@ class Ingestor:
         entry = file_review_for(
             review, normalize_source(path), raw_docs_dir=self.settings.raw_docs_dir
         )
-        if entry is not None and entry.prefer:
+        if (
+            entry is not None
+            and entry.prefer
+            and entry.prefer not in self.settings.readers_disable
+        ):
             return entry.prefer
         enabled = enabled_readers_for_path(
             path,
@@ -1185,6 +1227,19 @@ class Ingestor:
         )
 
     def run(
+        self,
+        rebuild: bool = False,
+        on_status: Callable[[str], None] | None = None,
+        on_progress: ProgressFn | None = None,
+    ) -> int:
+        from grain.readers.optional import reader_settings_scope
+
+        with reader_settings_scope(self.settings):
+            return self._run_bound(
+                rebuild, on_status=on_status, on_progress=on_progress
+            )
+
+    def _run_bound(
         self,
         rebuild: bool = False,
         on_status: Callable[[str], None] | None = None,
@@ -1573,9 +1628,18 @@ class Ingestor:
                 )
                 continue
 
-            preferred_reader = file_review.prefer if file_review is not None else ""
+            disabled = set(self.settings.readers_disable)
+            preferred_reader = (
+                file_review.prefer
+                if file_review is not None and file_review.prefer not in disabled
+                else ""
+            )
             page_prefers = (
-                {p: d.prefer for p, d in file_review.pages.items() if d.prefer}
+                {
+                    p: d.prefer
+                    for p, d in file_review.pages.items()
+                    if d.prefer and d.prefer not in disabled
+                }
                 if file_review is not None
                 else {}
             )

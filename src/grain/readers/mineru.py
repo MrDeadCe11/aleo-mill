@@ -167,7 +167,7 @@ def _magic_pdf_payload(path: Path) -> Any:
     from grain.readers.timed import scratch_directory
 
     with scratch_directory("mill-mineru-") as tmp:
-        image_dir = reader_setting("MINERU_IMAGE_DIR", tmp)
+        image_dir = reader_setting("MINERU_IMAGE_DIR", "").strip() or tmp
         pipe = infer.pipe_ocr_mode(FileBasedDataWriter(tmp))
         return pipe.get_content_list(image_dir)
 

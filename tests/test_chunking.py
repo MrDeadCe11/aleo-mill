@@ -164,6 +164,19 @@ class StructureChunkingTests(unittest.TestCase):
         lockout = next(text for text in texts if condition in text)
         self.assertIn("Lockout procedure", lockout)
 
+    def test_oversized_structured_item_uses_chunk_overlap(self) -> None:
+        body = " ".join(f"token{i:02d}" for i in range(40))
+        items = (
+            MillItem(kind="paragraph", text=body, headings=("Scope",), locator=1),
+        )
+        packed = pack_structure_items(items, size=40, overlap=12)
+        texts = [text for text, _crumb in packed]
+        self.assertGreater(len(texts), 1)
+        self.assertTrue(
+            any(texts[0][-8:] in later for later in texts[1:]),
+            texts,
+        )
+
     def test_split_table_repeats_header(self) -> None:
         table = "\n".join(
             [
@@ -180,6 +193,12 @@ class StructureChunkingTests(unittest.TestCase):
         for chunk in chunks:
             self.assertTrue(chunk.startswith("| Step | Action |"))
             self.assertIn("| --- | --- |", chunk)
+
+    def test_unstructured_table_fallback_uses_chunk_overlap(self) -> None:
+        body = " ".join(f"cell{i:02d}" for i in range(40))
+        chunks = split_table_chunks(body, size=40, overlap=12)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(any(chunks[0][-8:] in later for later in chunks[1:]), chunks)
 
     def test_structured_ingest_emits_item_bounded_chunks(self) -> None:
         register_reader(_StructuredPdfReader())

@@ -339,15 +339,17 @@ def read_mill_document(
 
     prefer_id = (prefer or "").strip().lower()
     prefer_reader: DocumentReader | None = None
-    if prefer_id:
+    if prefer_id and prefer_id not in disabled:
         candidate = _READERS.get(prefer_id)
         if candidate is not None and candidate.available():
             prefer_reader = candidate
+    elif prefer_id in disabled:
+        prefer_id = ""
 
     page_pref_map = {
         int(p): str(rid).strip().lower()
         for p, rid in (page_prefers or {}).items()
-        if str(rid or "").strip()
+        if str(rid or "").strip() and str(rid).strip().lower() not in disabled
     }
 
     can_fallback = (

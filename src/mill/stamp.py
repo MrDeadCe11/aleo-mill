@@ -16,9 +16,9 @@ def _index_pins(settings: Settings, review_readers: frozenset[str]) -> dict[str,
     used = [
         c
         for c in load_components().values()
-        if c.role == "reader" and (
+        if c.role == "reader" and c.name not in disabled and (
             c.name in review_readers
-            or (c.name not in disabled and (not allow or c.name in allow or c.name == fallback))
+            or (not allow or c.name in allow or c.name == fallback)
         )
     ]
     embedding = component_for_model(settings.embedding_model, "embedding")
@@ -47,6 +47,14 @@ def index_stamp_for(
         "readers": list(getattr(settings, "readers", ()) or ()),
         "readers_disable": list(getattr(settings, "readers_disable", ()) or ()),
         "pdf_reader_fallback": getattr(settings, "pdf_reader_fallback", "pypdf"),
+        "ocr_languages": getattr(settings, "ocr_languages", "eng"),
+        "ocr_dpi": int(getattr(settings, "ocr_dpi", 200) or 200),
+        "docling_artifacts_path": getattr(settings, "docling_artifacts_path", ""),
+        "unstructured_strategy": getattr(settings, "unstructured_strategy", "auto"),
+        "unstructured_languages": getattr(settings, "unstructured_languages", "eng"),
+        "mineru_tier": getattr(settings, "mineru_tier", "standard"),
+        "mineru_ocr_mode": getattr(settings, "mineru_ocr_mode", "auto"),
+        "mineru_image_dir": getattr(settings, "mineru_image_dir", ""),
         "language_packs": list(settings.language_packs),
         "context_packs": list(settings.context_packs),
     }

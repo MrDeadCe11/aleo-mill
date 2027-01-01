@@ -68,6 +68,8 @@ _WORKER_KEYS = _TOOL_KEYS | frozenset(
         "READERS_DISABLE",
         "PDF_READER_FALLBACK",
         "DOCLING_ARTIFACTS_PATH",
+        "OCR_LANGUAGES",
+        "OCR_DPI",
         "UNSTRUCTURED_STRATEGY",
         "UNSTRUCTURED_LANGUAGES",
         "MINERU_TIER",

@@ -472,6 +472,11 @@ def _shortlist_flagged(
     )
 
 
+def shortlist_ran(shortlist: ShortlistResult) -> bool:
+    """True when the shortlist finished every flagged row without pending LLM work."""
+    return bool(shortlist.llm_ok) and int(shortlist.pending_llm or 0) == 0
+
+
 def stamp_compare_report(report_path: Path, shortlist: ShortlistResult) -> None:
     """Write LLM shortlist stamp onto the compare report header."""
     if not report_path.is_file():
@@ -483,7 +488,7 @@ def stamp_compare_report(report_path: Path, shortlist: ShortlistResult) -> None:
     header = json.loads(first.decode("utf-8"))
     if not isinstance(header, dict):
         return
-    header["llm_shortlist"] = True
+    header["llm_shortlist"] = shortlist_ran(shortlist)
     header["llm_model"] = shortlist.llm_model
     header["llm_ok"] = shortlist.llm_ok
     header["llm_error"] = shortlist.error

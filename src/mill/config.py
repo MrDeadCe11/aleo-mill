@@ -53,6 +53,12 @@ DEFAULT_RETRIEVE_MAX_PER_SOURCE = 3
 DEFAULT_LLM_TEMPERATURE = 0.1
 DEFAULT_LLM_MAX_TOKENS = 512
 DEFAULT_PDF_READER_FALLBACK = "pypdf"
+DEFAULT_OCR_LANGUAGES = "eng"
+DEFAULT_OCR_DPI = 200
+DEFAULT_UNSTRUCTURED_STRATEGY = "auto"
+DEFAULT_UNSTRUCTURED_LANGUAGES = "eng"
+DEFAULT_MINERU_TIER = "standard"
+DEFAULT_MINERU_OCR_MODE = "auto"
 DEFAULT_LANCE_CLEANUP_GRACE_MIN = 10
 DEFAULT_LANCE_REBUILD_HEADROOM_BYTES = 64 * 1024 * 1024
 DEFAULT_RUN_LOG = "full"
@@ -122,6 +128,14 @@ class Settings:
     readers: tuple[str, ...] = ()  # empty = all registered; else allow-list
     readers_disable: tuple[str, ...] = ()
     pdf_reader_fallback: str = DEFAULT_PDF_READER_FALLBACK
+    ocr_languages: str = DEFAULT_OCR_LANGUAGES
+    ocr_dpi: int = DEFAULT_OCR_DPI
+    docling_artifacts_path: str = ""
+    unstructured_strategy: str = DEFAULT_UNSTRUCTURED_STRATEGY
+    unstructured_languages: str = DEFAULT_UNSTRUCTURED_LANGUAGES
+    mineru_tier: str = DEFAULT_MINERU_TIER
+    mineru_ocr_mode: str = DEFAULT_MINERU_OCR_MODE
+    mineru_image_dir: str = ""
     filter_min_score: float = DEFAULT_FILTER_MIN_SCORE
     reader_timeout_s: int = 0  # ingest and compare; 0 disables the deadline
     filter_overlap_weight: float = DEFAULT_FILTER_OVERLAP_WEIGHT
@@ -664,6 +678,32 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
     _spec("READERS_DISABLE", "readers_disable", "readers", "Disabled readers", "csv", "",
           requires_rebuild=True, gui_section="readers", gui_widget="readers",
           reload_runtime=True, validate_fn=_validate_readers),
+    _spec("OCR_LANGUAGES", "ocr_languages", "readers", "OCR languages", "str",
+          DEFAULT_OCR_LANGUAGES, requires_rebuild=True, gui_section="ingest",
+          reload_runtime=True, validate_fn=_validate_nonempty),
+    _spec("OCR_DPI", "ocr_dpi", "readers", "OCR raster DPI", "int",
+          str(DEFAULT_OCR_DPI), requires_rebuild=True, gui_section="ingest",
+          reload_runtime=True, validate_fn=lambda v: _validate_int(v, minimum=1)),
+    _spec("DOCLING_ARTIFACTS_PATH", "docling_artifacts_path", "readers",
+          "Docling artifacts path (blank = model store)", "str", "",
+          requires_rebuild=True, gui_section="ingest", reload_runtime=True),
+    _spec("UNSTRUCTURED_STRATEGY", "unstructured_strategy", "readers",
+          "Unstructured strategy", "str", DEFAULT_UNSTRUCTURED_STRATEGY,
+          requires_rebuild=True, gui_section="ingest", reload_runtime=True,
+          validate_fn=_validate_nonempty),
+    _spec("UNSTRUCTURED_LANGUAGES", "unstructured_languages", "readers",
+          "Unstructured languages", "str", DEFAULT_UNSTRUCTURED_LANGUAGES,
+          requires_rebuild=True, gui_section="ingest", reload_runtime=True,
+          validate_fn=_validate_nonempty),
+    _spec("MINERU_TIER", "mineru_tier", "readers", "MinerU tier", "str",
+          DEFAULT_MINERU_TIER, requires_rebuild=True, gui_section="ingest",
+          reload_runtime=True, validate_fn=_validate_nonempty),
+    _spec("MINERU_OCR_MODE", "mineru_ocr_mode", "readers", "MinerU OCR mode", "str",
+          DEFAULT_MINERU_OCR_MODE, requires_rebuild=True, gui_section="ingest",
+          reload_runtime=True, validate_fn=_validate_nonempty),
+    _spec("MINERU_IMAGE_DIR", "mineru_image_dir", "readers",
+          "MinerU image dir (blank = scratch)", "str", "",
+          requires_rebuild=True, gui_section="ingest", reload_runtime=True),
     _spec("ALLOW_EXTERNAL_CALLS", "allow_external_calls", "paths",
           "Allow unpinned readers to download models", "bool", "false", gui_section="paths",
           gui_widget="checkbox", reload_runtime=True),

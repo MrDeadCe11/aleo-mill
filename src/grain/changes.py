@@ -216,13 +216,21 @@ def _validate_source_key(
     return canonical
 
 
+def _enabled_prefer(settings: Settings, prefer: str) -> str:
+    rid = str(prefer or "").strip().lower()
+    if not rid:
+        return ""
+    disabled = set(getattr(settings, "readers_disable", ()) or ())
+    return "" if rid in disabled else rid
+
+
 def _target_reader_id(settings: Settings, host: Path) -> str:
     review = file_review_for(
         load_review(settings), host, raw_docs_dir=settings.raw_docs_dir
     )
     if review is None:
         return ""
-    return str(review.prefer or "").strip().lower()
+    return _enabled_prefer(settings, str(review.prefer or ""))
 
 
 def _reuse_cache_key(
@@ -752,7 +760,11 @@ def batch_from_reconciliation(
             review, host, raw_docs_dir=settings.raw_docs_dir
         )
         want_skip = file_review is not None and file_review.skip_index
-        want_prefer = str(file_review.prefer or "") if file_review is not None else ""
+        want_prefer = (
+            _enabled_prefer(settings, str(file_review.prefer or ""))
+            if file_review is not None
+            else ""
+        )
         want_tags = ",".join(file_review.tags) if file_review is not None else ""
         status = str(entry.status or "")
         error = str(entry.error or "")

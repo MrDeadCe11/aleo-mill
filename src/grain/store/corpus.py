@@ -645,12 +645,13 @@ def corpus_stamp(settings: Settings, review=None) -> dict[str, Any]:
         from grain.readers.review import load_review
 
         review = load_review(settings)
+    disabled = set(getattr(settings, "readers_disable", ()) or ())
     readers = frozenset(
         name
         for entry in review.files.values()
         if not entry.skip_index
         for name in (entry.prefer, *(page.prefer for page in entry.pages.values()))
-        if name
+        if name and name not in disabled
     )
     return index_stamp_for(settings, review_readers=readers)
 

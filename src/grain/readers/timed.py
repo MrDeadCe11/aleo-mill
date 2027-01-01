@@ -29,7 +29,12 @@ from mill.config import Settings
 from grain.procenv import apply_offline_env, child_env
 from grain.readers import DocumentReader, MillDocument, builtin_reader_id, get_reader
 from grain.readers.codec import document_from_dict, document_to_dict
-from grain.readers.optional import offline
+from grain.readers.optional import (
+    READER_KNOB_KEYS,
+    offline,
+    overlay_reader_knobs,
+    worker_reader_knobs,
+)
 
 
 class ReaderTimeout(TimeoutError):
@@ -443,6 +448,7 @@ class _PersistentWorker:
             parent_sock, child_sock = socket.socketpair()
             child_sock.set_inheritable(True)
             env = child_env("worker", offline=pinned or not allow)
+            overlay_reader_knobs(env)
             env["ALLOW_EXTERNAL_CALLS"] = "true" if allow else "false"
             env["TMPDIR"] = str(self.work)
             # A fresh interpreter rather than fork: Tk, Torch, and Lance may already own threads.
@@ -542,6 +548,8 @@ def _pool_key(
         type(reader).__module__,
         type(reader).__qualname__,
     )
+    active = worker_reader_knobs()
+    knobs = tuple(active[key] for key in READER_KNOB_KEYS)
     return (
         reader.id,
         identity,
@@ -549,6 +557,7 @@ def _pool_key(
         pinned,
         str(_SCRATCH_ROOT.get() or ""),
         _main_path_for(reader),
+        knobs,
     )
 
 

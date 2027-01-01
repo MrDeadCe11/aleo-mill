@@ -20,7 +20,7 @@ from grain.readers import (
     read_pptx,
     read_text,
 )
-from grain.readers.optional import offline, reader_setting
+from grain.readers.optional import offline, reader_setting, reader_settings_scope
 
 
 class ReaderSettingTests(unittest.TestCase):
@@ -98,6 +98,114 @@ class OcrEnvTests(unittest.TestCase):
             self.assertNotIn("OPENAI_API_KEY", env)
             self.assertNotIn("HF_TOKEN", env)
             self.assertIn("PATH", env)
+
+    def test_ocr_uses_configured_languages_and_dpi(self):
+        from grain.readers.builtin import ocr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env").write_text(
+                "OCR_LANGUAGES=eng+deu\nOCR_DPI=300\n", encoding="utf-8"
+            )
+            image = root / "page.png"
+            image.write_bytes(b"png")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(ocr.subprocess, "run") as run,
+            ):
+                run.return_value.stdout = "text"
+                ocr.tesseract_file(image)
+                ocr.ocr_pdf_page(root / "doc.pdf", 1)
+        tesseract_cmd = run.call_args_list[0][0][0]
+        ppm_cmd = run.call_args_list[1][0][0]
+        self.assertEqual(ppm_cmd[ppm_cmd.index("-r") + 1], "300")
+        self.assertEqual(tesseract_cmd[tesseract_cmd.index("-l") + 1], "eng+deu")
+
+    def test_ocr_languages_join_comma_lists_for_tesseract(self):
+        from grain.readers.builtin import ocr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env").write_text("OCR_LANGUAGES=eng,deu\n", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                self.assertEqual(ocr.ocr_languages(), "eng+deu")
+
+    def test_bound_settings_override_reader_env(self):
+        from dataclasses import replace
+
+        from mill.config import load_settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(
+                load_settings(dotenv_path=Path(tmp) / "missing.env"),
+                ocr_dpi=300,
+                ocr_languages="deu",
+            )
+        with patch.dict(os.environ, {"OCR_DPI": "200", "OCR_LANGUAGES": "eng"}):
+            self.assertEqual(reader_setting("OCR_DPI", "200"), "200")
+            with reader_settings_scope(settings):
+                self.assertEqual(reader_setting("OCR_DPI", "200"), "300")
+                self.assertEqual(reader_setting("OCR_LANGUAGES", "eng"), "deu")
+            self.assertEqual(reader_setting("OCR_DPI", "200"), "200")
+
+    def test_blank_mineru_image_dir_uses_scratch_and_worker_env_tracks_knobs(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        from grain.readers import mineru
+        from grain.readers.optional import overlay_reader_knobs, worker_reader_knobs
+        from mill.config import load_settings
+
+        seen_dirs: list[str] = []
+
+        class _Pipe:
+            def get_content_list(self, image_dir: str):
+                seen_dirs.append(image_dir)
+                return []
+
+        class _Dataset:
+            def __init__(self, _bytes: bytes) -> None:
+                pass
+
+            def apply(self, _fn, ocr: bool = True):
+                return SimpleNamespace(pipe_ocr_mode=lambda _writer: _Pipe())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdf = root / "sample.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n")
+            settings = replace(
+                load_settings(dotenv_path=root / "missing.env"),
+                mineru_image_dir="",
+                ocr_dpi=300,
+            )
+            fake_modules = {
+                "magic_pdf": SimpleNamespace(),
+                "magic_pdf.data": SimpleNamespace(),
+                "magic_pdf.data.data_reader_writer": SimpleNamespace(
+                    FileBasedDataWriter=lambda d: d
+                ),
+                "magic_pdf.data.dataset": SimpleNamespace(PymuDocDataset=_Dataset),
+                "magic_pdf.model": SimpleNamespace(),
+                "magic_pdf.model.doc_analyze_by_custom_model": SimpleNamespace(
+                    doc_analyze=object()
+                ),
+            }
+            with (
+                reader_settings_scope(settings),
+                patch.dict("sys.modules", fake_modules),
+            ):
+                mineru._magic_pdf_payload(pdf)
+                env: dict[str, str] = {}
+                overlay_reader_knobs(env)
+                self.assertEqual(env["OCR_DPI"], "300")
+                self.assertEqual(worker_reader_knobs()["OCR_DPI"], "300")
+        self.assertEqual(len(seen_dirs), 1)
+        self.assertTrue(seen_dirs[0])
 
 
 class ReaderTests(unittest.TestCase):

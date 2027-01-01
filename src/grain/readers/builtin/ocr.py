@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
 from grain.procenv import child_env
+from grain.readers.optional import reader_setting
 
 
 def tesseract_available() -> bool:
@@ -17,9 +19,21 @@ def ocr_tools_available() -> bool:
     return shutil.which("pdftoppm") is not None and tesseract_available()
 
 
+def ocr_languages() -> str:
+    """Tesseract `-l` value from `OCR_LANGUAGES`."""
+    raw = reader_setting("OCR_LANGUAGES", "eng").strip() or "eng"
+    parts = [part.strip() for part in re.split(r"[,+]", raw) if part.strip()]
+    return "+".join(parts) or "eng"
+
+
+def ocr_dpi() -> str:
+    """Raster DPI from `OCR_DPI`."""
+    return reader_setting("OCR_DPI", "200").strip() or "200"
+
+
 def tesseract_file(path: Path) -> str:
     result = subprocess.run(
-        ["tesseract", str(path), "stdout", "-l", "eng"],
+        ["tesseract", str(path), "stdout", "-l", ocr_languages()],
         check=True,
         capture_output=True,
         text=True,
@@ -43,7 +57,7 @@ def ocr_pdf_page(path: Path, page_number: int) -> str:
                 str(page_number),
                 "-png",
                 "-r",
-                "200",
+                ocr_dpi(),
                 str(path),
                 prefix,
             ],

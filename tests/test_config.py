@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -73,6 +74,44 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.needle_limit_min, 25)
         self.assertEqual(settings.needle_fetch_mult, 4)
         self.assertEqual(settings.needle_fetch_min, 50)
+        self.assertEqual(settings.ocr_languages, "eng")
+        self.assertEqual(settings.ocr_dpi, 200)
+        self.assertEqual(settings.docling_artifacts_path, "")
+        self.assertEqual(settings.unstructured_strategy, "auto")
+        self.assertEqual(settings.unstructured_languages, "eng")
+        self.assertEqual(settings.mineru_tier, "standard")
+        self.assertEqual(settings.mineru_ocr_mode, "auto")
+        self.assertEqual(settings.mineru_image_dir, "")
+        self.assertEqual(spec_for("OCR_DPI").gui_section, "ingest")
+        self.assertTrue(spec_for("OCR_LANGUAGES").requires_rebuild)
+        self.assertTrue(spec_for("UNSTRUCTURED_STRATEGY").requires_rebuild)
+
+    def test_config_show_readers_group_defaults(self):
+        from typer.testing import CliRunner
+
+        from app.cli import app
+
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env").write_text("", encoding="utf-8")
+            with (
+                patch("mill.config.ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                grouped = runner.invoke(
+                    app, ["config", "show", "--group", "readers", "--json"]
+                )
+        self.assertEqual(grouped.exit_code, 0, grouped.output)
+        by_key = {row["key"]: row for row in json.loads(grouped.stdout)}
+        self.assertEqual(by_key["OCR_LANGUAGES"]["value"], "eng")
+        self.assertEqual(by_key["OCR_DPI"]["value"], "200")
+        self.assertEqual(by_key["UNSTRUCTURED_STRATEGY"]["value"], "auto")
+        self.assertEqual(by_key["UNSTRUCTURED_LANGUAGES"]["value"], "eng")
+        self.assertEqual(by_key["MINERU_TIER"]["value"], "standard")
+        self.assertEqual(by_key["MINERU_OCR_MODE"]["value"], "auto")
+        self.assertEqual(by_key["DOCLING_ARTIFACTS_PATH"]["value"], "")
+        self.assertEqual(by_key["MINERU_IMAGE_DIR"]["value"], "")
 
     def test_load_settings_invalid_store_backend_raises(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,6 +170,36 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.readers_disable, ("marker",))
         self.assertEqual(settings.reader_timeout_s, 30)
         self.assertEqual(settings.pdf_reader_fallback, "")
+
+    def test_load_settings_reader_ocr_knobs_and_stamp(self):
+        from mill.stamp import index_stamp_for
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / "ocr.env"
+            env_path.write_text(
+                "OCR_LANGUAGES=eng+deu\nOCR_DPI=300\n"
+                "UNSTRUCTURED_STRATEGY=fast\nMINERU_TIER=fast\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                settings = load_settings(dotenv_path=env_path)
+            bad = Path(tmp) / "bad-ocr.env"
+            bad.write_text("OCR_DPI=0\n", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ValueError) as raised:
+                    load_settings(dotenv_path=bad)
+        self.assertEqual(settings.ocr_languages, "eng+deu")
+        self.assertEqual(settings.ocr_dpi, 300)
+        self.assertEqual(settings.unstructured_strategy, "fast")
+        self.assertEqual(settings.mineru_tier, "fast")
+        stamp = index_stamp_for(settings)
+        self.assertEqual(stamp["ocr_dpi"], 300)
+        self.assertEqual(stamp["unstructured_strategy"], "fast")
+        self.assertIn("OCR_DPI", str(raised.exception))
+        _normalized, rebuild = validate_config_updates(
+            settings, {"OCR_DPI": "200"}
+        )
+        self.assertEqual(rebuild, ["OCR_DPI"])
 
     def test_probe_chat_unreachable(self):
         with tempfile.TemporaryDirectory() as tmp:

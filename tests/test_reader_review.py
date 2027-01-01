@@ -293,9 +293,78 @@ class ReaderReviewTests(unittest.TestCase):
                 )
                 self.assertEqual(spliced.reader_id, "test_pref_a")
                 self.assertEqual([it.text for it in spliced.items], ["A page 1", "B page 2"])
+
+                ignored = read_mill_document(
+                    pdf,
+                    readers_raw="test_pref_a,test_pref_b",
+                    disable_raw="test_pref_b",
+                    fallback="none",
+                    prefer="test_pref_b",
+                    page_prefers={2: "test_pref_b"},
+                )
+                self.assertEqual(ignored.reader_id, "test_pref_a")
+                self.assertEqual(
+                    [it.text for it in ignored.items], ["A page 1", "A page 2"]
+                )
         finally:
             _READERS.pop("test_pref_a", None)
             _READERS.pop("test_pref_b", None)
+
+    def test_disabled_prefer_does_not_reedit_or_reuse_stale_reader(self) -> None:
+        from grain.changes import batch_from_reconciliation, plan_reconciliation
+        from grain.readers import _READERS
+        from grain.store.corpus import corpus_stamp, path_to_source_key
+
+        ra = _FakePdfReader("test_dis_a", {1: "Alpha disabled prefer lockout."})
+        rb = _FakePdfReader("test_dis_b", {1: "Beta disabled prefer lockout."})
+        register_reader(ra)
+        register_reader(rb)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                settings = replace(
+                    _temp_settings(root),
+                    readers=("test_dis_a", "test_dis_b"),
+                    readers_disable=(),
+                    pdf_reader_fallback="",
+                )
+                pdf = settings.raw_docs_dir / "manual.pdf"
+                pdf.write_bytes(b"%PDF-1.4\n")
+                from grain.store import open_store_for_write
+
+                store = open_store_for_write(settings)
+                emb = _StubEmbeddings()
+                rev = ReaderReview()
+                set_file_review(
+                    rev,
+                    pdf,
+                    prefer="test_dis_b",
+                    tags=["ok"],
+                    raw_docs_dir=settings.raw_docs_dir,
+                )
+                save_review(rev, settings)
+                Ingestor(settings, embeddings=emb, store=store).run(rebuild=True)
+                manifest = store.get_manifest(normalize_source(pdf))
+                assert manifest is not None
+                self.assertEqual(manifest.reader, "test_dis_b")
+
+                disabled = replace(settings, readers_disable=("test_dis_b",))
+                stamp = corpus_stamp(disabled)
+                self.assertNotIn("test_dis_b", stamp.get("model_pins") or {})
+                Ingestor(disabled, embeddings=emb, store=store).run(rebuild=True)
+                manifest = store.get_manifest(normalize_source(pdf))
+                assert manifest is not None
+                self.assertEqual(manifest.reader, "test_dis_a")
+                plan = plan_reconciliation(disabled, store=store)
+                batch = batch_from_reconciliation(disabled, store, plan)
+                key = path_to_source_key(pdf.resolve(), store._roots)
+                self.assertFalse(
+                    any(op.source_key == key for op in batch.ops),
+                    batch.ops,
+                )
+        finally:
+            _READERS.pop("test_dis_a", None)
+            _READERS.pop("test_dis_b", None)
 
     def test_ingest_honors_skip_index_and_prefer_review(self) -> None:
         from grain.readers import _READERS

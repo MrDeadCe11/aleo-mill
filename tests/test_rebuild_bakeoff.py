@@ -352,3 +352,142 @@ class RebuildBakeoffTests(unittest.TestCase):
             self.assertTrue(
                 sidecar_path(settings, "bake_dup_a", normalize_source(keep)).is_file()
             )
+
+    def test_rebuild_bakeoff_skips_skip_index_and_oversized_before_extract(self) -> None:
+        reads: list[str] = []
+        register_reader(
+            _CountingPdfReader("bake_skip_a", {1: "Alpha skip lockout."}, reads)
+        )
+        register_reader(
+            _CountingPdfReader("bake_skip_b", {1: "Beta skip lockout."}, reads)
+        )
+        self.addCleanup(unregister_reader, "bake_skip_a")
+        self.addCleanup(unregister_reader, "bake_skip_b")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = replace(
+                _settings(root, ("bake_skip_a", "bake_skip_b")),
+                ingest_max_file_bytes=20,
+            )
+            keep = settings.raw_docs_dir / "keep.pdf"
+            skipped = settings.raw_docs_dir / "skipped.pdf"
+            huge = settings.raw_docs_dir / "huge.pdf"
+            keep.write_bytes(b"%PDF-1.4\n")
+            skipped.write_bytes(b"%PDF-1.4s\n")
+            huge.write_bytes(b"%PDF-1.4\n" + b"x" * 40)
+            review = ReaderReview()
+            set_file_review(
+                review,
+                skipped,
+                tags=["skip_index"],
+                raw_docs_dir=settings.raw_docs_dir,
+            )
+            save_review(review, settings)
+            store = open_store_for_write(settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=True
+            )
+            self.assertEqual(
+                sorted(reads),
+                ["bake_skip_a:keep.pdf", "bake_skip_b:keep.pdf"],
+            )
+            self.assertFalse(
+                sidecar_path(settings, "bake_skip_a", normalize_source(skipped)).is_file()
+            )
+            self.assertFalse(
+                sidecar_path(settings, "bake_skip_a", normalize_source(huge)).is_file()
+            )
+
+    def test_rebuild_bakeoff_disabled_prefer_indexes_enabled_reader(self) -> None:
+        reads: list[str] = []
+        register_reader(
+            _CountingPdfReader("bake_dis_a", {1: "Alpha disabled bakeoff."}, reads)
+        )
+        register_reader(
+            _CountingPdfReader("bake_dis_b", {1: "Beta disabled bakeoff."}, reads)
+        )
+        register_reader(
+            _CountingPdfReader("bake_dis_c", {1: "Gamma disabled bakeoff."}, reads)
+        )
+        self.addCleanup(unregister_reader, "bake_dis_a")
+        self.addCleanup(unregister_reader, "bake_dis_b")
+        self.addCleanup(unregister_reader, "bake_dis_c")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = replace(
+                _settings(root, ("bake_dis_a", "bake_dis_b", "bake_dis_c")),
+                readers_disable=("bake_dis_b",),
+            )
+            pdf = settings.raw_docs_dir / "manual.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n")
+            rev = ReaderReview()
+            set_file_review(
+                rev,
+                pdf,
+                prefer="bake_dis_b",
+                tags=["ok"],
+                raw_docs_dir=settings.raw_docs_dir,
+            )
+            save_review(rev, settings)
+            store = open_store_for_write(settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=True
+            )
+            manifest = store.get_manifest(normalize_source(pdf))
+            assert manifest is not None
+            self.assertNotEqual(manifest.reader, "bake_dis_b")
+            self.assertNotIn("bake_dis_b:manual.pdf", reads)
+            self.assertTrue(any(item.endswith(":manual.pdf") for item in reads))
+
+    def test_skip_and_size_apply_before_parse_cache_reuse(self) -> None:
+        reads: list[str] = []
+        register_reader(
+            _CountingPdfReader("bake_reuse_a", {1: "Alpha reuse lockout."}, reads)
+        )
+        self.addCleanup(unregister_reader, "bake_reuse_a")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = replace(
+                _settings(root, ("bake_reuse_a",)),
+                pdf_reader_fallback="",
+            )
+            pdf = settings.raw_docs_dir / "keep.pdf"
+            pdf.write_bytes(b"%PDF-1.4 keep\n")
+            store = open_store_for_write(settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=True
+            )
+            self.assertTrue(reads)
+            reads.clear()
+            review = ReaderReview()
+            set_file_review(
+                review,
+                pdf,
+                tags=["skip_index"],
+                raw_docs_dir=settings.raw_docs_dir,
+            )
+            save_review(review, settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=False
+            )
+            self.assertEqual(reads, [])
+            from grain.store import MANIFEST_STATUS_SKIPPED
+
+            manifest = store.get_manifest(normalize_source(pdf))
+            assert manifest is not None
+            self.assertEqual(manifest.status, MANIFEST_STATUS_SKIPPED)
+
+            clear_review = ReaderReview()
+            save_review(clear_review, settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=False
+            )
+            reads.clear()
+            capped = replace(settings, ingest_max_file_bytes=4)
+            Ingestor(capped, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=False
+            )
+            self.assertEqual(reads, [])
+            failed = store.get_manifest(normalize_source(pdf))
+            assert failed is not None
+            self.assertIn("bytes", str(failed.error or "").lower())

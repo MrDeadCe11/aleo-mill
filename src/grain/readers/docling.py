@@ -22,7 +22,7 @@ class DoclingReader(OptionalPdfReader):
 
     def __init__(self) -> None:
         self._converter: Any = None
-        self._converter_key: tuple[str, bool] | None = None
+        self._converter_key: tuple[str, str, bool] | None = None
 
     def available(self) -> bool:
         return module_available("docling")
@@ -57,14 +57,22 @@ class DoclingReader(OptionalPdfReader):
             PdfFormatOption,
         )
 
-        key = (reader_setting("DOCLING_ARTIFACTS_PATH").strip(), True)
+        from grain.readers.builtin.ocr import ocr_languages
+
+        languages = ocr_languages()
+        key = (reader_setting("DOCLING_ARTIFACTS_PATH").strip(), languages, True)
         if self._converter is not None and self._converter_key == key:
             return self._converter
         artifacts = self.models_path()
         pipeline = PdfPipelineOptions()
         pipeline.do_ocr = True
+        langs = [
+            part.strip()
+            for part in languages.replace("+", ",").split(",")
+            if part.strip()
+        ] or ["eng"]
         try:
-            pipeline.ocr_options = TesseractCliOcrOptions(lang=["eng"])
+            pipeline.ocr_options = TesseractCliOcrOptions(lang=langs)
         except Exception:
             pipeline.ocr_options = TesseractCliOcrOptions()
         pipeline.artifacts_path = artifacts
