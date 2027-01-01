@@ -273,5 +273,500 @@ class ScratchSweepTests(unittest.TestCase):
                     self.assertTrue(work.exists())
 
 
+class ExtractCapTests(unittest.TestCase):
+    def _reader(self, path: Path) -> list[dict]:
+        pages = int(path.read_text(encoding="utf-8").strip() or "1")
+        return [
+            {
+                "path": str(path),
+                "page_number": index,
+                "content": f"lockout page {index}",
+            }
+            for index in range(1, pages + 1)
+        ]
+
+    def test_page_cap_fails_new_file_and_keeps_previous_revision(self) -> None:
+        from dataclasses import replace
+
+        from grain.ingest import PAGE_CAP_ERROR, Ingestor, RebuildAbortedError
+        from grain.store import MANIFEST_STATUS_FAILED, MANIFEST_STATUS_OK, open_store_for_write
+        from tests.test_store import _FakeEmbeddings, _settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(_settings(Path(tmp)), ingest_max_pages=2)
+            settings.raw_docs_dir.mkdir(parents=True)
+            doc = settings.raw_docs_dir / "manual.txt"
+            doc.write_text("1\n", encoding="utf-8")
+            store = open_store_for_write(settings)
+            ingest = Ingestor(
+                settings, reader=self._reader, embeddings=_FakeEmbeddings(), store=store
+            )
+            self.assertGreater(ingest.run(), 0)
+            before = store.ids_for_source(str(doc.resolve()))
+            self.assertTrue(before)
+            doc.write_text("3\n", encoding="utf-8")
+            ingest.run()
+            entry = store.get_manifest(str(doc.resolve()))
+            self.assertIsNotNone(entry)
+            assert entry is not None
+            self.assertEqual(entry.status, MANIFEST_STATUS_OK)
+            self.assertIn(PAGE_CAP_ERROR, entry.error)
+            self.assertEqual(store.ids_for_source(str(doc.resolve())), before)
+
+            fresh = settings.raw_docs_dir / "fresh.txt"
+            fresh.write_text("3\n", encoding="utf-8")
+            ingest.run()
+            failed = store.get_manifest(str(fresh.resolve()))
+            self.assertIsNotNone(failed)
+            assert failed is not None
+            self.assertEqual(failed.status, MANIFEST_STATUS_FAILED)
+            self.assertEqual(store.ids_for_source(str(fresh.resolve())), [])
+
+            from grain.ingest import corpus_coverage
+
+            coverage = corpus_coverage(settings.raw_docs_dir, store=store)
+            self.assertIn(doc.resolve(), coverage.stale)
+            self.assertIn(PAGE_CAP_ERROR, coverage.stale_errors[doc.resolve()])
+            doc.write_text("1\n", encoding="utf-8")
+            ingest.run()
+            restored = store.get_manifest(str(doc.resolve()))
+            self.assertIsNotNone(restored)
+            assert restored is not None
+            self.assertEqual(restored.status, MANIFEST_STATUS_OK)
+            self.assertEqual(restored.error, "")
+            coverage = corpus_coverage(settings.raw_docs_dir, store=store)
+            self.assertNotIn(doc.resolve(), coverage.stale)
+            store.close()
+
+    def test_page_cap_uses_max_locator_after_empty_pages_drop(self) -> None:
+        from dataclasses import replace
+
+        from grain.ingest import PAGE_CAP_ERROR, Ingestor
+        from grain.store import MANIFEST_STATUS_FAILED, open_store_for_write
+        from tests.test_store import _FakeEmbeddings, _settings
+
+        def sparse(path: Path) -> list[dict]:
+            return [
+                {"path": str(path), "page_number": 1, "content": "first"},
+                {"path": str(path), "page_number": 3, "content": "third"},
+            ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(_settings(Path(tmp)), ingest_max_pages=2)
+            settings.raw_docs_dir.mkdir(parents=True)
+            doc = settings.raw_docs_dir / "manual.txt"
+            doc.write_text("sparse\n", encoding="utf-8")
+            store = open_store_for_write(settings)
+            Ingestor(
+                settings, reader=sparse, embeddings=_FakeEmbeddings(), store=store
+            ).run()
+            failed = store.get_manifest(str(doc.resolve()))
+            self.assertIsNotNone(failed)
+            assert failed is not None
+            self.assertEqual(failed.status, MANIFEST_STATUS_FAILED)
+            self.assertIn(PAGE_CAP_ERROR, failed.error)
+            store.close()
+
+    def test_pdf_page_cap_rejects_before_read(self) -> None:
+        from dataclasses import replace
+
+        from grain.ingest import PAGE_CAP_ERROR, Ingestor
+        from grain.store import MANIFEST_STATUS_FAILED, open_store_for_write
+        from tests.helpers import synthetic_pdf
+        from tests.test_store import _FakeEmbeddings, _settings
+
+        reads: list[Path] = []
+
+        def counting(path: Path) -> list[dict]:
+            reads.append(path)
+            return [{"path": str(path), "page_number": 1, "content": "should not run"}]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(_settings(Path(tmp)), ingest_max_pages=2)
+            settings.raw_docs_dir.mkdir(parents=True)
+            pdf = synthetic_pdf(settings.raw_docs_dir / "manual.pdf", pages=3)
+            store = open_store_for_write(settings)
+            Ingestor(
+                settings, reader=counting, embeddings=_FakeEmbeddings(), store=store
+            ).run()
+            self.assertEqual(reads, [])
+            failed = store.get_manifest(str(pdf.resolve()))
+            self.assertIsNotNone(failed)
+            assert failed is not None
+            self.assertEqual(failed.status, MANIFEST_STATUS_FAILED)
+            self.assertIn(PAGE_CAP_ERROR, failed.error)
+            store.close()
+
+    def test_kept_page_cap_error_is_retried_after_revert(self) -> None:
+        from dataclasses import replace
+
+        from grain.changes import CHANGE_EDIT, batch_from_reconciliation, plan_reconciliation
+        from grain.ingest import PAGE_CAP_ERROR, Ingestor
+        from grain.store import open_store_for_write
+        from grain.store.corpus import path_to_source_key
+        from tests.test_store import _FakeEmbeddings, _settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(_settings(Path(tmp)), ingest_max_pages=2)
+            settings.raw_docs_dir.mkdir(parents=True)
+            doc = settings.raw_docs_dir / "manual.txt"
+            doc.write_text("1\n", encoding="utf-8")
+            store = open_store_for_write(settings)
+            ingest = Ingestor(
+                settings, reader=self._reader, embeddings=_FakeEmbeddings(), store=store
+            )
+            ingest.run()
+            doc.write_text("3\n", encoding="utf-8")
+            ingest.run()
+            entry = store.get_manifest(str(doc.resolve()))
+            self.assertIsNotNone(entry)
+            assert entry is not None
+            self.assertIn(PAGE_CAP_ERROR, entry.error)
+            doc.write_text("1\n", encoding="utf-8")
+            plan = plan_reconciliation(settings, store=store)
+            batch = batch_from_reconciliation(settings, store, plan)
+            key = path_to_source_key(doc.resolve(), store._roots)
+            self.assertTrue(
+                any(op.kind == CHANGE_EDIT and op.source_key == key for op in batch.ops)
+            )
+            store.close()
+
+    def test_failed_page_cap_is_skipped_until_the_cap_is_raised(self) -> None:
+        from dataclasses import replace
+
+        from grain.changes import CHANGE_EDIT, batch_from_reconciliation, plan_reconciliation
+        from grain.ingest import PAGE_CAP_ERROR, Ingestor
+        from grain.store import MANIFEST_STATUS_FAILED, open_store_for_write
+        from grain.store.corpus import path_to_source_key
+        from tests.test_store import _FakeEmbeddings, _settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = replace(_settings(Path(tmp)), ingest_max_pages=2)
+            settings.raw_docs_dir.mkdir(parents=True)
+            doc = settings.raw_docs_dir / "manual.txt"
+            doc.write_text("3\n", encoding="utf-8")
+            store = open_store_for_write(settings)
+            Ingestor(
+                settings, reader=self._reader, embeddings=_FakeEmbeddings(), store=store
+            ).run()
+            failed = store.get_manifest(str(doc.resolve()))
+            self.assertIsNotNone(failed)
+            assert failed is not None
+            self.assertEqual(failed.status, MANIFEST_STATUS_FAILED)
+            self.assertIn(PAGE_CAP_ERROR, failed.error)
+            key = path_to_source_key(doc.resolve(), store._roots)
+            plan = plan_reconciliation(settings, store=store)
+            batch = batch_from_reconciliation(settings, store, plan)
+            self.assertFalse(
+                any(op.kind == CHANGE_EDIT and op.source_key == key for op in batch.ops)
+            )
+            raised = replace(settings, ingest_max_pages=4)
+            plan = plan_reconciliation(raised, store=store)
+            batch = batch_from_reconciliation(raised, store, plan)
+            self.assertTrue(
+                any(op.kind == CHANGE_EDIT and op.source_key == key for op in batch.ops)
+            )
+            store.close()
+
+    def test_new_duplicate_does_not_demote_unchanged_incumbent(self) -> None:
+        from grain.ingest import Ingestor
+        from grain.store import MANIFEST_STATUS_DUPLICATE, MANIFEST_STATUS_OK, open_store_for_write
+        from tests.test_store import _FakeEmbeddings, _settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir(parents=True)
+            incumbent = settings.raw_docs_dir / "notes.txt"
+            body = "OSHA 29 CFR 1910.147 lockout tagout energy isolation procedure."
+            incumbent.write_text(body, encoding="utf-8")
+            store = open_store_for_write(settings)
+            ingest = Ingestor(
+                settings, reader=self._reader_text, embeddings=_FakeEmbeddings(), store=store
+            )
+            ingest.run()
+            copy = settings.raw_docs_dir / "notes.md"
+            copy.write_text(body, encoding="utf-8")
+            ingest.run()
+            kept = store.get_manifest(str(incumbent.resolve()))
+            added = store.get_manifest(str(copy.resolve()))
+            self.assertIsNotNone(kept)
+            self.assertIsNotNone(added)
+            assert kept is not None and added is not None
+            self.assertEqual(kept.status, MANIFEST_STATUS_OK)
+            self.assertEqual(added.status, MANIFEST_STATUS_DUPLICATE)
+            self.assertEqual(added.duplicate_of, str(incumbent.resolve()))
+            store.close()
+
+    def _reader_text(self, path: Path) -> list[dict]:
+        return [
+            {
+                "path": str(path),
+                "page_number": 1,
+                "content": path.read_text(encoding="utf-8"),
+            }
+        ]
+
+    def test_extracted_byte_cap_and_rebuild_abort(self) -> None:
+        from dataclasses import replace
+
+        from grain.ingest import EXTRACT_CAP_ERROR, Ingestor, RebuildAbortedError
+        from grain.store import MANIFEST_STATUS_OK, open_store_for_write
+        from tests.test_store import _FakeEmbeddings, _settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir(parents=True)
+            doc = settings.raw_docs_dir / "manual.txt"
+            doc.write_text("1\n", encoding="utf-8")
+            store = open_store_for_write(settings)
+            Ingestor(
+                settings, reader=self._reader, embeddings=_FakeEmbeddings(), store=store
+            ).run(rebuild=True)
+            before = store.count()
+            self.assertGreater(before, 0)
+            capped = replace(settings, ingest_max_extracted_bytes=8)
+            with self.assertRaises(RebuildAbortedError):
+                Ingestor(
+                    capped,
+                    reader=self._reader,
+                    embeddings=_FakeEmbeddings(),
+                    store=store,
+                ).run(rebuild=True)
+            self.assertEqual(store.count(), before)
+            entry = store.get_manifest(str(doc.resolve()))
+            self.assertIsNotNone(entry)
+            assert entry is not None
+            self.assertEqual(entry.status, MANIFEST_STATUS_OK)
+            self.assertNotIn(EXTRACT_CAP_ERROR, entry.error or "")
+            store.close()
+
+
+class _PersistProbe:
+    id = "persist5b"
+    extensions = frozenset({".txt"})
+    isolated = True
+
+    def available(self) -> bool:
+        return True
+
+    def read(self, path: Path) -> MillDocument:
+        import os
+        import time
+
+        from grain.readers import MillDocument, MillItem
+
+        path.with_suffix(".pid").write_text(str(os.getpid()), encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
+        if text.startswith("fail"):
+            raise ValueError("boom")
+        if text.startswith("sleep"):
+            time.sleep(2)
+        if text.startswith("crash"):
+            os._exit(1)
+        if text.startswith("daemon"):
+            import subprocess
+            import sys
+
+            marker = path.with_suffix(".gpid")
+            child = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, sys, time\n"
+                    "pid = os.fork()\n"
+                    "if pid == 0:\n"
+                    "    open(sys.argv[1], 'w', encoding='utf-8').write(str(os.getpid()))\n"
+                    "    time.sleep(30)\n"
+                    "    os._exit(0)\n"
+                    "os._exit(0)\n",
+                    str(marker),
+                ]
+            )
+            child.wait(timeout=5)
+            deadline = time.time() + 2
+            while time.time() < deadline and not marker.is_file():
+                time.sleep(0.05)
+        return MillDocument(
+            source=str(path),
+            reader_id=self.id,
+            locator_type="page",
+            items=(MillItem(kind="paragraph", text="ok", locator=1),),
+        )
+
+
+class PersistentWorkerTests(unittest.TestCase):
+    def test_isolated_worker_is_reused_and_recycled_on_error(self) -> None:
+        from grain.readers import register_reader, unregister_reader
+        from grain.readers.timed import close_reader_workers, read_with_timeout
+
+        register_reader(_PersistProbe())
+        self.addCleanup(unregister_reader, "persist5b")
+        self.addCleanup(close_reader_workers)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "a.txt"
+            second = root / "b.txt"
+            bad = root / "c.txt"
+            first.write_text("one", encoding="utf-8")
+            second.write_text("two", encoding="utf-8")
+            bad.write_text("fail", encoding="utf-8")
+            reader = _PersistProbe()
+            read_with_timeout(reader, first, 0)
+            pid_one = first.with_suffix(".pid").read_text(encoding="utf-8")
+            read_with_timeout(reader, second, 0)
+            self.assertEqual(second.with_suffix(".pid").read_text(encoding="utf-8"), pid_one)
+            with self.assertRaises(RuntimeError):
+                read_with_timeout(reader, bad, 0)
+            read_with_timeout(reader, first, 0)
+            self.assertNotEqual(first.with_suffix(".pid").read_text(encoding="utf-8"), pid_one)
+
+    def test_isolated_worker_recycles_on_timeout_crash_and_rss(self) -> None:
+        from unittest.mock import patch
+
+        from grain.readers import register_reader, unregister_reader
+        from grain.readers.timed import (
+            READER_WORKER_RSS_BYTES,
+            ReaderTimeout,
+            close_reader_workers,
+            read_with_timeout,
+        )
+
+        register_reader(_PersistProbe())
+        self.addCleanup(unregister_reader, "persist5b")
+        self.addCleanup(close_reader_workers)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "a.txt"
+            slow = root / "slow.txt"
+            crash = root / "crash.txt"
+            first.write_text("one", encoding="utf-8")
+            slow.write_text("sleep", encoding="utf-8")
+            crash.write_text("crash", encoding="utf-8")
+            reader = _PersistProbe()
+            read_with_timeout(reader, first, 0)
+            pid_one = first.with_suffix(".pid").read_text(encoding="utf-8")
+            with self.assertRaises(ReaderTimeout):
+                read_with_timeout(reader, slow, 0.2)
+            read_with_timeout(reader, first, 0)
+            pid_after_timeout = first.with_suffix(".pid").read_text(encoding="utf-8")
+            self.assertNotEqual(pid_after_timeout, pid_one)
+            with self.assertRaises(RuntimeError) as raised:
+                read_with_timeout(reader, crash, 0)
+            self.assertIn("worker exited with code", str(raised.exception))
+            read_with_timeout(reader, first, 0)
+            pid_after_crash = first.with_suffix(".pid").read_text(encoding="utf-8")
+            self.assertNotEqual(pid_after_crash, pid_after_timeout)
+            with patch(
+                "grain.readers.timed._rss_bytes",
+                return_value=READER_WORKER_RSS_BYTES + 1,
+            ):
+                read_with_timeout(reader, first, 0)
+            pid_after_rss = first.with_suffix(".pid").read_text(encoding="utf-8")
+            self.assertEqual(pid_after_rss, pid_after_crash)
+            read_with_timeout(reader, first, 0)
+            self.assertNotEqual(
+                first.with_suffix(".pid").read_text(encoding="utf-8"), pid_after_rss
+            )
+
+    def test_corpus_scratch_closes_pooled_workers(self) -> None:
+        from grain.readers import register_reader, unregister_reader
+        from grain.readers.timed import close_reader_workers, corpus_scratch, read_with_timeout
+        from grain.store.corpus import init_corpus
+        from tests.test_store import _settings
+
+        register_reader(_PersistProbe())
+        self.addCleanup(unregister_reader, "persist5b")
+        self.addCleanup(close_reader_workers)
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir(parents=True)
+            init_corpus(settings)
+            first = settings.raw_docs_dir / "a.txt"
+            first.write_text("one", encoding="utf-8")
+            reader = _PersistProbe()
+            with corpus_scratch(settings) as scratch:
+                read_with_timeout(reader, first, 0)
+                pid_one = first.with_suffix(".pid").read_text(encoding="utf-8")
+                self.assertTrue(any(scratch.glob("mill-reader-*")))
+            leftover = [
+                child
+                for child in scratch.iterdir()
+                if child.is_dir() and child.name.startswith("mill-reader-")
+            ]
+            self.assertEqual(leftover, [])
+            with corpus_scratch(settings):
+                read_with_timeout(reader, first, 0)
+            self.assertNotEqual(
+                first.with_suffix(".pid").read_text(encoding="utf-8"), pid_one
+            )
+
+    def test_new_reader_instances_reuse_one_worker(self) -> None:
+        from grain.readers import register_reader, unregister_reader
+        from grain.readers.timed import close_reader_workers, read_with_timeout
+
+        register_reader(_PersistProbe())
+        self.addCleanup(unregister_reader, "persist5b")
+        self.addCleanup(close_reader_workers)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "a.txt"
+            second = root / "b.txt"
+            first.write_text("one", encoding="utf-8")
+            second.write_text("two", encoding="utf-8")
+            read_with_timeout(_PersistProbe(), first, 0)
+            pid_one = first.with_suffix(".pid").read_text(encoding="utf-8")
+            read_with_timeout(_PersistProbe(), second, 0)
+            self.assertEqual(second.with_suffix(".pid").read_text(encoding="utf-8"), pid_one)
+
+    def test_corpus_scratch_leaves_unrelated_workers(self) -> None:
+        from grain.readers import register_reader, unregister_reader
+        from grain.readers.timed import close_reader_workers, corpus_scratch, read_with_timeout
+        from grain.store.corpus import init_corpus
+        from tests.test_store import _settings
+
+        register_reader(_PersistProbe())
+        self.addCleanup(unregister_reader, "persist5b")
+        self.addCleanup(close_reader_workers)
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir(parents=True)
+            init_corpus(settings)
+            first = settings.raw_docs_dir / "a.txt"
+            first.write_text("one", encoding="utf-8")
+            reader = _PersistProbe()
+            read_with_timeout(reader, first, 0)
+            pid_one = first.with_suffix(".pid").read_text(encoding="utf-8")
+            with corpus_scratch(settings):
+                pass
+            read_with_timeout(reader, first, 0)
+            self.assertEqual(first.with_suffix(".pid").read_text(encoding="utf-8"), pid_one)
+
+    def test_double_fork_grandchild_is_killed_after_success(self) -> None:
+        import time
+
+        from grain.readers import register_reader, unregister_reader
+        from grain.readers.timed import close_reader_workers, read_with_timeout
+
+        register_reader(_PersistProbe())
+        self.addCleanup(unregister_reader, "persist5b")
+        self.addCleanup(close_reader_workers)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.txt"
+            path.write_text("daemon", encoding="utf-8")
+            read_with_timeout(_PersistProbe(), path, 0)
+            marker = path.with_suffix(".gpid")
+            self.assertTrue(marker.is_file())
+            pid = int(marker.read_text(encoding="utf-8"))
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("double-fork grandchild outlived the read")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,9 +15,18 @@ from typing import Any
 
 from grain.compare import flagged_rows
 from grain.readers.review import review_key, save_suggestions
-from mill.config import ChatProbe, EndpointPolicyError, Settings, check_llm_endpoint, probe_chat
+from mill.config import (
+    ChatProbe,
+    EndpointPolicyError,
+    Settings,
+    check_llm_endpoint,
+    llm_http_client,
+    probe_chat,
+    sdk_api_key,
+)
 from mill.llm import complete_result
 from mill.progress import ProgressFn, notify
+from openai import OpenAI
 from mill.prompts import READER_SELECT_SYSTEM
 
 CompleteFn = Callable[..., Any]
@@ -312,6 +321,52 @@ def shortlist_readers(
         )
 
     completer = complete_fn or complete_result
+    owned: OpenAI | None = None
+    if client is None and complete_fn is None and flagged:
+        base_url = check_llm_endpoint(resolved.openai_base_url, resolved)
+        owned = OpenAI(
+            base_url=base_url,
+            api_key=sdk_api_key(resolved.openai_api_key),
+            http_client=llm_http_client(),
+        )
+        client = owned
+    try:
+        return _shortlist_flagged(
+            settings,
+            rows,
+            flagged,
+            report_path=report_path,
+            client=client,
+            completer=completer,
+            resolved=resolved,
+            llm_model=llm_model,
+            on_status=on_status,
+            on_progress=on_progress,
+        )
+    finally:
+        if owned is not None:
+            closer = getattr(owned, "close", None)
+            if callable(closer):
+                closer()
+
+
+def _shortlist_flagged(
+    settings: Settings,
+    rows: Sequence[dict[str, Any]],
+    flagged: Sequence[dict[str, Any]],
+    *,
+    report_path: Path | None,
+    client: Any,
+    completer: CompleteFn,
+    resolved: Settings,
+    llm_model: str,
+    on_status: Callable[[str], None] | None,
+    on_progress: ProgressFn | None,
+) -> ShortlistResult:
+    suggestions: list[dict[str, Any]] = []
+    suggested = 0
+    pending = 0
+    failed = 0
     total = len(flagged)
     for index, row in enumerate(flagged, 1):
         key = review_key(str(row.get("source") or ""), raw_docs_dir=settings.raw_docs_dir)

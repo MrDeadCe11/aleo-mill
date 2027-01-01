@@ -51,6 +51,33 @@ from mill.pipeline import QueryResult
 from mill.progress import Progress
 from mill.runtime import Mill
 
+
+class ProgressGate:
+    """Keep at most the latest progress event per stage until the UI drains it."""
+
+    def __init__(self, schedule, apply) -> None:
+        self._schedule = schedule
+        self._apply = apply
+        self._lock = threading.Lock()
+        self._latest: dict[str, Progress] = {}
+        self._pending = False
+
+    def __call__(self, event: Progress) -> None:
+        with self._lock:
+            self._latest[event.stage or ""] = event
+            if self._pending:
+                return
+            self._pending = True
+        self._schedule(self.flush)
+
+    def flush(self) -> None:
+        with self._lock:
+            events = list(self._latest.values())
+            self._latest.clear()
+            self._pending = False
+        for event in events:
+            self._apply(event)
+
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
 
@@ -714,6 +741,23 @@ def main() -> None:
         progress_bar.configure(mode="determinate", maximum=total, value=min(event.current, total))
         status_var.set(event.label())
 
+    progress_gate = ProgressGate(ui, apply_progress)
+    busy_gate = ProgressGate(
+        ui, lambda event: compare_pane.set_busy_message(event.label())
+    )
+
+    def detach_mill() -> None:
+        previous = mill_ref["mill"]
+        mill_ref["mill"] = None
+        if previous is None:
+            return
+        closer = getattr(previous, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
+
     def start_progress(message: str) -> None:
         show_progress_bar()
         progress_bar.configure(mode="indeterminate", maximum=100, value=0)
@@ -804,15 +848,13 @@ def main() -> None:
         )
 
     def boot() -> None:
-        nonlocal busy
-        busy = True
         ui(set_controls, False)
 
         def on_status(msg: str) -> None:
             ui(status_var.set, msg)
 
         def on_progress(event: Progress) -> None:
-            ui(apply_progress, event)
+            progress_gate(event)
 
         ui(start_progress, "Starting Mill…")
         try:
@@ -973,7 +1015,7 @@ def main() -> None:
                     q,
                     write_run=write_run,
                     on_status=lambda m: ui(status_var.set, m),
-                    on_progress=lambda event: ui(apply_progress, event),
+                    on_progress=progress_gate,
                 )
             except Exception as query_exc:
                 err_msg = str(query_exc)
@@ -1088,8 +1130,8 @@ def main() -> None:
             from grain.compare import compare_readers
 
             def _progress(event: Progress) -> None:
-                ui(apply_progress, event)
-                ui(compare_pane.set_busy_message, event.label())
+                progress_gate(event)
+                busy_gate(event)
 
             try:
                 result = compare_readers(
@@ -1155,8 +1197,8 @@ def main() -> None:
 
         def _worker() -> None:
             def _progress(event: Progress) -> None:
-                ui(apply_progress, event)
-                ui(compare_pane.set_busy_message, event.label())
+                progress_gate(event)
+                busy_gate(event)
 
             try:
                 result = shortlist_readers(
@@ -1225,7 +1267,7 @@ def main() -> None:
                     rebuild=rebuild,
                     paths=paths,
                     on_status=lambda m: ui(status_var.set, m),
-                    on_progress=lambda event: ui(apply_progress, event),
+                    on_progress=progress_gate,
                 )
                 cov = corpus_coverage_for(mill.settings, store=mill.store)
                 cov_line = refresh_coverage_text(mill)
@@ -1374,6 +1416,9 @@ def main() -> None:
             return
         boot_notice["text"] = notice
         status_var.set("Saved .env — reloading Mill…" + notice)
+        busy = True
+        set_controls(False)
+        detach_mill()
         threading.Thread(target=boot, daemon=True).start()
 
     def test_llm() -> None:
@@ -1420,8 +1465,19 @@ def main() -> None:
             widget.drop_target_register(DND_FILES)
             widget.dnd_bind("<<Drop>>", on_drop)
 
+    def start_boot() -> None:
+        nonlocal busy
+        busy = True
+        set_controls(False)
+        threading.Thread(target=boot, daemon=True).start()
+
+    def on_close() -> None:
+        detach_mill()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
     pump()
-    threading.Thread(target=boot, daemon=True).start()
+    start_boot()
     root.mainloop()
 
 

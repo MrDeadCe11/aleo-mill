@@ -142,10 +142,12 @@ class Mill:
                     openai_api_key=self._settings.openai_api_key,
                 )
             else:
+                self._close_handle(self._llm)
                 self._llm = None
                 self._chat_probed = False
                 self._chat_config = None
         if _store_identity(incoming) != _store_identity(self._settings):
+            self._close_handle(self._store)
             self._store = None
             self._embeddings = None
             self._needle_overrides = None
@@ -319,9 +321,21 @@ class Mill:
     def ensure_index(self) -> SpanStore:
         return self.ensure_store()
 
+    def _close_handle(self, handle: object | None) -> None:
+        if handle is None:
+            return
+        closer = getattr(handle, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
+
     def reset_index_handle(self) -> None:
         """Drop cached store handle after a rebuild so the next ensure reopens it."""
+        store = self._store
         self._store = None
+        self._close_handle(store)
 
     @property
     def embeddings(self) -> LocalEmbeddings:
@@ -638,6 +652,28 @@ class Mill:
             relocate(root_id, Path(new_path))
         finally:
             store.close()
+        previous = self._store
         self._store = None
+        self._close_handle(previous)
         if root_id == "default":
             self._settings = replace(self._settings, raw_docs_dir=Path(new_path))
+
+    def close(self) -> None:
+        """Release the store, chat client, models, and any persistent reader workers."""
+        from grain.readers.timed import close_reader_workers
+
+        store = self._store
+        self._store = None
+        self._close_handle(store)
+        llm = self._llm
+        self._llm = None
+        self._chat_probed = False
+        self._chat_config = None
+        self._close_handle(llm)
+        self._embeddings = None
+        self._reranker = None
+        self._profile = None
+        self._profile_resolved = False
+        self._needle_overrides = None
+        self._needle_phrases = None
+        close_reader_workers()

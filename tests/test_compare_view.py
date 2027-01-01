@@ -178,6 +178,33 @@ class ComparePreviewPathTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 preview_corpus_path(str(outside), settings)
 
+    def test_preview_dpi_respects_pixel_budget(self) -> None:
+        from app.compare_view import preview_render_dpi
+
+        with tempfile.TemporaryDirectory() as tmp:
+            letter = Path(tmp) / "letter.pdf"
+            synthetic_pdf(letter, pages=1)
+            self.assertEqual(preview_render_dpi(letter, 1, 140), 140)
+            huge = Path(tmp) / "huge.pdf"
+            huge.write_bytes(
+                b"%PDF-1.4\n"
+                b"1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n"
+                b"2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n"
+                b"3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 4000 4000] >>endobj\n"
+                b"trailer<< /Root 1 0 R >>\n%%EOF\n"
+            )
+            dpi = preview_render_dpi(huge, 1, 140)
+            self.assertLess(dpi, 140)
+            pixels = (4000 * dpi / 72.0) * (4000 * dpi / 72.0)
+            self.assertLessEqual(pixels, 4_000_000)
+
+    def test_fit_width_respects_pixel_budget(self) -> None:
+        from app.compare_view import PREVIEW_MAX_PIXELS, preview_fit_size
+
+        width, height = preview_fit_size(800, 1000, 4000)
+        self.assertLessEqual(width * height, PREVIEW_MAX_PIXELS)
+        self.assertGreater(width, 800)
+
 
 if __name__ == "__main__":
     unittest.main()

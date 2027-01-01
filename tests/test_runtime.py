@@ -113,6 +113,7 @@ class RuntimeTests(unittest.TestCase):
                 open_fn.assert_called_once()
 
             mill.reset_index_handle()
+            fake_store.close.assert_called()
             with patch("mill.runtime.open_store", return_value=fake_store) as open_fn:
                 mill.ensure_store()
                 open_fn.assert_called_once()
@@ -276,15 +277,18 @@ class RuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             mill = Mill(_settings(Path(tmp)))
             mill._embeddings = MagicMock()
-            mill._store = MagicMock()
+            store = MagicMock()
+            mill._store = store
             mill._needle_phrases = ["cached"]
             mill._needle_overrides = NeedleOverrides()
             mill.apply_settings(replace(mill.settings, top_k=9))
+            store.close.assert_not_called()
             self.assertIsNotNone(mill._embeddings)
             self.assertEqual(mill._needle_phrases, ["cached"])
             mill.apply_settings(
                 replace(mill.settings, raw_docs_dir=Path(tmp) / "other-raw")
             )
+            store.close.assert_called()
             self.assertIsNone(mill._store)
             self.assertIsNone(mill._embeddings)
             self.assertIsNone(mill._needle_phrases)
@@ -385,13 +389,15 @@ class RuntimeTests(unittest.TestCase):
                 settings = _settings(Path(tmp))
                 resolved = replace(settings, llm_model="served-model")
                 mill = Mill(settings)
+                client = MagicMock()
                 with (
                     patch("mill.runtime.probe_chat", return_value=self._ok_probe(resolved)),
-                    patch("mill.runtime.OpenAI", return_value=object()),
+                    patch("mill.runtime.OpenAI", return_value=client),
                 ):
                     mill.ensure_chat()
                 incoming = replace(settings, **change)
                 mill.apply_settings(incoming)
+                client.close.assert_called()
                 self.assertFalse(mill.chat_ready)
                 self.assertEqual(mill.settings, incoming)
 
@@ -540,6 +546,22 @@ class OfflineModelLoadTests(unittest.TestCase):
                 mill.apply_settings(offline)
                 self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
                 self.assertTrue(hub_constants.is_offline_mode())
+
+    def test_close_releases_store_and_chat_client(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mill = Mill(_settings(Path(tmp)))
+            store = MagicMock()
+            client = MagicMock()
+            mill._store = store
+            mill._llm = client
+            mill._chat_probed = True
+            mill._embeddings = object()
+            mill.close()
+            store.close.assert_called_once()
+            client.close.assert_called_once()
+            self.assertIsNone(mill._store)
+            self.assertFalse(mill.chat_ready)
+            self.assertFalse(mill.embeddings_ready)
 
 
 if __name__ == "__main__":

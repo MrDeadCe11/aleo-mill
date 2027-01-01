@@ -103,6 +103,8 @@ class Settings:
     ingest_batch_size: int = DEFAULT_INGEST_BATCH_SIZE
     retrieve_max_per_source: int = DEFAULT_RETRIEVE_MAX_PER_SOURCE  # 0 disables cap
     ingest_max_file_bytes: int = 0  # 0 = no cap; else fail oversized files explicitly
+    ingest_max_pages: int = 0  # 0 = no cap; else refuse extracts with more pages
+    ingest_max_extracted_bytes: int = 0  # 0 = no cap; else refuse larger extracts
     language_packs: tuple[str, ...] = ("en",)  # grain.packs language ids
     context_packs: tuple[str, ...] = ("base",)  # domain packs added via CONTEXT_PACKS
     readers: tuple[str, ...] = ()  # empty = all registered; else allow-list
@@ -615,6 +617,12 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
     _spec("INGEST_MAX_FILE_BYTES", "ingest_max_file_bytes", "ingest",
           "Max file bytes (0 = no cap)", "int", "0", gui_section="ingest",
           validate_fn=lambda v: _validate_int(v, minimum=0)),
+    _spec("INGEST_MAX_PAGES", "ingest_max_pages", "ingest",
+          "Max extracted pages (0 = no cap)", "int", "0", gui_section="ingest",
+          validate_fn=lambda v: _validate_int(v, minimum=0)),
+    _spec("INGEST_MAX_EXTRACTED_BYTES", "ingest_max_extracted_bytes", "ingest",
+          "Max extracted text bytes (0 = no cap)", "int", "0", gui_section="ingest",
+          validate_fn=lambda v: _validate_int(v, minimum=0)),
     _spec("READER_TIMEOUT_S", "reader_timeout_s", "ingest",
           "Reader timeout (seconds, 0 = off)", "int", "0", gui_section="ingest",
           validate_fn=lambda v: _validate_int(v, minimum=0)),
@@ -652,6 +660,8 @@ SPEC_BY_ATTR: dict[str, ConfigSpec] = {spec.attr: spec for spec in CONFIG_SPECS}
 _LOAD_CLAMP_MIN = {
     "retrieve_max_per_source": 0,
     "ingest_max_file_bytes": 0,
+    "ingest_max_pages": 0,
+    "ingest_max_extracted_bytes": 0,
     "reader_timeout_s": 0,
     "expand_max_chars": 0,
     "lance_cleanup_grace_min": 0,

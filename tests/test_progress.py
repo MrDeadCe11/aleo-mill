@@ -102,3 +102,19 @@ class ProgressTests(unittest.TestCase):
         self.assertTrue(events)
         self.assertEqual(events[-1].current, events[-1].total)
         self.assertEqual(events[-1].stage, "Compare")
+
+    def test_gui_progress_gate_keeps_latest_event_per_stage(self) -> None:
+        from app.gui import ProgressGate
+
+        scheduled: list[object] = []
+        applied: list[Progress] = []
+        gate = ProgressGate(scheduled.append, applied.append)
+        for index in range(40):
+            gate(Progress(index, 40, f"file-{index}", "Ingest"))
+            gate(Progress(1, 2, "warmup", "Warmup"))
+        self.assertEqual(len(scheduled), 1)
+        scheduled[0]()
+        self.assertEqual(len(applied), 2)
+        by_stage = {event.stage: event for event in applied}
+        self.assertEqual(by_stage["Ingest"].current, 39)
+        self.assertEqual(by_stage["Warmup"].message, "warmup")

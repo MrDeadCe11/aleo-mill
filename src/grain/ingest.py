@@ -72,6 +72,8 @@ from mill.stamp import index_stamp_for
 UPSERT_ERROR = "upsert:"
 SIDECAR_ERROR = "sidecar:"
 SIZE_CAP_ERROR = "file too large:"
+PAGE_CAP_ERROR = "too many pages:"
+EXTRACT_CAP_ERROR = "extracted text too large:"
 
 
 class RebuildAbortedError(RuntimeError):
@@ -81,6 +83,43 @@ class RebuildAbortedError(RuntimeError):
 def is_transient_error(error: str) -> bool:
     """True for runtime or storage failures unrelated to document content."""
     return str(error or "").startswith((UPSERT_ERROR, SIDECAR_ERROR))
+
+
+def is_kept_revision_error(error: str) -> bool:
+    """True when a failed update kept the previous revision and should be retried."""
+    text = str(error or "")
+    return is_transient_error(text) or text.startswith((PAGE_CAP_ERROR, EXTRACT_CAP_ERROR))
+
+
+def _cap_observed(error: str, prefix: str) -> int | None:
+    rest = str(error or "")[len(prefix) :].strip()
+    digits: list[str] = []
+    for char in rest:
+        if char.isdigit():
+            digits.append(char)
+        elif digits:
+            break
+    if not digits:
+        return None
+    return int("".join(digits))
+
+
+def failed_extract_cap_retry(
+    error: str, *, max_pages: int, max_extracted_bytes: int
+) -> bool:
+    """True when a failed extract-cap row should be read again under the current caps."""
+    text = str(error or "")
+    if text.startswith(PAGE_CAP_ERROR):
+        observed = _cap_observed(text, PAGE_CAP_ERROR)
+        return max_pages <= 0 or observed is None or observed <= max_pages
+    if text.startswith(EXTRACT_CAP_ERROR):
+        observed = _cap_observed(text, EXTRACT_CAP_ERROR)
+        return (
+            max_extracted_bytes <= 0
+            or observed is None
+            or observed <= max_extracted_bytes
+        )
+    return False
 
 
 def _activate_packs(settings) -> None:
@@ -210,7 +249,7 @@ def corpus_coverage(
         path = Path(entry.source).resolve()
         known.add(path)
         if entry.status in {MANIFEST_STATUS_OK, MANIFEST_STATUS_DUPLICATE} and (
-            is_transient_error(entry.error)
+            is_kept_revision_error(entry.error)
         ):
             stale[path] = str(entry.error)
         if entry.status == MANIFEST_STATUS_OK:
@@ -1003,7 +1042,7 @@ class Ingestor:
                 and row.status == MANIFEST_STATUS_OK
                 and row.stamp == entry.stamp
             ),
-            key=lambda row: (is_transient_error(row.error), row.source),
+            key=lambda row: (is_kept_revision_error(row.error), row.source),
         )
         canonical = next(
             (row.source for row in others if is_live(row.source, entry.sha256)), ""
@@ -1024,6 +1063,101 @@ class Ingestor:
         for row in rows:
             if row.status == MANIFEST_STATUS_DUPLICATE and row.duplicate_of == entry.source:
                 self.store.upsert_manifest(replace(row, duplicate_of=canonical))
+
+    def _batch_reader_id(self, path: Path, review) -> str:
+        """Reader bucket used to keep one isolated worker warm across a batch."""
+        from grain.readers.review import file_review_for
+
+        suffix = path.suffix.lower()
+        if suffix != ".pdf" or self.reader is not read_document:
+            return suffix or "custom"
+        entry = file_review_for(
+            review, normalize_source(path), raw_docs_dir=self.settings.raw_docs_dir
+        )
+        if entry is not None and entry.prefer:
+            return entry.prefer
+        enabled = enabled_readers_for_path(
+            path,
+            readers_raw=",".join(self.settings.readers),
+            disable_raw=",".join(self.settings.readers_disable),
+            allow_external_calls=self.settings.allow_external_calls,
+        )
+        return enabled[0].id if enabled else "pdf"
+
+    def _pdf_page_limit_error(self, path: Path) -> str:
+        max_pages = int(self.settings.ingest_max_pages or 0)
+        if max_pages <= 0 or path.suffix.lower() != ".pdf":
+            return ""
+        from grain.readers.review import pdf_page_count
+
+        try:
+            count = pdf_page_count(path)
+        except Exception:
+            return ""
+        if count > max_pages:
+            return f"{PAGE_CAP_ERROR} {count} > {max_pages}"
+        return ""
+
+    def _extract_page_count(self, pages: list[dict], doc: MillDocument | None) -> int:
+        numbers = [int(page.get("page_number") or 0) for page in pages]
+        if doc is not None:
+            numbers.extend(int(item.locator) for item in doc.items)
+        positive = [number for number in numbers if number > 0]
+        return max(positive) if positive else len(pages)
+
+    def _extract_limit_error(
+        self, pages: list[dict], doc: MillDocument | None = None
+    ) -> str:
+        max_pages = int(self.settings.ingest_max_pages or 0)
+        max_bytes = int(self.settings.ingest_max_extracted_bytes or 0)
+        page_count = self._extract_page_count(pages, doc)
+        if max_pages > 0 and page_count > max_pages:
+            return f"{PAGE_CAP_ERROR} {page_count} > {max_pages}"
+        if max_bytes > 0:
+            nbytes = sum(
+                len(str(page.get("content") or "").encode("utf-8")) for page in pages
+            )
+            if nbytes > max_bytes:
+                return f"{EXTRACT_CAP_ERROR} {nbytes} bytes > {max_bytes}"
+        return ""
+
+    def _reject_extract(
+        self,
+        *,
+        rebuild: bool,
+        existing: FileManifest | None,
+        source: str,
+        sha256: str,
+        mtime: float,
+        size: int,
+        error: str,
+        label: str,
+        reader: str,
+        fallback_from: str,
+    ) -> None:
+        """Refuse an extract without dropping a previous valid revision."""
+        if rebuild:
+            raise RebuildAbortedError(
+                f"rebuild aborted, previous index kept: {label}: {error}"
+            )
+        if existing is not None and existing.status in {
+            MANIFEST_STATUS_OK,
+            MANIFEST_STATUS_DUPLICATE,
+        }:
+            print(f"skip {label}: {error} (kept previous revision)")
+            self._preserved_hashes.add(existing.sha256)
+            self.store.upsert_manifest(replace(existing, error=error))
+            return
+        self._mark_failed(
+            source=source,
+            sha256=sha256,
+            mtime=mtime,
+            size=size,
+            error=error,
+            label=label,
+            reader=reader,
+            fallback_from=fallback_from,
+        )
 
     def _mark_failed(
         self,
@@ -1260,7 +1394,13 @@ class Ingestor:
                 return 1
             return 0 if (stat.st_mtime, stat.st_size) == (entry.mtime, entry.size) else 1
 
-        files.sort(key=ingest_priority)
+        files.sort(
+            key=lambda path: (
+                ingest_priority(path),
+                self._batch_reader_id(path, review),
+                str(path),
+            )
+        )
         written = 0
         try:
             written = self._run_files(
@@ -1511,7 +1651,7 @@ class Ingestor:
                     and existing.duplicate_of == canonical
                 ):
                     if (
-                        is_transient_error(existing.error)
+                        is_kept_revision_error(existing.error)
                         or existing.review_tags != review_tags
                     ):
                         self.store.upsert_manifest(
@@ -1531,7 +1671,7 @@ class Ingestor:
                 continue
             if already_indexed:
                 if existing is not None and (
-                    is_transient_error(existing.error)
+                    is_kept_revision_error(existing.error)
                     or existing.review_tags != review_tags
                 ):
                     self.store.upsert_manifest(
@@ -1542,6 +1682,29 @@ class Ingestor:
             reader_id = ""
             fallback_from = ""
             doc: MillDocument | None = None
+            page_limit = self._pdf_page_limit_error(Path(source))
+            if page_limit:
+                self._reject_extract(
+                    rebuild=rebuild,
+                    existing=existing,
+                    source=source,
+                    sha256=sha256,
+                    mtime=mtime,
+                    size=size,
+                    error=page_limit,
+                    label=str(file),
+                    reader=reader_id,
+                    fallback_from=fallback_from,
+                )
+                if (
+                    not rebuild
+                    and existing is not None
+                    and existing.status == MANIFEST_STATUS_OK
+                    and existing.sha256
+                ):
+                    canonicals.setdefault(existing.sha256, source)
+                    preserved.append(source)
+                continue
             try:
                 if sidecar:
                     # Reuse cached flour for unchanged source text.
@@ -1629,6 +1792,30 @@ class Ingestor:
                     reader=reader_id,
                     fallback_from=fallback_from,
                 )
+                continue
+
+            limit_error = self._extract_limit_error(pages, doc)
+            if limit_error:
+                self._reject_extract(
+                    rebuild=rebuild,
+                    existing=existing,
+                    source=source,
+                    sha256=sha256,
+                    mtime=mtime,
+                    size=size,
+                    error=limit_error,
+                    label=str(file),
+                    reader=reader_id,
+                    fallback_from=fallback_from,
+                )
+                if (
+                    not rebuild
+                    and existing is not None
+                    and existing.status == MANIFEST_STATUS_OK
+                    and existing.sha256
+                ):
+                    canonicals.setdefault(existing.sha256, source)
+                    preserved.append(source)
                 continue
 
             pages = strip_running_headers_footers(pages)

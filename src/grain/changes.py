@@ -12,7 +12,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from grain.hygiene import is_hidden_or_lockfile, resolve_under_root
-from grain.ingest import SIZE_CAP_ERROR, file_fingerprint, is_transient_error
+from grain.ingest import (
+    SIZE_CAP_ERROR,
+    failed_extract_cap_retry,
+    file_fingerprint,
+    is_kept_revision_error,
+    is_transient_error,
+)
 from grain.readers import SUPPORTED_EXTENSIONS
 from grain.readers.review import file_review_for, load_review
 from grain.store.corpus import (
@@ -750,10 +756,25 @@ def batch_from_reconciliation(
         want_tags = ",".join(file_review.tags) if file_review is not None else ""
         status = str(entry.status or "")
         error = str(entry.error or "")
-        retry = is_transient_error(error) or (
-            status == MANIFEST_STATUS_FAILED
-            and error.startswith(SIZE_CAP_ERROR)
-            and (max_bytes <= 0 or size <= max_bytes)
+        retry = (
+            is_transient_error(error)
+            or (
+                status in {MANIFEST_STATUS_OK, MANIFEST_STATUS_DUPLICATE}
+                and is_kept_revision_error(error)
+            )
+            or (
+                status == MANIFEST_STATUS_FAILED
+                and error.startswith(SIZE_CAP_ERROR)
+                and (max_bytes <= 0 or size <= max_bytes)
+            )
+            or (
+                status == MANIFEST_STATUS_FAILED
+                and failed_extract_cap_retry(
+                    error,
+                    max_pages=int(settings.ingest_max_pages or 0),
+                    max_extracted_bytes=int(settings.ingest_max_extracted_bytes or 0),
+                )
+            )
         )
         unchanged = (
             not retry

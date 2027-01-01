@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+import unittest.mock
 from dataclasses import dataclass, replace
 from pathlib import Path
 from grain.compare import compare_readers, latest_diff_report, load_diff_rows
@@ -492,6 +493,119 @@ class ShortlistTests(unittest.TestCase):
             newer.write_text("{}\n", encoding="utf-8")
             newer.touch()
             self.assertEqual(latest_diff_report(root), newer)
+
+    def test_one_client_is_reused_and_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = _settings(root)
+            settings.raw_docs_dir.mkdir()
+            settings.lance_dir.mkdir()
+            source = normalize_source(settings.raw_docs_dir / "manual.pdf")
+            other = normalize_source(settings.raw_docs_dir / "other.pdf")
+            rows = _flagged_rows(source) + _flagged_rows(other)[1:]
+            seen: list[object] = []
+
+            class _Client:
+                def __init__(self) -> None:
+                    self.closed = False
+
+                def close(self) -> None:
+                    self.closed = True
+
+            client = _Client()
+
+            def complete(settings, system, user, **kwargs):
+                seen.append(kwargs.get("client"))
+                return CompletionResult(
+                    content=json.dumps(
+                        {
+                            "reader_id": "marker",
+                            "confidence": 0.9,
+                            "reason_codes": ["ocr_garbage"],
+                            "notes": "ok",
+                        }
+                    ),
+                    reasoning="",
+                    finish_reason="stop",
+                )
+
+            shortlist_readers(
+                settings,
+                rows,
+                client=client,
+                complete_fn=complete,
+                probe_fn=lambda settings: _Probe(ok=True, settings=settings),
+            )
+            self.assertGreaterEqual(len(seen), 2)
+            self.assertTrue(all(item is client for item in seen))
+            self.assertFalse(client.closed)
+
+            owned = _Client()
+            with unittest.mock.patch(
+                "grain.readers.shortlist.OpenAI", return_value=owned
+            ), unittest.mock.patch(
+                "grain.readers.shortlist.complete_result", side_effect=complete
+            ):
+                shortlist_readers(
+                    settings,
+                    rows,
+                    probe_fn=lambda settings: _Probe(ok=True, settings=settings),
+                )
+            self.assertTrue(owned.closed)
+
+    def test_owned_client_closes_when_save_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = _settings(root)
+            settings.raw_docs_dir.mkdir()
+            settings.lance_dir.mkdir()
+            rows = _flagged_rows(str(settings.raw_docs_dir / "scan.pdf"))
+
+            class _Client:
+                closed = False
+
+                def close(self) -> None:
+                    self.closed = True
+
+            owned = _Client()
+
+            def complete(settings, system, user, **kwargs):
+                return CompletionResult(
+                    content="{}",
+                    reasoning="",
+                    finish_reason="stop",
+                )
+
+            with unittest.mock.patch(
+                "grain.readers.shortlist.OpenAI", return_value=owned
+            ), unittest.mock.patch(
+                "grain.readers.shortlist.complete_result", side_effect=complete
+            ), unittest.mock.patch(
+                "grain.readers.shortlist.save_suggestions",
+                side_effect=RuntimeError("disk full"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    shortlist_readers(
+                        settings,
+                        rows,
+                        probe_fn=lambda settings: _Probe(ok=True, settings=settings),
+                    )
+            self.assertTrue(owned.closed)
+
+    def test_empty_flagged_skips_owned_client(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir()
+            settings.lance_dir.mkdir()
+            with unittest.mock.patch("grain.readers.shortlist.OpenAI") as openai_fn:
+                result = shortlist_readers(
+                    settings,
+                    [],
+                    probe_fn=lambda settings: _Probe(ok=True, settings=settings),
+                )
+            openai_fn.assert_not_called()
+            self.assertEqual(result.suggested, 0)
+            self.assertEqual(result.pending_llm, 0)
 
 
 if __name__ == "__main__":

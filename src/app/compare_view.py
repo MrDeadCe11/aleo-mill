@@ -54,6 +54,54 @@ except ImportError:  # pragma: no cover
     _HAS_PIL = False
 
 _ZOOM_STEPS = (75, 100, 130, 165, 200, 250)
+# Letter at 140 dpi is about 1.8e6 pixels. Larger pages scale down to this budget.
+PREVIEW_MAX_PIXELS = 4_000_000
+
+
+def preview_fit_size(
+    img_w: int,
+    img_h: int,
+    canvas_w: int,
+    *,
+    max_pixels: int = PREVIEW_MAX_PIXELS,
+) -> tuple[int, int]:
+    """Scale a preview to the canvas width without exceeding `max_pixels`."""
+    new_w = max(100, int(img_w * (canvas_w / img_w))) if img_w > 0 else img_w
+    new_h = max(100, int(img_h * (canvas_w / img_w))) if img_w > 0 else img_h
+    pixels = new_w * new_h
+    if max_pixels > 0 and pixels > max_pixels:
+        shrink = (max_pixels / pixels) ** 0.5
+        new_w = max(1, int(new_w * shrink))
+        new_h = max(1, int(new_h * shrink))
+    return new_w, new_h
+
+
+def preview_render_dpi(
+    path: Path,
+    page: int,
+    requested_dpi: int,
+    *,
+    max_pixels: int = PREVIEW_MAX_PIXELS,
+) -> int:
+    """Choose a DPI that keeps the rendered page within `max_pixels`."""
+    dpi = max(1, int(requested_dpi))
+    if max_pixels <= 0:
+        return dpi
+    try:
+        import pymupdf  # type: ignore
+
+        with pymupdf.open(str(path)) as doc:
+            if len(doc) == 0:
+                return dpi
+            idx = max(0, min(len(doc) - 1, int(page) - 1))
+            rect = doc[idx].rect
+            pixels = (float(rect.width) * dpi / 72.0) * (float(rect.height) * dpi / 72.0)
+    except Exception:
+        return dpi
+    if pixels <= max_pixels or pixels <= 0:
+        return dpi
+    scale = (max_pixels / pixels) ** 0.5
+    return max(1, int(dpi * scale))
 
 
 def _display_source(source: str, raw_docs_dir: Path | None) -> str:
@@ -845,7 +893,9 @@ class CompareReviewPane:
             )
             return
 
-        dpi = 140 if self._pdf_fit_width else self._pdf_dpi
+        dpi = preview_render_dpi(
+            preview, page, 140 if self._pdf_fit_width else self._pdf_dpi
+        )
         cache_key = (str(preview), page, dpi)
         cached = self._png_cache.get(cache_key)
         if cached is None:
@@ -871,9 +921,7 @@ class CompareReviewPane:
         if self._pdf_fit_width:
             canvas_w = max(240, self._pdf_canvas.winfo_width() - 12)
             if img_w > 0 and canvas_w > 40:
-                scale = canvas_w / img_w
-                new_w = max(100, int(img_w * scale))
-                new_h = max(100, int(img_h * scale))
+                new_w, new_h = preview_fit_size(img_w, img_h, canvas_w)
                 img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
                 img_w, img_h = new_w, new_h
 

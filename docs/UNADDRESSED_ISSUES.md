@@ -18,3 +18,8 @@ Known issues deferred during the private data hardening plan. Review them once t
 
 - [ ] **Discovery keeps every candidate's counts in memory.** `discover_needles` in `src/grain/needles/review.py` streams spans, but its tallies grow with the number of distinct candidates and the documents each appears in.
 - [ ] **Some compare consumers still load whole reports.** `compare_readers` in `src/grain/compare.py` loads all rows for the LLM shortlist, which rescans them for every flag. `load_diff_rows` callers, including `status` and the GUI, also load the full report.
+
+## 5B — Resource limits and release
+
+- [ ] **Extract caps apply only when a file is read.** Lowering `INGEST_MAX_PAGES` or `INGEST_MAX_EXTRACTED_BYTES` does not restamp the index or re-read an unchanged file.
+- [ ] **Compare does not reorder files reader-first.** Persistent workers still reuse a reader across compare calls, but `src/grain/compare.py` is outside the 5B file list, so compare keeps its existing file order.

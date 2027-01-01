@@ -47,7 +47,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `grain/spans.py` | Content-addressed `span_id`, `SpanRef` builders |
 | `grain/expand.py` | Query-time `resolve(..., expand=True)` section context, heading-bounded. Reads neighbors outward from the hit in `(page, ordinal, id)` order, in small batches, until the section or char budget ends |
 | `grain/bbox.py` | On-demand `resolve()` page-local boxes from the active structure sidecar |
-| `grain/ingest.py` | Digester: walk corpus → **reader interface** → structure-aware chunk (window fallback) → manifest → batched embed → Layer-1 needles |
+| `grain/ingest.py` | Digester: walk corpus → **reader interface** → extract caps (`INGEST_MAX_PAGES`, `INGEST_MAX_EXTRACTED_BYTES`) → structure-aware chunk (window fallback) → manifest → batched embed → Layer-1 needles |
 | `grain/changes.py` | `ChangeBatch` validation, reconciliation diffs, and `ingest_changes` incremental apply; empty batches do not scan |
 | `grain/embeddings.py` | Local SentenceTransformer embedder, loaded by path from the verified model store |
 | `grain/store/` | `SpanStore` protocol + `CorpusStore` (Lance `spans` generation, SQLite documents/needles/meta) |
@@ -58,7 +58,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `mill/config.py` | Offline, non-exporting `.env` loader, `CONFIG_SPECS` registry, `save_env_values`, LLM endpoint policy and HTTP clients, optional `probe_chat` |
 | `mill/models/` | Pinned model components (`pins.json`), verified store, install, export/import. Stdlib only |
 | `mill/stamp.py` | `index_stamp_for` (re-embed gate) vs `stamp_for` (Run exhaust) |
-| `mill/runtime.py` | Long-lived `Mill` caching embeddings, reranker, store, needle policy |
+| `mill/runtime.py` | Long-lived `Mill` caching embeddings, reranker, store, needle policy. `Mill.close` releases those handles and persistent reader workers |
 | `mill/evidence.py` | Per-query `EvidenceStore`, filtering |
 | `mill/pipeline.py` | `run_query()` → `QueryResult` + stamped `Run` |
 | `mill/runs.py` | Append-only runs in `corpora/<id>/audit.db`; verified daily archives under `runs/archive/`, export and clearing |
@@ -70,7 +70,7 @@ Same pattern across packs, needles, and readers: **protocol + `register_*` + con
 
 | Seam | Today | Planned direction |
 |---|---|---|
-| Document reader | Builtin + optional PDF modules; sequential compare writes bakeoff shadows under `corpora/<id>/compare_cache/`; ingest writes the active parse to content-addressed `corpora/<id>/parse_cache/`; review decisions (YAML import/export) and advisory `--llm` suggestions live in `state.db` | Human curation remains the index authority; tighter reader config stamps and cache invalidation |
+| Document reader | Builtin + optional PDF modules; isolated readers reuse one allowlisted worker until timeout, crash, reader error, or a 2 GiB RSS cap. Sequential compare writes bakeoff shadows under `corpora/<id>/compare_cache/`; ingest writes the active parse to content-addressed `corpora/<id>/parse_cache/`; review decisions (YAML import/export) and advisory `--llm` suggestions live in `state.db`. Compare preview scales a page down when it would exceed 4,000,000 pixels | Human curation remains the index authority; tighter reader config stamps and cache invalidation |
 | OCR / HTR | Tesseract print in `grain/readers/builtin/` | Multi-hypothesis `alts`, boxes, quality, English form handwriting |
 | Normalizer / hygiene | `grain/hygiene.py` + `grain/packs/` | Script normalizers (polytonic Greek, …) via `register_language` / `register_context` |
 | Embeddings | `LocalEmbeddings` | Embedder interface; in index stamp |
