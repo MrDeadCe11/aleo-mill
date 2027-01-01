@@ -9,14 +9,19 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
+import shutil
+import tempfile
 import time
-from collections.abc import Callable, Sequence
+from array import array
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from weakref import finalize
 
 from grain.ingest import corpus_files, file_fingerprint
 from grain.readers import (
@@ -29,7 +34,12 @@ from grain.readers import (
     require_reader_models,
 )
 from grain.readers.codec import document_from_dict
-from grain.readers.timed import ReaderTimeout, read_with_timeout, runs_in_worker
+from grain.readers.timed import (
+    ReaderTimeout,
+    read_with_timeout,
+    runs_in_worker,
+    scratch_directory,
+)
 from grain.spans import normalize_source
 from grain.store.corpus import (
     bound_corpus_id,
@@ -107,6 +117,84 @@ class ReaderRun:
     sidecar: str = ""
 
 
+def _encode_row(row: dict[str, Any]) -> bytes:
+    return (json.dumps(row, ensure_ascii=False, default=str) + "\n").encode("utf-8")
+
+
+class ReportRows(Sequence[dict[str, Any]]):
+    """Read-only report rows: a header in memory and the body on disk.
+
+    The body lives in an unlinked scratch file owned by this object, so rows
+    stay readable after the report itself is replaced or removed.
+    """
+
+    def __init__(self, header: dict[str, Any] | None = None) -> None:
+        self.header = header
+        self._offsets = array("Q", [0])
+        with scratch_directory("mill-compare-") as work:
+            self._body = tempfile.TemporaryFile(dir=work)
+        finalize(self, self._body.close)
+
+    def _append(self, row: dict[str, Any]) -> None:
+        line = _encode_row(row)
+        self._body.write(line)
+        self._offsets.append(self._offsets[-1] + len(line))
+
+    def _extend(self, rows: Iterable[dict[str, Any]]) -> None:
+        for row in rows:
+            self._append(row)
+
+    def _seal(self) -> None:
+        self._body.flush()
+
+    def _copy_body(self, out) -> None:
+        self._body.seek(0)
+        shutil.copyfileobj(self._body, out)
+
+    def _read(self, start: int, stop: int) -> bytes:
+        fd = self._body.fileno()
+        chunks = []
+        while start < stop:
+            piece = os.pread(fd, stop - start, start)
+            if not piece:
+                raise OSError("compare report body ended early")
+            chunks.append(piece)
+            start += len(piece)
+        return b"".join(chunks)
+
+    def close(self) -> None:
+        self._body.close()
+
+    def __len__(self) -> int:
+        return len(self._offsets) - (0 if self.header is not None else 1)
+
+    def __getitem__(self, index):
+        size = len(self)
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(size))]
+        if index < 0:
+            index += size
+        if not 0 <= index < size:
+            raise IndexError("report row index out of range")
+        if self.header is not None:
+            if index == 0:
+                return self.header
+            index -= 1
+        return json.loads(self._read(self._offsets[index], self._offsets[index + 1]))
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        if self.header is not None:
+            yield self.header
+        count = len(self._offsets) - 1
+        start = 0
+        while start < count:
+            stop = min(start + 64, count)
+            chunk = self._read(self._offsets[start], self._offsets[stop])
+            for line in chunk.split(b"\n")[:-1]:
+                yield json.loads(line)
+            start = stop
+
+
 @dataclass
 class CompareResult:
     report_path: Path
@@ -114,7 +202,7 @@ class CompareResult:
     files: int = 0
     flagged_files: int = 0
     flagged_pages: int = 0
-    rows: list[dict[str, Any]] = field(default_factory=list)
+    rows: Sequence[dict[str, Any]] = ()
 
 
 def structure_root(settings: Settings) -> Path:
@@ -272,19 +360,24 @@ def prune_old_diff_reports(directory: Path, keep: Path) -> int:
     return removed
 
 
-def load_diff_rows(path: Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
+def _check_report_version(header: dict[str, Any] | None) -> None:
+    if header is not None and header.get("kind") == "report":
+        if header.get("schema_version") != REPORT_SCHEMA_VERSION:
+            raise ParseCacheError("unsupported report schema version")
+
+
+def _iter_diff_rows(path: Path) -> Iterator[dict[str, Any]]:
     # JSONL records end at \n. str.splitlines() also breaks on U+0085 NEL,
     # which PDF extracts can leave inside sample strings.
     with path.open(encoding="utf-8") as fh:
         for line in fh:
-            if not line.strip():
-                continue
-            rows.append(json.loads(line))
-    if rows and rows[0].get("kind") == "report":
-        version = rows[0].get("schema_version")
-        if version != REPORT_SCHEMA_VERSION:
-            raise ParseCacheError("unsupported report schema version")
+            if line.strip():
+                yield json.loads(line)
+
+
+def load_diff_rows(path: Path) -> list[dict[str, Any]]:
+    rows = list(_iter_diff_rows(path))
+    _check_report_version(rows[0] if rows else None)
     return rows
 
 
@@ -681,15 +774,15 @@ def _write_shadow_sidecar(
 
 
 def _report_covers(
-    rows: Sequence[dict[str, Any]],
+    header: dict[str, Any] | None,
+    reported: set[str],
     pdfs: Sequence[Path],
     *,
     readers_raw: str,
     disable_raw: str,
 ) -> bool:
-    if not rows or rows[0].get("kind") != "report":
+    if header is None or header.get("kind") != "report":
         return False
-    header = rows[0]
     if str(header.get("readers_raw") or "") != readers_raw:
         return False
     if str(header.get("readers_disable") or "") != disable_raw:
@@ -697,11 +790,6 @@ def _report_covers(
     if int(header.get("files") or 0) != len(pdfs):
         return False
     wanted = {normalize_source(path) for path in pdfs}
-    reported = {
-        str(row.get("source") or "")
-        for row in rows
-        if row.get("kind") == "metrics"
-    }
     return wanted == reported
 
 
@@ -723,26 +811,48 @@ def _serve_existing_report(
     )
     if candidate is None or not candidate.is_file():
         return None
-    rows = load_diff_rows(candidate)
-    if not _report_covers(
-        rows, pdfs, readers_raw=readers_raw, disable_raw=disable_raw
-    ):
+    with candidate.open(encoding="utf-8") as fh:
+        first = next((line for line in fh if line.strip()), "")
+    if not first:
         return None
-    header = rows[0]
+    header = json.loads(first)
+    _check_report_version(header if isinstance(header, dict) else None)
+    if not isinstance(header, dict) or header.get("kind") != "report":
+        return None
     if (
-        header.get("allow_external_calls") != allow_external_calls
+        str(header.get("readers_raw") or "") != readers_raw
+        or str(header.get("readers_disable") or "") != disable_raw
+        or int(header.get("files") or 0) != len(pdfs)
+        or header.get("allow_external_calls") != allow_external_calls
         or header.get("skipped_readers") != skipped
+        or (llm and not header.get("llm_shortlist"))
     ):
         return None
-    if llm and not header.get("llm_shortlist"):
-        return None
+    rows = ReportRows(header)
+    reported: set[str] = set()
+    try:
+        seen_header = False
+        for row in _iter_diff_rows(candidate):
+            if not seen_header:
+                seen_header = True
+                continue
+            rows._append(row)
+            if row.get("kind") == "metrics":
+                reported.add(str(row.get("source") or ""))
+        rows._seal()
+        if {normalize_source(path) for path in pdfs} != reported:
+            rows.close()
+            return None
+    except BaseException:
+        rows.close()
+        raise
     return CompareResult(
         report_path=candidate,
         structure_dir=Path("."),
         files=len(pdfs),
         flagged_files=int(header.get("flagged_files") or 0),
         flagged_pages=int(header.get("flagged_pages") or 0),
-        rows=list(rows),
+        rows=rows,
     )
 
 
@@ -1055,7 +1165,7 @@ def _compare_readers(
         "llm_model": "",
     }
 
-    rows: list[dict[str, Any]] = [header]
+    rows = ReportRows(header)
     flagged_files = 0
     flagged_pages = 0
     agreed_files = 0
@@ -1063,142 +1173,144 @@ def _compare_readers(
     step = 0
     total_steps = max(len(pdfs) * max(len(enabled), 1), 1)
 
-    with ExitStack() as cleanup:
-        for index, path in enumerate(pdfs, 1):
-            source = normalize_source(path)
-            runs: list[ReaderRun] = []
-            if from_sidecars:
-                reader_ids = [reader.id for reader in enabled]
-                if not reader_ids:
-                    # Fall back to any PDF reader that already wrote a sidecar.
-                    reader_ids = [
-                        reader.id
-                        for reader in list_readers()
-                        if ".pdf" in reader.extensions
-                        and sidecar_path(settings, reader.id, source).is_file()
-                    ]
-                for reader_id in reader_ids:
-                    step += 1
-                    notify(
-                        on_status,
-                        on_progress,
-                        current=step,
-                        total=total_steps,
-                        message=f"Reflag {index} of {len(pdfs)}: {path.name} [{reader_id}]",
-                        stage="Compare",
-                    )
-                    run = _load_sidecar_run(settings, reader_id, source)
-                    runs.append(run)
-                    rows.append(_metrics_row(source, run))
-            else:
-                sha256, mtime, size = fingerprints[source]
-                for reader in enabled:
-                    step += 1
-                    if not force and sidecar_is_current(
-                        settings, reader.id, source, path, sha256=sha256
-                    ):
+    with ExitStack() as spool:
+        spool.callback(rows.close)
+        with ExitStack() as cleanup:
+            for index, path in enumerate(pdfs, 1):
+                source = normalize_source(path)
+                runs: list[ReaderRun] = []
+                if from_sidecars:
+                    reader_ids = [reader.id for reader in enabled]
+                    if not reader_ids:
+                        # Fall back to any PDF reader that already wrote a sidecar.
+                        reader_ids = [
+                            reader.id
+                            for reader in list_readers()
+                            if ".pdf" in reader.extensions
+                            and sidecar_path(settings, reader.id, source).is_file()
+                        ]
+                    for reader_id in reader_ids:
+                        step += 1
                         notify(
                             on_status,
                             on_progress,
                             current=step,
                             total=total_steps,
-                            message=f"Reuse {index} of {len(pdfs)}: {path.name} [{reader.id}]",
+                            message=f"Reflag {index} of {len(pdfs)}: {path.name} [{reader_id}]",
                             stage="Compare",
                         )
-                        run = _load_sidecar_run(settings, reader.id, source)
+                        run = _load_sidecar_run(settings, reader_id, source)
                         runs.append(run)
-                        rows.append(_metrics_row(source, run))
-                        continue
-                    if not runs_in_worker(reader, timeout_s) and active_reader is not reader:
-                        cleanup.close()
-                        cleanup.callback(_unload, reader)
-                        active_reader = reader
-                    notify(
-                        on_status,
-                        on_progress,
-                        current=step,
-                        total=total_steps,
-                        message=f"Compare {index} of {len(pdfs)}: {path.name} [{reader.id}]",
-                        stage="Compare",
-                    )
-                    started = time.perf_counter()
-                    run = ReaderRun(reader_id=reader.id, state="active")
-                    try:
-                        doc = read_with_timeout(
-                            reader,
-                            path,
-                            timeout_s,
-                            allow_external_calls=settings.allow_external_calls,
+                        rows._append(_metrics_row(source, run))
+                else:
+                    sha256, mtime, size = fingerprints[source]
+                    for reader in enabled:
+                        step += 1
+                        if not force and sidecar_is_current(
+                            settings, reader.id, source, path, sha256=sha256
+                        ):
+                            notify(
+                                on_status,
+                                on_progress,
+                                current=step,
+                                total=total_steps,
+                                message=f"Reuse {index} of {len(pdfs)}: {path.name} [{reader.id}]",
+                                stage="Compare",
+                            )
+                            run = _load_sidecar_run(settings, reader.id, source)
+                            runs.append(run)
+                            rows._append(_metrics_row(source, run))
+                            continue
+                        if not runs_in_worker(reader, timeout_s) and active_reader is not reader:
+                            cleanup.close()
+                            cleanup.callback(_unload, reader)
+                            active_reader = reader
+                        notify(
+                            on_status,
+                            on_progress,
+                            current=step,
+                            total=total_steps,
+                            message=f"Compare {index} of {len(pdfs)}: {path.name} [{reader.id}]",
+                            stage="Compare",
                         )
-                        run.doc = doc
-                        dest = sidecar_path(settings, reader.id, source)
-                        _write_shadow_sidecar(
-                            dest,
-                            doc,
-                            sha256=sha256,
-                            mtime=mtime,
-                            size=size,
-                            settings=settings,
-                        )
-                        run.sidecar = str(dest)
-                    except ReaderTimeout as exc:
-                        run.error = f"timeout: {exc}"
-                        run.state = "timeout"
-                    except Exception as exc:
-                        run.error = str(exc)
-                        run.state = "error"
-                    run.wall_s = time.perf_counter() - started
-                    runs.append(run)
-                    rows.append(_metrics_row(source, run))
+                        started = time.perf_counter()
+                        run = ReaderRun(reader_id=reader.id, state="active")
+                        try:
+                            doc = read_with_timeout(
+                                reader,
+                                path,
+                                timeout_s,
+                                allow_external_calls=settings.allow_external_calls,
+                            )
+                            run.doc = doc
+                            dest = sidecar_path(settings, reader.id, source)
+                            _write_shadow_sidecar(
+                                dest,
+                                doc,
+                                sha256=sha256,
+                                mtime=mtime,
+                                size=size,
+                                settings=settings,
+                            )
+                            run.sidecar = str(dest)
+                        except ReaderTimeout as exc:
+                            run.error = f"timeout: {exc}"
+                            run.state = "timeout"
+                        except Exception as exc:
+                            run.error = str(exc)
+                            run.state = "error"
+                        run.wall_s = time.perf_counter() - started
+                        runs.append(run)
+                        rows._append(_metrics_row(source, run))
 
-            file_rows, file_n, page_n = _flag_runs(source, runs, settings=settings)
-            rows.extend(file_rows)
-            flagged_files += file_n
-            flagged_pages += page_n
-            if file_n == 0:
-                agreed_files += 1
+                file_rows, file_n, page_n = _flag_runs(source, runs, settings=settings)
+                rows._extend(file_rows)
+                flagged_files += file_n
+                flagged_pages += page_n
+                if file_n == 0:
+                    agreed_files += 1
 
-    header["agreed_files"] = agreed_files
-    header["flagged_files"] = flagged_files
-    header["flagged_pages"] = flagged_pages
+        cleanup.close()
+        header["agreed_files"] = agreed_files
+        header["flagged_files"] = flagged_files
+        header["flagged_pages"] = flagged_pages
+        rows._seal()
+        with out.open("wb") as fh:
+            fh.write(_encode_row(header))
+            rows._copy_body(fh)
+        chmod_owner_only(out)
 
-    with out.open("w", encoding="utf-8") as fh:
-        for row in rows:
-            fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
-    chmod_owner_only(out)
+        if llm:
+            from grain.readers.shortlist import shortlist_readers, stamp_compare_report
 
-    if llm:
-        from grain.readers.shortlist import shortlist_readers, stamp_compare_report
+            shortlist = shortlist_readers(
+                settings,
+                list(rows),  # The shortlist rescans rows for every flag.
+                report_path=out,
+                client=llm_client,
+                complete_fn=llm_complete,
+                probe_fn=llm_probe,
+                on_status=on_status,
+                on_progress=on_progress,
+            )
+            stamp_compare_report(out, shortlist)
+            header["llm_shortlist"] = True
+            header["llm_model"] = shortlist.llm_model
+            header["llm_ok"] = shortlist.llm_ok
+            header["llm_error"] = shortlist.error
+            header["llm_suggested"] = shortlist.suggested
+            header["llm_pending"] = shortlist.pending_llm
+            header["llm_failed"] = shortlist.failed
 
-        shortlist = shortlist_readers(
-            settings,
-            rows,
+        if report_path is None:
+            prune_old_diff_reports(out.parent, out)
+
+        spool.pop_all()
+        return CompareResult(
             report_path=out,
-            client=llm_client,
-            complete_fn=llm_complete,
-            probe_fn=llm_probe,
-            on_status=on_status,
-            on_progress=on_progress,
+            structure_dir=structure_root(settings),
+            files=len(pdfs),
+            flagged_files=flagged_files,
+            flagged_pages=flagged_pages,
+            rows=rows,
         )
-        stamp_compare_report(out, shortlist)
-        header["llm_shortlist"] = True
-        header["llm_model"] = shortlist.llm_model
-        header["llm_ok"] = shortlist.llm_ok
-        header["llm_error"] = shortlist.error
-        header["llm_suggested"] = shortlist.suggested
-        header["llm_pending"] = shortlist.pending_llm
-        header["llm_failed"] = shortlist.failed
-        if rows:
-            rows[0] = header
-
-    if report_path is None:
-        prune_old_diff_reports(out.parent, out)
-
-    return CompareResult(
-        report_path=out,
-        structure_dir=structure_root(settings),
-        files=len(pdfs),
-        flagged_files=flagged_files,
-        flagged_pages=flagged_pages,
-        rows=rows,
-    )

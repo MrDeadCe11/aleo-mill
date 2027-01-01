@@ -28,6 +28,17 @@ class SpanStore(Protocol):
 
     def spans_for_source(self, source: str) -> list[dict[str, Any]]: ...
 
+    def span_at(self, source: str, span_id: str) -> dict[str, Any] | None: ...
+
+    def span_neighbors(
+        self,
+        source: str,
+        locus: tuple[int, int, str],
+        *,
+        before: bool,
+        limit: int,
+    ) -> list[dict[str, Any]]: ...
+
     def list_sources(self) -> set[Path]: ...
 
     def get_manifest(self, source: str) -> FileManifest | None: ...

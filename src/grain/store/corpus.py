@@ -54,11 +54,14 @@ from grain.store.spans import (
     lance_existing_ids,
     lance_fts_rows,
     lance_ids_where,
+    lance_neighbor_rows,
     lance_rows_for_ids,
     lance_rows_where,
+    lance_scan,
     lance_select_columns,
     lance_source_keys,
     lance_vector_rows,
+    span_locus,
     span_schema,
     table_has_fts,
 )
@@ -1695,43 +1698,100 @@ class CorpusStore:
             self._span_writes = 0
             self._table = None
 
+    def span_at(self, source: str, span_id: str) -> dict[str, Any] | None:
+        """One span of `source`, or None when that source does not hold it."""
+        self._revalidate()
+        if not source or not span_id:
+            return None
+        key = self._key_for(source)
+        cid = str(span_id)
+        if self._rebuild_rows or self._span_deletes:
+            return next((hit for hit in self.spans_for_source(source) if hit["id"] == cid), None)
+        tbl = self._open_table()
+        if tbl is None:
+            return None
+        row = lance_rows_for_ids(tbl, [cid], self._span_select(tbl)).get(cid)
+        if row is None or str(row.get("source_key") or "") != key:
+            return None
+        return _row_to_hit(row, self._host_path(key))
+
+    def span_neighbors(
+        self,
+        source: str,
+        locus: tuple[int, int, str],
+        *,
+        before: bool,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """At most `limit` spans of `source` beside `(page, ordinal, id)`, nearest first."""
+        self._revalidate()
+        if not source or limit <= 0:
+            return []
+        key = self._key_for(source)
+        if self._rebuild_rows or self._span_deletes:
+            hits = self.spans_for_source(source)
+            if before:
+                hits.reverse()
+            side = []
+            for hit in hits:
+                meta = hit["metadata"]
+                at = span_locus({"page": meta["page"], "ordinal": meta["ordinal"], "id": hit["id"]})
+                if (at < locus) if before else (at > locus):
+                    side.append(hit)
+                    if len(side) == limit:
+                        break
+            return side
+        tbl = self._open_table()
+        if tbl is None:
+            return []
+        return self._hits(
+            lance_neighbor_rows(
+                tbl, key, locus, before=before, limit=limit, select=self._span_select(tbl)
+            )
+        )
+
     def iter_spans(self) -> Iterable[dict[str, Any]]:
+        """Stream spans in bounded batches from one snapshot."""
         with self._lock:
             self._revalidate()
-            rows: list[dict[str, Any]] = []
             buffered = self._buffered_ids()
-            for row in self._rebuild_rows:
-                if str(row.get("id") or "") in self._span_deletes:
-                    continue
-                item = dict(row)
-                key = str(item.get("source_key") or "")
-                item["source"] = self._host_path(key) if key else ""
-                rows.append(item)
+            deleted = set(self._span_deletes)
+            roots = dict(self._roots)
+            pending = [
+                dict(row)
+                for row in self._rebuild_rows
+                if str(row.get("id") or "") not in deleted
+            ]
+            batches = None
             tbl = self._open_table()
             if tbl is not None and tbl.count_rows() > 0:
-                cols = [
-                    c
-                    for c in (
-                        "id",
-                        "text",
-                        "source_key",
-                        "page",
-                        "ordinal",
-                        "role",
-                        "headings",
-                    )
-                    if c in set(tbl.schema.names)
-                ]
+                cols = self._span_select(tbl)
                 if "id" in cols and "text" in cols:
-                    for batch in tbl.search().select(cols).to_batches():
-                        for row in batch.to_pylist():
-                            cid = str(row.get("id") or "")
-                            if cid in buffered or cid in self._span_deletes:
-                                continue
-                            key = str(row.get("source_key") or "")
-                            row["source"] = self._host_path(key) if key else ""
-                            rows.append(row)
-        yield from rows
+                    batches = lance_scan(tbl, cols)
+
+        def located(row: dict[str, Any]) -> dict[str, Any]:
+            key = str(row.get("source_key") or "")
+            row["source"] = str(source_key_to_path(key, roots)) if key else ""
+            return row
+
+        try:
+            for row in pending:
+                yield located(row)
+            if batches is None:
+                return
+            while True:
+                with self._lock:
+                    batch = next(batches, None)
+                if batch is None:
+                    return
+                for row in batch.to_pylist():
+                    cid = str(row.get("id") or "")
+                    if cid in buffered or cid in deleted:
+                        continue
+                    yield located(row)
+        finally:
+            if batches is not None:
+                batches.close()
 
     def _ensure_document(self, source_key: str) -> None:
         if self._exists("SELECT 1 FROM documents WHERE source_key = ?", (source_key,)):

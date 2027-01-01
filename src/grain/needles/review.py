@@ -7,8 +7,9 @@ logic; Layer-1 extractors live in `grain.needles.extract`.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 _ODD_TOKEN = re.compile(r"\b(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9][A-Za-z0-9._/-]{2,24}\b")
 
 _SKIP_ROLES = frozenset({"toc", "index", "cover", "boilerplate"})
+_DISCOVERED_BATCH = 500
 
 
 @dataclass
@@ -293,6 +295,39 @@ def _layer2_candidates(text: str) -> list[tuple[str, str, str]]:
     return found
 
 
+class _Tally:
+    """Running counts for one candidate.
+
+    `docs` is a single document number until a second document appears, so
+    one-document candidates cost no set.
+    """
+
+    __slots__ = ("df", "count", "docs", "samples")
+
+    def __init__(self) -> None:
+        self.df = 0
+        self.count = 0
+        self.docs: int | set[int] = -1
+        self.samples: list[str] = []
+
+    def add(self, raw: str, doc: int) -> None:
+        self.count += 1
+        if doc >= 0:
+            docs = self.docs
+            if self.df == 0:
+                self.docs = doc
+                self.df = 1
+            elif isinstance(docs, int):
+                if docs != doc:
+                    self.docs = {docs, doc}
+                    self.df = 2
+            elif doc not in docs:
+                docs.add(doc)
+                self.df += 1
+        if raw and len(self.samples) < 5 and raw not in self.samples:
+            self.samples.append(raw)
+
+
 def discover_needles(
     store: SpanStore,
     *,
@@ -302,95 +337,103 @@ def discover_needles(
     on_progress=None,
 ) -> list[DiscoveredCandidate]:
     """Scan spans; return Layer-1 corpus stats + Layer-2 candidates in the df band."""
-    spans = list(store.iter_spans())
-    sources = {str(row.get("source") or "") for row in spans if row.get("source")}
-    n_docs = max(1, len(sources))
-    max_df = max(min_df, int(n_docs * max_df_fraction))
-
-    # key -> stats
-    stats: dict[tuple[str, str, int], dict[str, Any]] = {}
-
-    def bump(key: str, kind: str, layer: int, raw: str, source: str) -> None:
-        slot = stats.setdefault(
-            (key, kind, layer),
-            {"sources": set(), "count": 0, "samples": []},
-        )
-        slot["count"] += 1
-        if source:
-            slot["sources"].add(source)
-        samples: list[str] = slot["samples"]
-        if raw and raw not in samples and len(samples) < 5:
-            samples.append(raw)
-
-    total_spans = max(len(spans), 1)
     from mill.progress import notify
 
-    for index, row in enumerate(spans, 1):
-        if index == 1 or index == total_spans or index % 50 == 0:
-            notify(
-                on_status,
-                on_progress,
-                current=index,
-                total=total_spans,
-                message=f"Scanning spans {index} of {len(spans)}",
-                stage="Needles discover",
-            )
+    doc_numbers: dict[str, int] = {}
+    stats: dict[tuple[str, str, int], _Tally] = {}
+
+    def bump(key: str, kind: str, layer: int, raw: str, doc: int) -> None:
+        slot = stats.get((key, kind, layer))
+        if slot is None:
+            slot = stats[(key, kind, layer)] = _Tally()
+        slot.add(raw, doc)
+
+    expected = int(store.count()) if on_status is not None or on_progress is not None else 0
+    seen = 0
+    reported = 0
+
+    def report(current: int, total: int) -> None:
+        notify(
+            on_status,
+            on_progress,
+            current=current,
+            total=max(total, 1),
+            message=f"Scanning spans {current} of {total}",
+            stage="Needles discover",
+        )
+
+    for index, row in enumerate(store.iter_spans(), 1):
+        seen = index
+        if index == 1 or index == expected or index % 50 == 0:
+            report(index, max(expected, index))
+            reported = index
+        source = str(row.get("source") or "")
+        doc = doc_numbers.setdefault(source, len(doc_numbers)) if source else -1
         role = str(row.get("role") or "body")
         if role in _SKIP_ROLES:
             continue
         text = str(row.get("text") or "")
-        source = str(row.get("source") or "")
         if not text.strip():
             continue
         for needle in extract_needles(text):
-            bump(needle.key, needle.kind, 1, needle.raw, source)
+            bump(needle.key, needle.kind, 1, needle.raw, doc)
         for raw, kind, key in _layer2_candidates(text):
-            bump(key, kind, 2, raw, source)
+            bump(key, kind, 2, raw, doc)
+    if seen > reported:
+        report(seen, seen)
 
+    max_df = max(min_df, int(max(1, len(doc_numbers)) * max_df_fraction))
     out: list[DiscoveredCandidate] = []
-    for (key, kind, layer), slot in stats.items():
-        df = len(slot["sources"])
-        if layer == 2 and (df < min_df or df > max_df):
+    while stats:
+        (key, kind, layer), slot = stats.popitem()
+        if layer == 2 and (slot.df < min_df or slot.df > max_df):
             continue
         out.append(
             DiscoveredCandidate(
                 key=key,
                 kind=kind,
-                df=df,
-                count=int(slot["count"]),
-                samples=tuple(slot["samples"]),
+                df=slot.df,
+                count=slot.count,
+                samples=tuple(slot.samples),
                 layer=layer,
             )
         )
+    # Ties keep first-seen order.
+    out.reverse()
     out.sort(key=lambda c: (-c.layer, -c.df, -c.count, c.key))
     return out
 
 
 def write_discovered(
     settings: Settings,
-    candidates: Sequence[DiscoveredCandidate],
+    candidates: Iterable[DiscoveredCandidate],
 ) -> Path:
+    """Replace discovered candidates in bounded batches within one transaction."""
     import json
 
+    rows = (
+        (
+            candidate.key,
+            candidate.kind,
+            int(candidate.layer),
+            int(candidate.df),
+            int(candidate.count),
+            json.dumps(list(candidate.samples), ensure_ascii=False),
+        )
+        for candidate in candidates
+    )
     with open_corpus_state(settings, write=True) as con:
         con.execute("BEGIN IMMEDIATE")
         try:
             con.execute("DELETE FROM needle_discovered")
-            for candidate in candidates:
-                con.execute(
+            while batch := list(islice(rows, _DISCOVERED_BATCH)):
+                con.executemany(
                     "INSERT INTO needle_discovered (key, kind, layer, df, count, samples) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        candidate.key,
-                        candidate.kind,
-                        int(candidate.layer),
-                        int(candidate.df),
-                        int(candidate.count),
-                        json.dumps(list(candidate.samples), ensure_ascii=False),
-                    ),
+                    batch,
                 )
             con.execute("COMMIT")
-        except Exception:
+        except BaseException:
             con.execute("ROLLBACK")
             raise
     return discovered_path(settings)

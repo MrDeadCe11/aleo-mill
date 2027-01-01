@@ -116,7 +116,7 @@ Storage is `CorpusStore` only: LanceDB holds `spans`, and SQLite WAL `state.db` 
 
 ### Reader-diff reports (`*-reader-diff.jsonl`)
 
-- **Location:** `corpora/<id>/reports/<UTC timestamp>-reader-diff.jsonl` or CLI `--out`. Written non-atomically by `compare_readers`; `stamp_compare_report` rewrites it in place. The header carries `"schema_version": 1` and the absolute corpus `root`. `status` reads only the bound corpus reports.
+- **Location:** `corpora/<id>/reports/<UTC timestamp>-reader-diff.jsonl` or CLI `--out`. `compare_readers` spools rows to an unlinked scratch file in `corpora/<id>/tmp/`, which the OS frees when the result is released or the process exits, then writes the report non-atomically; `stamp_compare_report` rewrites it in place. The header carries `"schema_version": 1` and the absolute corpus `root`. `status` reads only the bound corpus reports.
 - **Contents:** reader settings, per-file metrics with absolute source and sidecar paths and error text, and flag rows with **document text samples clipped to 1,200 characters per reader**.
 - **Sensitivity:** Content (samples) and Metadata.
 - **Retention:** each default-path compare deletes every older report in that corpus `reports/` directory. No pruning with `--out`. Not touched by rebuild.
@@ -147,7 +147,7 @@ Curation lives in the bound corpus `state.db`. Sibling-root YAML and tracked `co
 
 ### Needle tables
 
-- **`needle_discovered`**: keys with document frequency and **up to five raw samples from document text**. Content. Rewritten on each discover; never deleted, including on rebuild or document removal.
+- **`needle_discovered`**: keys with document frequency and **up to five raw samples from document text**. Content. Rewritten in one transaction on each discover; never deleted, including on rebuild or document removal.
 - **`needle_phrases`**: normalized phrase and alias keys. Metadata. Rewritten on each apply; never deleted.
 - **`needle_overrides`**: human include / exclude / alias rows with explicit types.
 

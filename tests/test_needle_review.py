@@ -347,5 +347,152 @@ class NeedleReviewTests(unittest.TestCase):
                 store.close()
 
 
+def _reference_discover(spans, *, min_df, max_df_fraction):
+    """The pre-streaming algorithm, kept as an oracle."""
+    from grain.needles import review
+    from grain.needles.extract import extract_needles
+
+    n_docs = max(1, len({str(r.get("source") or "") for r in spans if r.get("source")}))
+    max_df = max(min_df, int(n_docs * max_df_fraction))
+    stats = {}
+
+    def bump(key, kind, layer, raw, source):
+        slot = stats.setdefault((key, kind, layer), {"sources": set(), "count": 0, "samples": []})
+        slot["count"] += 1
+        if source:
+            slot["sources"].add(source)
+        if raw and raw not in slot["samples"] and len(slot["samples"]) < 5:
+            slot["samples"].append(raw)
+
+    for row in spans:
+        if str(row.get("role") or "body") in review._SKIP_ROLES:
+            continue
+        text, source = str(row.get("text") or ""), str(row.get("source") or "")
+        if not text.strip():
+            continue
+        for needle in extract_needles(text):
+            bump(needle.key, needle.kind, 1, needle.raw, source)
+        for raw, kind, key in review._layer2_candidates(text):
+            bump(key, kind, 2, raw, source)
+    out = []
+    for (key, kind, layer), slot in stats.items():
+        df = len(slot["sources"])
+        if layer == 2 and (df < min_df or df > max_df):
+            continue
+        out.append(review.DiscoveredCandidate(key, kind, df, slot["count"], tuple(slot["samples"]), layer))
+    out.sort(key=lambda c: (-c.layer, -c.df, -c.count, c.key))
+    return out
+
+
+class _StreamStore:
+    def __init__(self, rows):
+        self.rows = rows
+        self.pulled = 0
+
+    def count(self):
+        return len(self.rows)
+
+    def iter_spans(self):
+        for row in self.rows:
+            self.pulled += 1
+            yield row
+
+
+class StreamingDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        previous = active()
+        self.addCleanup(activate, previous.language_ids, previous.context_ids)
+        activate(("en",), ("base", "industrial"))
+
+    def _rows(self):
+        import random
+
+        rng = random.Random(3)
+        phrases = ["Bay 4", "bay 4", "North Boiler", "NORTH BOILER", "South Pump", "SOP-412",
+                   "OSHA 29 CFR 1910.147", "UNIT-99A", "x100b", "X100B", "West Gate"]
+        rows = []
+        for doc in range(12):
+            for _ in range(6):
+                rows.append({
+                    "source": f"/raw/{doc}.txt",
+                    "role": rng.choice(["body"] * 6 + ["toc", ""]),
+                    "text": "Check " + " and ".join(rng.sample(phrases, 3)) + f" near tag{doc}q.",
+                })
+        rows += [{"source": "/raw/only-toc.txt", "role": "toc", "text": "Bay 4"},
+                 {"source": "", "text": "Follow SOP-412 at Bay 4."},
+                 {"source": "/raw/blank.txt", "text": "  "}]
+        return rows
+
+    def test_streamed_counts_match_reference(self):
+        import random
+
+        grouped = self._rows()
+        mixed = list(grouped)
+        random.Random(5).shuffle(mixed)
+        for rows in (grouped, mixed, []):
+            for min_df, fraction in ((0, 0.5), (1, 1.0), (2, 0.2), (3, 0.6)):
+                with self.subTest(n=len(rows), min_df=min_df, fraction=fraction):
+                    expected = _reference_discover(rows, min_df=min_df, max_df_fraction=fraction)
+                    got = discover_needles(_StreamStore(rows), min_df=min_df, max_df_fraction=fraction)
+                    self.assertEqual(got, expected)
+        self.assertTrue(any(c.layer == 2 for c in discover_needles(
+            _StreamStore(grouped), min_df=2, max_df_fraction=1.0)))
+
+    def test_discovery_consumes_spans_as_they_arrive(self):
+        from grain.needles import review
+
+        store = _StreamStore(self._rows())
+        seen = []
+        real = review._layer2_candidates
+        events = []
+        with patch.object(review, "_layer2_candidates",
+                          lambda text: seen.append(store.pulled) or real(text)):
+            discover_needles(store, on_progress=events.append)
+        self.assertLessEqual(seen[0], 7)
+        self.assertEqual((events[0].current, events[0].total), (1, len(store.rows)))
+        self.assertEqual((events[-1].current, events[-1].total), (len(store.rows), len(store.rows)))
+
+    def test_write_discovered_batches_atomically(self):
+        import sqlite3
+        from contextlib import contextmanager
+
+        from grain.needles import review
+        from grain.store.corpus import init_corpus
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            settings.raw_docs_dir.mkdir()
+            init_corpus(settings)
+            cands = [review.DiscoveredCandidate(f"k{i}", "custom", 2, 3, ("K",), 2) for i in range(25)]
+            sizes = []
+            real = review.open_corpus_state
+
+            class Spy:
+                def __init__(self, con):
+                    self.con = con
+
+                def execute(self, *args):
+                    return self.con.execute(*args)
+
+                def executemany(self, sql, batch):
+                    sizes.append(len(batch))
+                    return self.con.executemany(sql, batch)
+
+            @contextmanager
+            def spy(*args, **kwargs):
+                with real(*args, **kwargs) as con:
+                    yield Spy(con)
+
+            with patch.object(review, "_DISCOVERED_BATCH", 10), patch.object(
+                review, "open_corpus_state", spy
+            ):
+                write_discovered(settings, iter(cands))
+                self.assertEqual(sizes, [10, 10, 5])
+                self.assertEqual(set(load_discovered(settings)), set(cands))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    write_discovered(settings, [*cands[:12], cands[0]])
+            self.assertEqual(set(load_discovered(settings)), set(cands))
+
+
 if __name__ == "__main__":
     unittest.main()

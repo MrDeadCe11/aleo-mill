@@ -338,5 +338,105 @@ class ExpandCliTests(unittest.TestCase):
         )
 
 
+class BoundedExpandTests(unittest.TestCase):
+    def setUp(self):
+        from tests.test_store import _src, _write_store
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.settings, self.store = _write_store(Path(tmp.name))
+        self.addCleanup(self.store.close)
+        self.doc = _src(self.settings, "manual.pdf")
+
+    def _put(self, specs):
+        chunks = [
+            {"id": cid, "path": self.doc, "page_number": page, "ordinal": ordinal,
+             "chunk": text, "headings": headings}
+            for cid, page, ordinal, text, headings in specs
+        ]
+        self.store.upsert(chunks, [[1.0, 0.0, 0.0, 0.0]] * len(chunks))
+        self.store.finalize_ingest()
+
+    def _expand(self, ids, budget):
+        hits = self.store.resolve(ids)
+        with patch.object(type(self.store), "spans_for_source",
+                          side_effect=AssertionError("whole document loaded")):
+            return expand_hits(hits, self.store, budget=budget)
+
+    def test_expansion_crosses_page_boundaries(self):
+        sec = ["Safety"]
+        self._put([
+            ("z-intro", 1, 0, "intro text", ["Intro"]),
+            ("y-first", 1, 1, "first text", sec),
+            ("m-second", 2, 0, "second txt", sec),
+            ("b-third", 2, 1, "third text", sec),
+            ("a-fourth", 4, 0, "fourth txt", sec),
+            ("0-outro", 4, 1, "outro text", ["Outro"]),
+        ])
+        (out,) = self._expand(["m-second"], 1000)
+        self.assertEqual(out["expanded_ids"], ["y-first", "m-second", "b-third", "a-fourth"])
+        self.assertEqual(
+            out["expanded_text"], "first text\n\nsecond txt\n\nthird text\n\nfourth txt"
+        )
+        (capped,) = self._expand(["b-third"], 34)
+        self.assertEqual(capped["expanded_ids"], ["y-first", "m-second", "b-third"])
+        self.assertEqual(len(capped["expanded_text"]), 34)
+
+    def test_bounded_expansion_matches_full_document(self):
+        import random
+
+        rng = random.Random(11)
+        specs = []
+        section = 0
+        for i in range(120):
+            if rng.random() < 0.08:
+                section += 1
+            headings = [] if section == 3 else [f"S{section}"]
+            specs.append((f"id{rng.random():.6f}", 1 + i // 7, i % 7, "w" * rng.randint(1, 30), headings))
+        self._put(specs)
+        rows = self.store.spans_for_source(self.doc)
+        for budget in (0, 20, 150, 600, 5000):
+            got = expand_hits(rows, self.store, budget=budget)
+            for row, out in zip(rows, got, strict=True):
+                self.assertEqual(out, expand_hit(row, rows, budget=budget))
+
+    def test_large_document_reads_only_the_window(self):
+        from grain.store import corpus
+
+        self._put([
+            (f"s{i:05d}", 1 + i // 10, i % 10, f"{i:05d} " + "x" * 94, ["One section"])
+            for i in range(3000)
+        ])
+        fetched = []
+        real = corpus.lance_neighbor_rows
+
+        def counting(*args, **kwargs):
+            rows = real(*args, **kwargs)
+            fetched.append(len(rows))
+            return rows
+
+        mill = Mill(replace(self.settings, expand_max_chars=1000))
+        mill._store = self.store
+        with patch.object(corpus, "lance_neighbor_rows", counting), patch.object(
+            corpus, "lance_rows_where", side_effect=AssertionError("whole document loaded")
+        ):
+            (out,) = mill.resolve(["s01500"], expand=True)
+        # 100 chars plus 8 neighbors at 102 each.
+        self.assertEqual(out["expanded_ids"], [f"s{i:05d}" for i in range(1492, 1501)])
+        self.assertLessEqual(len(out["expanded_text"]), 1000)
+        self.assertLessEqual(sum(fetched), 16)
+
+    def test_spent_budget_and_missing_span_read_no_neighbors(self):
+        self._put([("a", 1, 0, "alpha", ["H"]), ("b", 1, 1, "bravo", ["H"])])
+        (hit,) = self.store.resolve(["b"])
+        ghost = {**hit, "id": "ghost"}
+        with patch.object(type(self.store), "span_neighbors",
+                          side_effect=AssertionError("neighbors read")):
+            tight, missing, again = expand_hits([hit, ghost, hit], self.store, budget=6)
+        self.assertEqual(tight["expanded_ids"], ["b"])
+        self.assertEqual(again, tight)
+        self.assertEqual(missing["expanded_ids"], ["ghost"])
+
+
 if __name__ == "__main__":
     unittest.main()

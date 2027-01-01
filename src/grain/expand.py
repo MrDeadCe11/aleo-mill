@@ -7,17 +7,35 @@ Empty headings are a no-op. Default resolve does not call this.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Any, Protocol
 
 _JOIN = "\n\n"
 _JOIN_LEN = len(_JOIN)
+_FIRST_BATCH = 4
+_MAX_BATCH = 64
 
 
 class SpanWindowReader(Protocol):
     """Same-source span lookup used by heading-window expansion."""
 
     def spans_for_source(self, source: str) -> Sequence[dict[str, Any]]: ...
+
+
+class SpanNeighborReader(Protocol):
+    """Bounded lookup. `span_neighbors` returns the nearest spans first."""
+
+    def span_at(self, source: str, span_id: str) -> dict[str, Any] | None: ...
+
+    def span_neighbors(
+        self,
+        source: str,
+        locus: tuple[int, int, str],
+        *,
+        before: bool,
+        limit: int,
+    ) -> Sequence[dict[str, Any]]: ...
+
 
 # Derived default when EXPAND_MAX_CHARS is 0.
 EXPAND_BUDGET_MULTIPLIER = 4
@@ -96,33 +114,38 @@ def expand_hit(
     if index < 0:
         return _noop(hit)
 
-    left = index
-    right = index
-    window: deque[dict[str, Any]] = deque([ordered[index]])
-    total_len = len(_text_of(ordered[index]))
+    return _grow(
+        hit,
+        ordered[index],
+        headings,
+        reversed(ordered[:index]),
+        iter(ordered[index + 1 :]),
+        budget,
+    )
+
+
+def _grow(
+    hit: dict[str, Any],
+    center: dict[str, Any],
+    headings: tuple[str, ...],
+    previous: Iterable[dict[str, Any]],
+    following: Iterable[dict[str, Any]],
+    budget: int,
+) -> dict[str, Any]:
+    """Take neighbors, nearest first, until the section or budget ends."""
+    window: deque[dict[str, Any]] = deque([center])
+    total_len = len(_text_of(center))
     cap = max(int(budget), 0)
 
-    while left > 0:
-        prev = ordered[left - 1]
-        if heading_key(prev) != headings:
-            break
-        added = _JOIN_LEN + len(_text_of(prev))
-        if total_len + added > cap:
-            break
-        left -= 1
-        window.appendleft(prev)
-        total_len += added
-
-    while right + 1 < len(ordered):
-        nxt = ordered[right + 1]
-        if heading_key(nxt) != headings:
-            break
-        added = _JOIN_LEN + len(_text_of(nxt))
-        if total_len + added > cap:
-            break
-        right += 1
-        window.append(nxt)
-        total_len += added
+    for side, push in ((previous, window.appendleft), (following, window.append)):
+        for row in side:
+            if heading_key(row) != headings:
+                break
+            added = _JOIN_LEN + len(_text_of(row))
+            if total_len + added > cap:
+                break
+            push(row)
+            total_len += added
 
     out = dict(hit)
     out["expanded_text"] = _JOIN.join(_text_of(row) for row in window)
@@ -130,14 +153,55 @@ def expand_hit(
     return out
 
 
+def _walk(
+    store: SpanNeighborReader, source: str, center: dict[str, Any], *, before: bool
+) -> Iterator[dict[str, Any]]:
+    """Read neighbors outward in growing batches, only as they are consumed."""
+    locus = _locus(center)
+    limit = _FIRST_BATCH
+    while True:
+        rows = store.span_neighbors(source, locus, before=before, limit=limit)
+        yield from rows
+        if len(rows) < limit:
+            return
+        locus = _locus(rows[-1])
+        limit = min(limit * 2, _MAX_BATCH)
+
+
+def _expand_bounded(
+    hit: dict[str, Any], store: SpanNeighborReader, source: str, budget: int
+) -> dict[str, Any]:
+    center = store.span_at(source, str(hit.get("id") or ""))
+    if center is None:
+        return _noop(hit)
+    # Each neighbor costs at least the separator, so a spent budget reads nothing.
+    if len(_text_of(center)) + _JOIN_LEN > max(int(budget), 0):
+        return _grow(hit, center, heading_key(hit), (), (), budget)
+    return _grow(
+        hit,
+        center,
+        heading_key(hit),
+        _walk(store, source, center, before=True),
+        _walk(store, source, center, before=False),
+        budget,
+    )
+
+
 def expand_hits(
     hits: list[dict[str, Any]],
-    store: SpanWindowReader,
+    store: SpanWindowReader | SpanNeighborReader,
     *,
     budget: int,
 ) -> list[dict[str, Any]]:
-    """Expand each hit against same-source spans."""
+    """Expand each hit against same-source spans.
+
+    Stores with bounded neighbor lookup read only the window around each hit.
+    """
+    bounded = all(
+        callable(getattr(type(store), name, None)) for name in ("span_at", "span_neighbors")
+    )
     cache: dict[str, list[dict[str, Any]]] = {}
+    done: dict[tuple[str, str, tuple[str, ...]], dict[str, Any]] = {}
     out: list[dict[str, Any]] = []
     for hit in hits:
         if not heading_key(hit):
@@ -146,6 +210,17 @@ def expand_hits(
         source = _source_of(hit)
         if not source:
             out.append(_noop(hit))
+            continue
+        if bounded:
+            key = (source, str(hit.get("id") or ""), heading_key(hit))
+            if key not in done:
+                done[key] = _expand_bounded(hit, store, source, budget)  # type: ignore[arg-type]
+                out.append(done[key])
+                continue
+            again = dict(hit)
+            again["expanded_text"] = done[key]["expanded_text"]
+            again["expanded_ids"] = list(done[key]["expanded_ids"])
+            out.append(again)
             continue
         if source not in cache:
             cache[source] = sorted(

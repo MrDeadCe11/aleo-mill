@@ -704,5 +704,149 @@ class CorpusMigrationTests(unittest.TestCase):
         self.assertEqual(self._version(), future)
 
 
+def _chunk(cid, source, page, ordinal, text="span text", headings=("H",)):
+    return {"id": cid, "path": source, "page_number": page, "ordinal": ordinal,
+            "chunk": text, "headings": list(headings)}
+
+
+class BoundedSpanAccessTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.settings, self.store = _write_store(Path(tmp.name))
+        self.addCleanup(self.store.close)
+        self.doc = _src(self.settings, "it's manual.pdf")
+        self.other = _src(self.settings, "other.pdf")
+
+    def _put(self, chunks):
+        self.store.upsert(chunks, [[1.0, 0.0, 0.0, 0.0]] * len(chunks))
+
+    def _ids(self, hits):
+        return [hit["id"] for hit in hits]
+
+    def test_neighbors_follow_page_ordinal_id_across_gaps(self):
+        import random
+
+        chunks = [
+            _chunk(f"s{page:02d}{ordinal}{tie}", self.doc, page, ordinal)
+            for page in (1, 2, 7) for ordinal in range(3) for tie in "ab"
+        ]
+        chunks += [_chunk(f"o{i}", self.other, 2, i) for i in range(5)]
+        chunks.append(_chunk("empty", self.doc, 2, 1, text=""))
+        random.Random(7).shuffle(chunks)
+        self._put(chunks)
+        self.store.finalize_ingest()
+
+        ordered = self.store.spans_for_source(self.doc)
+        self.assertEqual(len(ordered), 18)
+        for index in (0, 5, 6, 11, 17):
+            hit = ordered[index]
+            meta = hit["metadata"]
+            locus = (meta["page"], meta["ordinal"], hit["id"])
+            self.assertEqual(self.store.span_at(self.doc, hit["id"]), hit)
+            self.assertEqual(
+                self.store.span_neighbors(self.doc, locus, before=True, limit=5),
+                ordered[:index][::-1][:5],
+            )
+            self.assertEqual(
+                self.store.span_neighbors(self.doc, locus, before=False, limit=5),
+                ordered[index + 1 : index + 6],
+            )
+        self.assertIsNone(self.store.span_at(self.doc, "o1"))
+        self.assertIsNone(self.store.span_at(self.doc, "empty"))
+        self.assertIsNone(self.store.span_at(self.doc, "missing"))
+
+    def test_neighbor_query_uses_source_key_index(self):
+        from grain.store.spans import _neighbor_query, lance_select_columns
+
+        self._put([_chunk(f"s{i}", self.doc, 1 + i // 10, i % 10) for i in range(50)])
+        self.store.finalize_ingest()
+        tbl = self.store._open_table()
+        plan = _neighbor_query(
+            tbl, self.store._key_for(self.doc), (3, 4, "s24"),
+            before=True, limit=4, select=lance_select_columns(tbl),
+        ).explain_plan(True)
+        self.assertIn("source_key_idx", plan)
+        self.assertIn("fetch=4", plan)
+
+    def test_neighbors_see_buffered_writes(self):
+        self._put([_chunk(f"s{i}", self.doc, 1, i) for i in range(4)])
+        with self.store.ingest_session(self.settings, rebuild=False):
+            self._put([_chunk("new", self.doc, 1, 9)])
+            self.store.delete_ids(["s2"])
+            self.assertEqual(self.store.span_at(self.doc, "new")["id"], "new")
+            self.assertIsNone(self.store.span_at(self.doc, "s2"))
+            after = self.store.span_neighbors(self.doc, (1, 1, "s1"), before=False, limit=5)
+            self.assertEqual(self._ids(after), ["s3", "new"])
+            before = self.store.span_neighbors(self.doc, (1, 9, "new"), before=True, limit=2)
+            self.assertEqual(self._ids(before), ["s3", "s1"])
+
+    def test_iter_spans_streams_batches_from_one_snapshot(self):
+        from unittest.mock import patch
+
+        from grain.store import corpus, spans
+
+        self._put([_chunk(f"s{i:03d}", self.doc, 1, i) for i in range(40)])
+        pulled = []
+        real = corpus.lance_scan
+
+        class Counting:
+            def __init__(self, reader):
+                self.reader = reader
+
+            def __next__(self):
+                batch = next(self.reader)
+                pulled.append(batch.num_rows)
+                return batch
+
+            def close(self):
+                self.reader.close()
+
+        with patch.object(spans, "SPAN_SCAN_BATCH", 8), patch.object(
+            corpus, "lance_scan", lambda *a: Counting(real(*a))
+        ):
+            stream = self.store.iter_spans()
+            first = next(stream)
+            self.assertEqual(pulled, [8])
+            self.store.delete_ids([f"s{i:03d}" for i in range(40) if f"s{i:03d}" != first["id"]])
+            rest = list(stream)
+        self.assertEqual(len(rest), 39)
+        self.assertEqual(sum(pulled), 40)
+        self.assertEqual(first["source"], self.doc)
+        self.assertNotIn("vector", first)
+
+    def test_iter_spans_closes_scan_when_pending_rows_stop(self):
+        from unittest.mock import patch
+
+        from grain.store import corpus
+
+        self._put([_chunk(f"s{i:03d}", self.doc, 1, i) for i in range(4)])
+        closed = []
+        real = corpus.lance_scan
+
+        class Tracking:
+            def __init__(self, reader):
+                self.reader = reader
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self.reader)
+
+            def close(self):
+                closed.append(True)
+                self.reader.close()
+
+        with self.store.ingest_session(self.settings, rebuild=False):
+            self._put([_chunk("new", self.doc, 1, 9)])
+            with patch.object(corpus, "lance_scan", lambda *a: Tracking(real(*a))):
+                stream = self.store.iter_spans()
+                first = next(stream)
+                stream.close()
+        self.assertEqual(first["id"], "new")
+        self.assertEqual(closed, [True])
+
+
 if __name__ == "__main__":
     unittest.main()

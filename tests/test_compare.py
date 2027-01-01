@@ -664,5 +664,203 @@ class ComparePhase2Tests(unittest.TestCase):
             )
 
 
+class StreamingReportTests(unittest.TestCase):
+    def setUp(self):
+        from grain.store.corpus import corpus_tmp_dir, resolve_corpus_id
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.settings = _settings(self.root)
+        self.settings.raw_docs_dir.mkdir()
+        for name in ("c.pdf", "a.pdf", "b.pdf"):
+            (self.settings.raw_docs_dir / name).write_bytes(b"%PDF-1.4 " + name.encode())
+        for reader in (_StubPdf("cmp-s1", "Alpha text " * 40), _StubPdf("cmp-s2", "Beta")):
+            register_reader(reader)
+            self.addCleanup(unregister_reader, reader.id)
+        self.scratch = lambda: corpus_tmp_dir(
+            Path(self.settings.lance_dir), resolve_corpus_id(self.settings)
+        )
+
+    def _compare(self, **kwargs):
+        return compare_readers(self.settings, readers_raw=".pdf:cmp-s1,cmp-s2",
+                               disable_raw="", **kwargs)
+
+    def test_rows_reach_disk_before_the_next_file(self):
+        from grain import compare
+
+        spools, written = [], []
+        real_rows, real_flag = compare.ReportRows, compare._flag_runs
+
+        def make(*args):
+            spools.append(real_rows(*args))
+            return spools[-1]
+
+        def flag(*args, **kwargs):
+            spools[-1]._seal()
+            written.append(os.fstat(spools[-1]._body.fileno()).st_size)
+            return real_flag(*args, **kwargs)
+
+        with patch.object(compare, "ReportRows", make), patch.object(compare, "_flag_runs", flag):
+            result = self._compare()
+        self.assertEqual(len(written), 3)
+        self.assertTrue(0 < written[0] < written[1] < written[2])
+        self.assertIsInstance(result.rows, real_rows)
+        self.assertEqual(list(self.scratch().iterdir()), [])
+
+    def test_report_order_and_header_counts(self):
+        result = self._compare()
+        rows = load_diff_rows(result.report_path)
+        header, body = rows[0], rows[1:]
+        self.assertEqual(list(header)[-3:], ["agreed_files", "flagged_files", "flagged_pages"])
+        self.assertEqual((header["files"], header["flagged_files"], header["agreed_files"]), (3, 3, 0))
+        shape = [(Path(r["source"]).name, r["kind"], r.get("reader_id")) for r in body]
+        self.assertEqual(shape, [
+            (name, kind, reader)
+            for name in ("a.pdf", "b.pdf", "c.pdf")
+            for kind, reader in (("metrics", "cmp-s1"), ("metrics", "cmp-s2"), ("file_flag", None))
+        ])
+        raw = result.report_path.read_text(encoding="utf-8")
+        self.assertEqual(raw, "".join(json.dumps(r, ensure_ascii=False, default=str) + "\n" for r in rows))
+        self.assertEqual(result.report_path.stat().st_mode & 0o777, 0o600)
+
+        again = self._compare()
+        self.assertEqual(again.report_path, result.report_path)
+        result.report_path.unlink()
+        for served in (result.rows, again.rows):
+            self.assertEqual(list(served), rows)
+            self.assertEqual(len(served), len(rows))
+            self.assertEqual(served[0], header)
+            self.assertEqual(served[-1], rows[-1])
+            self.assertEqual(served[1:3], rows[1:3])
+            with self.assertRaises(IndexError):
+                served[len(rows)]
+
+    def test_failed_compare_keeps_previous_report(self):
+        from grain import compare
+
+        out = self.root / "diff.jsonl"
+        out.write_text("previous\n", encoding="utf-8")
+        real = compare._flag_runs
+        calls = []
+
+        def flag(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise ValueError("flagging failed")
+            return real(*args, **kwargs)
+
+        with patch.object(compare, "_flag_runs", flag), self.assertRaises(ValueError):
+            self._compare(report_path=out, force=True)
+        self.assertEqual(out.read_text(encoding="utf-8"), "previous\n")
+        self.assertEqual(list(self.scratch().iterdir()), [])
+
+    def test_report_rows_close_on_gc_and_read_short_chunks(self):
+        import gc
+        import warnings
+
+        from grain import compare
+
+        rows = compare.ReportRows({"kind": "report", "schema_version": 1})
+        body = {"kind": "metrics", "source": "a.pdf", "note": "x" * 40}
+        rows._append(body)
+        rows._seal()
+        fd = rows._body.fileno()
+        real = os.pread
+
+        def short(read_fd, size, offset):
+            return real(read_fd, 1, offset)
+
+        with patch.object(compare.os, "pread", short):
+            self.assertEqual(rows[1], body)
+        rows.close()
+        self.assertTrue(rows._body.closed)
+
+        leftover = compare.ReportRows({"kind": "report"})
+        leftover._append(body)
+        leftover._seal()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            del leftover
+            gc.collect()
+        self.assertFalse(
+            any(issubclass(item.category, ResourceWarning) for item in caught),
+            caught,
+        )
+
+    def test_reuse_checks_header_before_spooling_rows(self):
+        from grain import compare
+        from grain.compare import _serve_existing_report
+        from grain.spans import normalize_source
+
+        self._compare()
+        report = next((self.root / "lance").rglob("*-reader-diff.jsonl"))
+        pdfs = [self.settings.raw_docs_dir / name for name in ("a.pdf", "b.pdf", "c.pdf")]
+        opened = []
+        real = compare.ReportRows
+
+        def tracked(*args, **kwargs):
+            opened.append(1)
+            return real(*args, **kwargs)
+
+        header = load_diff_rows(report)[0]
+        kwargs = dict(
+            pdfs=pdfs,
+            readers_raw=header["readers_raw"],
+            disable_raw=header["readers_disable"],
+            report_path=report,
+            llm=False,
+            allow_external_calls=header["allow_external_calls"],
+            skipped=header["skipped_readers"],
+            settings=self.settings,
+        )
+        with patch.object(compare, "ReportRows", tracked):
+            served = _serve_existing_report(**kwargs)
+        self.assertIsNotNone(served)
+        self.assertEqual(len(opened), 1)
+        served.rows.close()
+
+        opened.clear()
+        with patch.object(compare, "ReportRows", tracked):
+            self.assertIsNone(_serve_existing_report(**{**kwargs, "llm": True}))
+        self.assertEqual(opened, [])
+
+        bad = self.root / "bad.jsonl"
+        bad.write_text(
+            json.dumps({"kind": "report", "schema_version": 99, "files": 3})
+            + "\n{\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(compare.ParseCacheError):
+            _serve_existing_report(**{**kwargs, "report_path": bad})
+        self.assertEqual(
+            {normalize_source(path) for path in pdfs},
+            {row["source"] for row in load_diff_rows(report) if row.get("kind") == "metrics"},
+        )
+
+    def test_llm_stamp_failure_closes_spooled_rows(self):
+        from grain import compare
+
+        created = []
+        real = compare.ReportRows
+
+        def tracked(*args, **kwargs):
+            created.append(real(*args, **kwargs))
+            return created[-1]
+
+        with (
+            patch.object(compare, "ReportRows", tracked),
+            patch(
+                "grain.readers.shortlist.shortlist_readers",
+                side_effect=RuntimeError("shortlist failed"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "shortlist failed"),
+        ):
+            self._compare(llm=True, force=True)
+        self.assertTrue(created)
+        self.assertTrue(created[-1]._body.closed)
+        self.assertEqual(list(self.scratch().iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -211,3 +211,54 @@ def lance_delete_ids(tbl: lancedb.table.Table, ids: Sequence[str]) -> None:
         batch = unique[start : start + _IN_BATCH_SIZE]
         quoted = ", ".join(_sql_quote(cid) for cid in batch)
         tbl.delete(f"id IN ({quoted})")
+
+
+SPAN_SCAN_BATCH = 256
+_LOCUS = ("page", "ordinal", "id")
+
+
+def lance_scan(tbl: lancedb.table.Table, select: Sequence[str]):
+    """Open a bounded batch reader over one snapshot of the table."""
+    return tbl.search().select(list(select)).to_batches(batch_size=SPAN_SCAN_BATCH)
+
+
+def span_locus(row: dict[str, Any]) -> tuple[int, int, str]:
+    return (int(row.get("page") or 0), int(row.get("ordinal") or 0), str(row.get("id") or ""))
+
+
+def _neighbor_filter(source_key: str, locus: tuple[int, int, str], before: bool) -> str:
+    page, ordinal, cid = int(locus[0]), int(locus[1]), _sql_quote(str(locus[2]))
+    op = "<" if before else ">"
+    return (
+        f"source_key = {_sql_quote(source_key)} AND text <> '' AND "
+        f"(page {op} {page} OR (page = {page} AND "
+        f"(ordinal {op} {ordinal} OR (ordinal = {ordinal} AND id {op} {cid}))))"
+    )
+
+
+def _neighbor_query(tbl, source_key, locus, *, before, limit, select):
+    direction = "desc" if before else "asc"
+    return (
+        tbl.search()
+        .where(_neighbor_filter(source_key, locus, before))
+        .select(list(select))
+        .order_by([(column, direction) for column in _LOCUS])
+        .limit(int(limit))
+    )
+
+
+def lance_neighbor_rows(
+    tbl: lancedb.table.Table,
+    source_key: str,
+    locus: tuple[int, int, str],
+    *,
+    before: bool,
+    limit: int,
+    select: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Up to `limit` spans of one source beside `locus`, nearest first."""
+    if limit <= 0:
+        return []
+    return _neighbor_query(
+        tbl, source_key, locus, before=before, limit=limit, select=select
+    ).to_list()
