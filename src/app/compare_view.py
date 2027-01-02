@@ -20,6 +20,7 @@ from grain.compare import flagged_rows, load_diff_rows
 from grain.readers import MillDocument, list_readers
 from grain.readers.review import (
     KNOWN_REVIEW_TAGS,
+    PENDING_REVIEW_TAG,
     ReaderReview,
     ReaderSuggestion,
     ReviewDecision,
@@ -242,6 +243,10 @@ class CompareReviewPane:
             state="disabled",
         )
         self._compare_btn.pack(side="right", padx=(6, 0))
+        self._compare_mode_var = tk.StringVar(value=self._compare_mode_label())
+        ttk.Label(top_bar, textvariable=self._compare_mode_var).pack(
+            side="right", padx=(6, 0)
+        )
         if self._llm_var is not None:
             self._llm_chk = ttk.Checkbutton(
                 top_bar,
@@ -493,6 +498,8 @@ class CompareReviewPane:
         ttk.Label(row2, text="Tags:").pack(side="left")
         self._tag_vars: dict[str, tk.BooleanVar] = {}
         for tag in KNOWN_REVIEW_TAGS:
+            if tag == PENDING_REVIEW_TAG:
+                continue
             var = tk.BooleanVar(value=False)
             self._tag_vars[tag] = var
             ttk.Checkbutton(row2, text=tag, variable=var).pack(side="left", padx=(6, 0))
@@ -528,8 +535,12 @@ class CompareReviewPane:
 
     # --- Public API ---
 
+    def refresh_mode_label(self) -> None:
+        self._compare_mode_var.set(self._compare_mode_label())
+
     def show_report(self, path: Path) -> None:
         settings = self._get_settings()
+        self.refresh_mode_label()
         self._report_path = path
         self._all_rows = load_diff_rows(path)
         self._flagged = flagged_rows(self._all_rows)
@@ -573,7 +584,14 @@ class CompareReviewPane:
         if self._on_shortlist is not None:
             self._on_shortlist()
 
+    def _compare_mode_label(self) -> str:
+        settings = self._get_settings()
+        if bool(getattr(settings, "compare_all_readers", False)):
+            return "All readers"
+        return "Tiered compare"
+
     def _run_compare(self) -> None:
+        self._compare_mode_var.set(self._compare_mode_label())
         if self._on_compare is not None:
             self._on_compare()
 
@@ -1119,6 +1137,7 @@ class CompareReviewPane:
             t = extra.strip()
             if t and t not in tags:
                 tags.append(t)
+        tags = [tag for tag in tags if tag != PENDING_REVIEW_TAG]
         notes = self._notes_var.get().strip()
         return prefer, tags, notes
 

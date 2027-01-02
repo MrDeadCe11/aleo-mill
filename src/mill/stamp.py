@@ -47,6 +47,9 @@ def index_stamp_for(
         "readers": list(getattr(settings, "readers", ()) or ()),
         "readers_disable": list(getattr(settings, "readers_disable", ()) or ()),
         "pdf_reader_fallback": getattr(settings, "pdf_reader_fallback", "pypdf"),
+        "pdf_reader_preference": list(
+            getattr(settings, "pdf_reader_preference", ()) or ()
+        ),
         "ocr_languages": getattr(settings, "ocr_languages", "eng"),
         "ocr_dpi": int(getattr(settings, "ocr_dpi", 200) or 200),
         "docling_artifacts_path": getattr(settings, "docling_artifacts_path", ""),

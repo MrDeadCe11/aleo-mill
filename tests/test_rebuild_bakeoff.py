@@ -130,7 +130,7 @@ class RebuildBakeoffTests(unittest.TestCase):
             Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
                 rebuild=False
             )
-            self.assertEqual(reads, ["bake_a:extra.pdf"])
+            self.assertEqual(reads, ["bake_a:extra.pdf", "bake_b:extra.pdf"])
 
     def test_rebuild_honors_review_prefer_from_shadows(self) -> None:
         reads: list[str] = []
@@ -491,3 +491,186 @@ class RebuildBakeoffTests(unittest.TestCase):
             failed = store.get_manifest(normalize_source(pdf))
             assert failed is not None
             self.assertIn("bytes", str(failed.error or "").lower())
+
+    def test_incremental_compares_changed_pdf_and_skips_unchanged(self) -> None:
+        reads: list[str] = []
+        register_reader(
+            _CountingPdfReader("bake_chg_a", {1: "Alpha changed lockout."}, reads)
+        )
+        register_reader(
+            _CountingPdfReader("bake_chg_b", {1: "Beta changed lockout."}, reads)
+        )
+        self.addCleanup(unregister_reader, "bake_chg_a")
+        self.addCleanup(unregister_reader, "bake_chg_b")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = _settings(root, ("bake_chg_a", "bake_chg_b"))
+            pdf = settings.raw_docs_dir / "manual.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n")
+            store = open_store_for_write(settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=True
+            )
+            reads.clear()
+            pdf.write_bytes(b"%PDF-1.4\n%changed\n")
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=False
+            )
+            self.assertEqual(reads, ["bake_chg_a:manual.pdf", "bake_chg_b:manual.pdf"])
+
+    def test_failsafe_indexes_peer_when_primary_drops_page(self) -> None:
+        reads: list[str] = []
+        register_reader(
+            _CountingPdfReader("bake_drop_a", {1: "Alpha page one lockout."}, reads)
+        )
+        register_reader(
+            _CountingPdfReader(
+                "bake_drop_b",
+                {1: "Alpha page one lockout.", 2: "Peer page two lockout procedure."},
+                reads,
+            )
+        )
+        register_reader(
+            _CountingPdfReader(
+                "bake_drop_c",
+                {1: "Alpha page one lockout.", 2: "Peer page two lockout procedure."},
+                reads,
+            )
+        )
+        self.addCleanup(unregister_reader, "bake_drop_a")
+        self.addCleanup(unregister_reader, "bake_drop_b")
+        self.addCleanup(unregister_reader, "bake_drop_c")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = replace(
+                _settings(root, ("bake_drop_a", "bake_drop_b", "bake_drop_c")),
+                compare_all_readers=True,
+            )
+            pdf = settings.raw_docs_dir / "manual.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n")
+            store = open_store_for_write(settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=True
+            )
+            texts = " ".join(str(row["text"]) for row in store.iter_spans())
+            self.assertIn("Peer page two", texts)
+
+            rev = ReaderReview()
+            set_file_review(
+                rev,
+                pdf,
+                prefer="bake_drop_a",
+                tags=["ok"],
+                raw_docs_dir=settings.raw_docs_dir,
+            )
+            save_review(rev, settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=False
+            )
+            texts = " ".join(str(row["text"]) for row in store.iter_spans())
+            self.assertNotIn("Peer page two", texts)
+            self.assertIn("Alpha page one", texts)
+
+    def test_incremental_bakeoff_keeps_corpus_report_and_retries_failed(self) -> None:
+        from grain.compare import load_diff_rows
+        from grain.store import MANIFEST_STATUS_FAILED
+
+        reads: list[str] = []
+        register_reader(
+            _CountingPdfReader("bake_rep_a", {1: "Alpha report lockout."}, reads)
+        )
+        register_reader(
+            _CountingPdfReader("bake_rep_b", {1: "Beta report lockout."}, reads)
+        )
+        self.addCleanup(unregister_reader, "bake_rep_a")
+        self.addCleanup(unregister_reader, "bake_rep_b")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = _settings(root, ("bake_rep_a", "bake_rep_b"))
+            first = settings.raw_docs_dir / "one.pdf"
+            first.write_bytes(b"%PDF-1.4 one\n")
+            store = open_store_for_write(settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=True
+            )
+            report = latest_diff_report(settings=settings)
+            self.assertIsNotNone(report)
+            assert report is not None
+            sources = {
+                str(row.get("source") or "")
+                for row in load_diff_rows(report)
+                if row.get("kind") == "metrics"
+            }
+            self.assertTrue(any(src.endswith("one.pdf") for src in sources))
+
+            extra = settings.raw_docs_dir / "two.pdf"
+            extra.write_bytes(b"%PDF-1.4 two\n")
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=False
+            )
+            report = latest_diff_report(settings=settings)
+            self.assertIsNotNone(report)
+            assert report is not None
+            sources = {
+                str(row.get("source") or "")
+                for row in load_diff_rows(report)
+                if row.get("kind") == "metrics"
+            }
+            self.assertTrue(any(src.endswith("one.pdf") for src in sources))
+            self.assertTrue(any(src.endswith("two.pdf") for src in sources))
+
+            failed = store.get_manifest(normalize_source(first))
+            assert failed is not None
+            store.upsert_manifest(
+                replace(failed, status=MANIFEST_STATUS_FAILED, error="forced")
+            )
+            before = latest_diff_report(settings=settings)
+            assert before is not None
+            before_ts = load_diff_rows(before)[0]["ts"]
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=False
+            )
+            after = latest_diff_report(settings=settings)
+            self.assertIsNotNone(after)
+            assert after is not None
+            self.assertNotEqual(load_diff_rows(after)[0]["ts"], before_ts)
+            retried = store.get_manifest(normalize_source(first))
+            assert retried is not None
+            self.assertEqual(retried.status, "ok")
+
+    def test_failsafe_keeps_primary_when_only_one_peer_ran(self) -> None:
+        reads: list[str] = []
+        register_reader(
+            _CountingPdfReader("bake_one_a", {1: "Alpha page one lockout."}, reads)
+        )
+        register_reader(
+            _CountingPdfReader(
+                "bake_one_b",
+                {1: "Alpha page one lockout.", 2: "Peer page two lockout procedure."},
+                reads,
+            )
+        )
+        self.addCleanup(unregister_reader, "bake_one_a")
+        self.addCleanup(unregister_reader, "bake_one_b")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = _settings(root, ("bake_one_a", "bake_one_b"))
+            pdf = settings.raw_docs_dir / "manual.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n")
+            store = open_store_for_write(settings)
+            Ingestor(settings, embeddings=_StubEmbeddings(), store=store).run(
+                rebuild=True
+            )
+            texts = " ".join(str(row["text"]) for row in store.iter_spans())
+            self.assertIn("Alpha page one", texts)
+            self.assertNotIn("Peer page two", texts)
+            chosen = document_from_bakeoff_shadows(
+                settings,
+                normalize_source(pdf),
+                readers_raw="bake_one_a,bake_one_b",
+                disable_raw="",
+            )
+            self.assertIsNotNone(chosen)
+            assert chosen is not None
+            self.assertEqual(chosen.reader_id, "bake_one_a")
+            self.assertNotEqual(chosen.fallback_from, chosen.reader_id)

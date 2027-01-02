@@ -17,6 +17,7 @@ from grain.readers import (
     get_reader,
     read_mill_document,
     register_reader,
+    unregister_reader,
 )
 from grain.readers.codec import document_to_dict
 from grain.readers.review import (
@@ -466,6 +467,210 @@ class ReaderReviewTests(unittest.TestCase):
             self.assertEqual(
                 review_source_key("default:note.txt", settings),
                 "default:note.txt",
+            )
+
+    def test_ambiguous_table_flags_route_to_pending_review(self) -> None:
+        from grain.compare import compare_readers
+        from grain.readers.review import PENDING_REVIEW_TAG
+
+        class _TablePdf:
+            extensions = frozenset({".pdf"})
+
+            def __init__(self, reader_id: str, table: str) -> None:
+                self.id = reader_id
+                self._table = table
+
+            def available(self) -> bool:
+                return True
+
+            def read(self, path: Path) -> MillDocument:
+                return MillDocument(
+                    source=normalize_source(path),
+                    reader_id=self.id,
+                    locator_type="page",
+                    items=(
+                        MillItem(
+                            kind="table",
+                            text=self._table,
+                            locator=1,
+                            headings=("BOL",),
+                        ),
+                    ),
+                )
+
+        left = _TablePdf(
+            "rev-tbl-a",
+            "| SKU | Qty |\n|---|---|\n| AB-100 | 12 |\n| CD-200 | 4 |",
+        )
+        right = _TablePdf(
+            "rev-tbl-b",
+            "| SKU | Qty |\n|---|---|\n| 12 | AB-100 |\n| 4 | CD-200 |",
+        )
+        register_reader(left)
+        register_reader(right)
+        self.addCleanup(unregister_reader, left.id)
+        self.addCleanup(unregister_reader, right.id)
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _temp_settings(Path(tmp))
+            pdf = settings.raw_docs_dir / "bol.pdf"
+            pdf.write_bytes(b"%PDF-1.4 bol")
+            compare_readers(
+                settings,
+                readers_raw=".pdf:rev-tbl-a,rev-tbl-b",
+                disable_raw="",
+                report_path=Path(tmp) / "diff.jsonl",
+            )
+            review = load_review(settings)
+            entry = file_review_for(
+                review, pdf, raw_docs_dir=settings.raw_docs_dir
+            )
+            self.assertIsNotNone(entry)
+            assert entry is not None
+            self.assertIn(PENDING_REVIEW_TAG, entry.tags)
+            self.assertFalse(entry.file_decision.is_set)
+            rows = [
+                {
+                    "kind": "file_flag",
+                    "source": str(pdf),
+                    "page": None,
+                    "reasons": ["table_shift"],
+                }
+            ]
+            stats = queue_stats(rows, review, raw_docs_dir=settings.raw_docs_dir)
+            self.assertEqual(stats.pending, 1)
+
+            set_file_review(
+                review,
+                pdf,
+                prefer="rev-tbl-a",
+                tags=["ok"],
+                raw_docs_dir=settings.raw_docs_dir,
+            )
+            save_review(review, settings)
+            compare_readers(
+                settings,
+                readers_raw=".pdf:rev-tbl-a,rev-tbl-b",
+                disable_raw="",
+                report_path=Path(tmp) / "diff2.jsonl",
+                force=True,
+            )
+            kept = load_review(settings)
+            decided = file_review_for(
+                kept, pdf, raw_docs_dir=settings.raw_docs_dir
+            )
+            assert decided is not None
+            self.assertEqual(decided.prefer, "rev-tbl-a")
+            self.assertEqual(decided.tags, ("ok",))
+
+    def test_clear_review_removes_needs_review_only_entry(self) -> None:
+        from grain.readers.review import PENDING_REVIEW_TAG, ReviewDecision
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _temp_settings(Path(tmp))
+            pdf = settings.raw_docs_dir / "pending.pdf"
+            pdf.write_bytes(b"%PDF-1.4 pending")
+            review = ReaderReview()
+            set_file_review(
+                review,
+                pdf,
+                tags=[PENDING_REVIEW_TAG],
+                raw_docs_dir=settings.raw_docs_dir,
+            )
+            save_review(review, settings)
+            loaded = load_review(settings)
+            self.assertTrue(
+                clear_review(loaded, pdf, raw_docs_dir=settings.raw_docs_dir)
+            )
+            save_review(loaded, settings)
+            self.assertIsNone(
+                file_review_for(
+                    load_review(settings), pdf, raw_docs_dir=settings.raw_docs_dir
+                )
+            )
+            set_page_review(
+                review,
+                pdf,
+                1,
+                tags=[PENDING_REVIEW_TAG],
+                raw_docs_dir=settings.raw_docs_dir,
+            )
+            entry = file_review_for(
+                review, pdf, raw_docs_dir=settings.raw_docs_dir
+            )
+            self.assertIsNotNone(entry)
+            assert entry is not None
+            self.assertIn(PENDING_REVIEW_TAG, entry.pages[1].tags)
+            self.assertFalse(ReviewDecision(tags=(PENDING_REVIEW_TAG,)).is_set)
+
+    def test_file_level_review_blocks_page_needs_review_retag(self) -> None:
+        from grain.compare import compare_readers
+        from grain.readers.review import PENDING_REVIEW_TAG, route_compare_flags_to_review
+
+        class _TablePdf:
+            extensions = frozenset({".pdf"})
+
+            def __init__(self, reader_id: str, table: str) -> None:
+                self.id = reader_id
+                self._table = table
+
+            def available(self) -> bool:
+                return True
+
+            def read(self, path: Path) -> MillDocument:
+                return MillDocument(
+                    source=normalize_source(path),
+                    reader_id=self.id,
+                    locator_type="page",
+                    items=(
+                        MillItem(
+                            kind="table",
+                            text=self._table,
+                            locator=1,
+                            headings=("BOL",),
+                        ),
+                    ),
+                )
+
+        left = _TablePdf(
+            "rev-page-a",
+            "| SKU | Qty |\n|---|---|\n| AB-100 | 12 |\n| CD-200 | 4 |",
+        )
+        right = _TablePdf(
+            "rev-page-b",
+            "| SKU | Qty |\n|---|---|\n| 12 | AB-100 |\n| 4 | CD-200 |",
+        )
+        register_reader(left)
+        register_reader(right)
+        self.addCleanup(unregister_reader, left.id)
+        self.addCleanup(unregister_reader, right.id)
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _temp_settings(Path(tmp))
+            pdf = settings.raw_docs_dir / "bol.pdf"
+            pdf.write_bytes(b"%PDF-1.4 bol")
+            review = ReaderReview()
+            set_file_review(
+                review,
+                pdf,
+                prefer="rev-page-a",
+                tags=["ok"],
+                raw_docs_dir=settings.raw_docs_dir,
+            )
+            save_review(review, settings)
+            result = compare_readers(
+                settings,
+                readers_raw=".pdf:rev-page-a,rev-page-b",
+                disable_raw="",
+                report_path=Path(tmp) / "diff.jsonl",
+            )
+            route_compare_flags_to_review(settings, result.rows)
+            kept = file_review_for(
+                load_review(settings), pdf, raw_docs_dir=settings.raw_docs_dir
+            )
+            assert kept is not None
+            self.assertEqual(kept.prefer, "rev-page-a")
+            self.assertEqual(kept.tags, ("ok",))
+            self.assertFalse(
+                any(PENDING_REVIEW_TAG in dec.tags for dec in kept.pages.values())
             )
 
 

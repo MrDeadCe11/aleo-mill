@@ -15,6 +15,7 @@ import shutil
 import tempfile
 import time
 from array import array
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
@@ -25,9 +26,9 @@ from weakref import finalize
 
 from grain.ingest import corpus_files, file_fingerprint
 from grain.readers import (
-    PDF_READER_PREFERENCE,
     MillDocument,
     configured_allow_disable,
+    current_pdf_reader_preference,
     enabled_readers_for_path,
     list_readers,
     reader_state,
@@ -94,16 +95,19 @@ _WS_RE = re.compile(r"\s+")
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 HOT_PAGES: tuple[tuple[str, int], ...] = ()
-
-READER_LICENSE_NOTES: dict[str, str] = {
-    "docling": "MIT",
-    "unstructured": "Apache-2.0",
-    "marker": "code Apache-2.0; weights RAIL revenue threshold",
-    "mineru": "Apache-2.0 plus conditions",
-    "pymupdf4llm": "AGPL-3.0 or Artifex commercial",
-    "pypdf": "BSD-style (pypdf)",
-}
-
+_IDENTIFIER_RE = re.compile(
+    r"\b(?:"
+    r"\d{4}-\d{2}-\d{2}"
+    r"|\d{1,3}(?:,\d{3})+(?:\.\d+)?"
+    r"|\d+\.\d+"
+    r"|\d+"
+    r"|[A-Za-z]{1,8}-?\d{2,}[A-Za-z0-9-]*"
+    r")\b"
+)
+_PAGE_NUMBER_RE = re.compile(r"^\d{1,3}$")
+_SCAN_CACHE: OrderedDict[tuple[str, int, int], bool] = OrderedDict()
+_SCAN_CACHE_MAX = 256
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}")
 
 @dataclass
 class ReaderRun:
@@ -253,6 +257,28 @@ def document_from_bakeoff_shadows(
     page_prefers: dict[int, str] | None = None,
 ) -> MillDocument | None:
     """Pick indexed flour from bakeoff shadows. None means the caller should re-read."""
+    from grain.readers.optional import reader_settings_scope
+
+    with reader_settings_scope(settings):
+        return _document_from_bakeoff_shadows(
+            settings,
+            source,
+            readers_raw=readers_raw,
+            disable_raw=disable_raw,
+            prefer=prefer,
+            page_prefers=page_prefers,
+        )
+
+
+def _document_from_bakeoff_shadows(
+    settings: Settings,
+    source: str,
+    *,
+    readers_raw: str | None = None,
+    disable_raw: str | None = None,
+    prefer: str | None = None,
+    page_prefers: dict[int, str] | None = None,
+) -> MillDocument | None:
     source = normalize_source(source)
     path = Path(source)
     enabled = list(
@@ -304,6 +330,9 @@ def document_from_bakeoff_shadows(
             winner = doc
             break
 
+    if not prefer_id:
+        winner = _failsafe_clear_peer(winner, docs_by_reader)
+
     if page_pref_map:
         merged_items = list(winner.items)
         for page_num, target_rid in sorted(page_pref_map.items()):
@@ -318,11 +347,167 @@ def document_from_bakeoff_shadows(
             merged_items = before + alt_page_items + after
         winner = replace(winner, items=tuple(merged_items))
 
-    fallback_from = preferred if winner.reader_id != preferred else ""
+    if not prefer_id and not page_pref_map:
+        winner = _splice_clear_empty_pages(winner, docs_by_reader)
+        winner = _splice_clear_dropped_tables(winner, docs_by_reader)
+
+    fallback_from = winner.fallback_from or (
+        preferred if winner.reader_id != preferred else ""
+    )
     return replace(
         winner,
         fallback_from=fallback_from,
         readers_ran=tuple(docs_by_reader),
+    )
+
+
+def _failsafe_clear_peer(
+    winner: MillDocument, docs_by_reader: dict[str, MillDocument]
+) -> MillDocument:
+    """Replace the winner only when peers agree and the winner clearly dropped text."""
+    peers = [
+        doc
+        for rid, doc in docs_by_reader.items()
+        if rid != winner.reader_id and doc.items
+    ]
+    if len(peers) < 2:
+        return winner
+    winner_words = compare_words(_doc_text(winner))
+    peer_words = [compare_words(_doc_text(doc)) for doc in peers]
+    if any(
+        word_jaccard(peer_words[0], other) < WORD_JACCARD_MIN for other in peer_words[1:]
+    ):
+        return winner
+    agreed = peer_words[0]
+    if not agreed:
+        return winner
+    dropped_text = (
+        len(winner_words) + PAGE_TOKEN_DELTA_ABS < len(agreed)
+        and word_jaccard(winner_words, agreed) < WORD_JACCARD_MIN
+    )
+    winner_tables = _table_items(winner.items)
+    peer_tables = [_table_items(doc.items) for doc in peers]
+    dropped_tables = (not winner_tables) and all(peer_tables) and all(
+        compare_words(" ".join(item.text for item in tables))
+        and not set(compare_words(" ".join(item.text for item in tables))).issubset(
+            set(winner_words)
+        )
+        for tables in peer_tables
+    )
+    if not dropped_text and not dropped_tables:
+        return winner
+    return replace(peers[0], fallback_from=winner.reader_id)
+
+
+def _splice_clear_dropped_tables(
+    winner: MillDocument, docs_by_reader: dict[str, MillDocument]
+) -> MillDocument:
+    """Fill pages whose tables the winner dropped when peers agree on those tables."""
+    winner_pages = _page_map(winner)
+    peer_maps = {
+        rid: _page_map(doc) for rid, doc in docs_by_reader.items() if rid != winner.reader_id
+    }
+    pages = set(winner_pages)
+    for mapped in peer_maps.values():
+        pages.update(mapped)
+    merged = list(winner.items)
+    changed = False
+    donor_id = ""
+    for page in sorted(pages):
+        winner_items = winner_pages.get(page, [])
+        if _table_items(winner_items):
+            continue
+        donor: list | None = None
+        page_donor_id = ""
+        peer_table_words: list[list[str]] = []
+        missing_table = False
+        for rid, mapped in peer_maps.items():
+            items = mapped.get(page, [])
+            tables = _table_items(items)
+            if not tables:
+                missing_table = True
+                continue
+            words = compare_words(" ".join(item.text for item in tables))
+            if not words:
+                missing_table = True
+                continue
+            peer_table_words.append(words)
+            if donor is None:
+                donor = items
+                page_donor_id = rid
+        if missing_table or donor is None or len(peer_table_words) < 2:
+            continue
+        if any(
+            word_jaccard(peer_table_words[0], other) < WORD_JACCARD_MIN
+            for other in peer_table_words[1:]
+        ):
+            continue
+        winner_words = set(compare_words(_page_text(winner_items)))
+        if set(peer_table_words[0]).issubset(winner_words):
+            continue
+        before = [it for it in merged if it.locator < page]
+        after = [it for it in merged if it.locator > page]
+        merged = before + list(donor) + after
+        changed = True
+        if not donor_id:
+            donor_id = page_donor_id
+    if not changed:
+        return winner
+    return replace(
+        winner,
+        items=tuple(merged),
+        fallback_from=winner.fallback_from or donor_id,
+    )
+
+
+def _splice_clear_empty_pages(
+    winner: MillDocument, docs_by_reader: dict[str, MillDocument]
+) -> MillDocument:
+    """Fill empty winner pages from a peer when the other peers agree."""
+    winner_pages = _page_map(winner)
+    pages = set(winner_pages)
+    peer_maps = {
+        rid: _page_map(doc) for rid, doc in docs_by_reader.items() if rid != winner.reader_id
+    }
+    for mapped in peer_maps.values():
+        pages.update(mapped)
+    merged = list(winner.items)
+    changed = False
+    donor_id = ""
+    for page in sorted(pages):
+        winner_words = compare_words(_page_text(winner_pages.get(page, [])))
+        if winner_words:
+            continue
+        peer_texts = []
+        donor: list | None = None
+        page_donor_id = ""
+        empty_peer = False
+        for rid, mapped in peer_maps.items():
+            items = mapped.get(page, [])
+            words = compare_words(_page_text(items))
+            if len(words) < PAGE_EMPTY_MIN_WORDS:
+                empty_peer = True
+                continue
+            peer_texts.append(words)
+            if donor is None:
+                donor = items
+                page_donor_id = rid
+        if empty_peer or donor is None or len(peer_texts) < 2:
+            continue
+        if any(word_jaccard(peer_texts[0], other) < WORD_JACCARD_MIN for other in peer_texts[1:]):
+            continue
+        before = [it for it in merged if it.locator < page]
+        after = [it for it in merged if it.locator > page]
+        merged = before + list(donor) + after
+        changed = True
+        if not donor_id:
+            donor_id = page_donor_id
+    if not changed:
+        return winner
+    return replace(
+        winner,
+        items=tuple(merged),
+        fallback_from=winner.fallback_from or donor_id,
     )
 
 
@@ -565,7 +750,6 @@ def _metrics_row(source: str, run: ReaderRun) -> dict[str, Any]:
         "tables": counts["table"],
         "figures": counts["figure"],
         "sidecar": run.sidecar,
-        "license": READER_LICENSE_NOTES.get(run.reader_id, ""),
     }
 
 
@@ -672,6 +856,27 @@ def _page_reasons(
         ratio=PAGE_TOKEN_DELTA_RATIO,
     ):
         reasons.append("word_delta")
+    left_text = _page_text(left_items)
+    right_text = _page_text(right_items)
+    page = 0
+    for item in (*left_items, *right_items):
+        locator = getattr(item, "locator", None)
+        if locator is not None:
+            page = int(locator)
+            break
+    ignore = {str(page)} if page else None
+    for reason in _numeric_drop_reasons(left_text, right_text, ignore=ignore):
+        if reason not in reasons:
+            reasons.append(reason)
+    for reason in _table_compare_reasons(left_items, right_items):
+        if reason not in reasons:
+            reasons.append(reason)
+    for reason in _corruption_reasons(left_text, right_text):
+        if reason not in reasons:
+            reasons.append(reason)
+    for reason in _corruption_reasons(right_text, left_text):
+        if reason not in reasons:
+            reasons.append(reason)
     # Structure / heading role is display-only once words agree.
     _ = (left_structured, right_structured)
     return reasons
@@ -722,7 +927,7 @@ def _agree_prefer_id(runs: Sequence[ReaderRun]) -> str:
     """Default reader when stripped words agree: first PDF_READER_PREFERENCE success."""
     ok_ids = [run.reader_id for run in runs if run.doc is not None and not run.error]
     ok = set(ok_ids)
-    for reader_id in PDF_READER_PREFERENCE:
+    for reader_id in current_pdf_reader_preference():
         if reader_id in ok:
             return reader_id
     return ok_ids[0] if ok_ids else ""
@@ -843,6 +1048,20 @@ def _serve_existing_report(
         or header.get("allow_external_calls") != allow_external_calls
         or header.get("skipped_readers") != skipped
         or (llm and not header.get("llm_shortlist"))
+        or bool(header.get("compare_all_readers"))
+        != (False if settings is None else _compare_all_readers(settings))
+        or tuple(header.get("table_capable_readers") or ())
+        != (
+            ()
+            if settings is None
+            else tuple(getattr(settings, "table_capable_readers", ()) or ())
+        )
+        or tuple(header.get("pdf_reader_preference") or ())
+        != (
+            ()
+            if settings is None
+            else current_pdf_reader_preference()
+        )
         or _header_hot_pages(header)
         != (HOT_PAGES if hot_pages is None else tuple(hot_pages))
     ):
@@ -893,6 +1112,418 @@ def _load_sidecar_run(settings: Settings, reader_id: str, source: str) -> Reader
     return run
 
 
+def _standalone_page_numbers(text: str) -> set[str]:
+    found: set[str] = set()
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if _PAGE_NUMBER_RE.fullmatch(stripped):
+            found.add(stripped)
+    return found
+
+
+def identifier_tokens(text: str, *, ignore: set[str] | None = None) -> list[str]:
+    """Numeric values, dates, and identifier-like codes."""
+    skip = set(ignore or ())
+    skip.update(_standalone_page_numbers(text))
+    tokens: list[str] = []
+    for raw in _IDENTIFIER_RE.findall(text or ""):
+        tok = raw.casefold()
+        if "," in tok and tok.replace(",", "").replace(".", "").isdigit():
+            tok = tok.replace(",", "")
+        if tok in skip:
+            continue
+        tokens.append(tok)
+    return tokens
+
+
+def parse_table_rows(text: str) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for line in (text or "").splitlines():
+        if "|" not in line or _TABLE_SEP_RE.match(line):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if cells:
+            rows.append(cells)
+    return rows
+
+
+def _table_items(items: Sequence) -> list:
+    return [item for item in items if getattr(item, "kind", "") == "table"]
+
+
+def _table_shape(rows: Sequence[Sequence[str]]) -> tuple[int, int]:
+    cols = max((len(row) for row in rows), default=0)
+    return len(rows), cols
+
+
+def _table_cells(rows: Sequence[Sequence[str]]) -> list[str]:
+    return [cell for row in rows for cell in row]
+
+
+def _garbled_ratio(text: str) -> float:
+    body = text or ""
+    if not body:
+        return 0.0
+    bad = sum(
+        1
+        for ch in body
+        if ch == "\ufffd" or (ord(ch) < 32 and ch not in "\n\t\r")
+    )
+    return bad / len(body)
+
+
+def _compare_all_readers(settings: Settings) -> bool:
+    return bool(getattr(settings, "compare_all_readers", False))
+
+
+def initial_compare_readers(
+    enabled: Sequence, settings: Settings
+) -> list:
+    """Primary reader plus a fast check, unless every enabled reader is requested."""
+    readers = list(enabled)
+    if not readers or _compare_all_readers(settings):
+        return readers
+    primary = readers[0]
+    chosen = [primary]
+    pypdf = next((reader for reader in readers if reader.id == "pypdf"), None)
+    if pypdf is not None and pypdf.id != primary.id:
+        chosen.append(pypdf)
+    elif len(readers) > 1:
+        chosen.append(readers[1])
+    return chosen
+
+
+def _table_capable_ids(settings: Settings) -> frozenset[str]:
+    ids = getattr(settings, "table_capable_readers", ()) or ()
+    return frozenset(str(item).strip().lower() for item in ids if str(item).strip())
+
+
+def escalation_reader(
+    enabled: Sequence, already: Sequence[str], settings: Settings
+):
+    """Next unused table-capable reader, else the next unused enabled reader."""
+    ran = set(already)
+    capable = _table_capable_ids(settings)
+    for reader in enabled:
+        if reader.id in capable and reader.id not in ran:
+            return reader
+    for reader in enabled:
+        if reader.id not in ran:
+            return reader
+    return None
+
+
+def pdf_has_scan(path: Path) -> bool:
+    """True when a PDF page has images and thin or missing native text."""
+    try:
+        stat = path.stat()
+        key = (str(path), int(stat.st_mtime_ns), int(stat.st_size))
+    except OSError:
+        return False
+    cached = _SCAN_CACHE.get(key)
+    if cached is not None:
+        _SCAN_CACHE.move_to_end(key)
+        return cached
+    result = _pdf_has_scan_uncached(path)
+    _SCAN_CACHE[key] = result
+    while len(_SCAN_CACHE) > _SCAN_CACHE_MAX:
+        _SCAN_CACHE.popitem(last=False)
+    return result
+
+
+def _pdf_has_scan_uncached(path: Path) -> bool:
+    try:
+        from pypdf import PdfReader
+
+        from grain.readers.builtin.pypdf import page_image_count, page_needs_ocr
+    except ImportError:
+        return False
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 1024))
+            tail = fh.read()
+    except OSError:
+        return False
+    if b"%%EOF" not in tail:
+        return False
+    try:
+        reader = PdfReader(str(path))
+        for page in reader.pages:
+            text = page.extract_text() or ""
+            if page_image_count(page) > 0 and page_needs_ocr(page, text):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+_ESCALATE_PAGE_REASONS = frozenset(
+    {
+        "empty_page",
+        "word_delta",
+        "numeric_drop",
+        "table_missing",
+        "table_shape",
+        "table_shift",
+        "table_empty_cells",
+        "table_dup_cells",
+        "garbled",
+        "repeated_cells",
+    }
+)
+
+
+def runs_need_escalation(
+    runs: Sequence[ReaderRun], path: Path | None = None
+) -> bool:
+    successes = [run for run in runs if run.doc is not None]
+    if any(run.error or run.state == "timeout" for run in runs):
+        return True
+    if path is not None and pdf_has_scan(path):
+        return True
+    if any(_table_items(run.doc.items) for run in successes if run.doc is not None):
+        return True
+    if any(
+        run.doc is not None and not compare_words(_doc_text(run.doc))
+        for run in successes
+    ):
+        return True
+    for i, left in enumerate(successes):
+        if left.doc is None:
+            continue
+        left_words = compare_words(_doc_text(left.doc))
+        left_ids = set(identifier_tokens(_doc_text(left.doc)))
+        for right in successes[i + 1 :]:
+            if right.doc is None:
+                continue
+            right_words = compare_words(_doc_text(right.doc))
+            if _word_lists_disagree(
+                left_words,
+                right_words,
+                abs_min=FILE_TOKEN_DELTA_ABS,
+                ratio=FILE_TOKEN_DELTA_RATIO,
+            ):
+                return True
+            right_ids = set(identifier_tokens(_doc_text(right.doc)))
+            if left_ids != right_ids:
+                return True
+    page_maps = {
+        run.reader_id: _page_map(run.doc)
+        for run in successes
+        if run.doc is not None
+    }
+    pages: set[int] = set()
+    for mapped in page_maps.values():
+        pages.update(mapped)
+    structured = {
+        run.reader_id: _has_structure(run.doc)
+        for run in successes
+        if run.doc is not None
+    }
+    for page in pages:
+        page_runs = [
+            (run, page_maps.get(run.reader_id, {}).get(page, []))
+            for run in successes
+        ]
+        for i, (left_run, left_items) in enumerate(page_runs):
+            for right_run, right_items in page_runs[i + 1 :]:
+                reasons = _page_reasons(
+                    left_items,
+                    right_items,
+                    left_structured=structured.get(left_run.reader_id, False),
+                    right_structured=structured.get(right_run.reader_id, False),
+                )
+                if _ESCALATE_PAGE_REASONS.intersection(reasons):
+                    return True
+                left_text = _page_text(left_items)
+                right_text = _page_text(right_items)
+                if _garbled_ratio(left_text) >= 0.05 or _garbled_ratio(right_text) >= 0.05:
+                    return True
+    return False
+
+
+def next_compare_reader(
+    settings: Settings,
+    enabled: Sequence,
+    runs: Sequence[ReaderRun],
+    path: Path,
+):
+    """One unused table-capable reader after the initial pair, unless that reader failed."""
+    if _compare_all_readers(settings):
+        return None
+    initial_ids = {reader.id for reader in initial_compare_readers(enabled, settings)}
+    ran = [run.reader_id for run in runs]
+    escalated = [run for run in runs if run.reader_id not in initial_ids]
+    if any(run.doc is not None and not run.error for run in escalated):
+        return None
+    if not escalated and not runs_need_escalation(runs, path):
+        return None
+    if escalated and not any(run.error or run.state == "timeout" for run in escalated):
+        return None
+    return escalation_reader(enabled, ran, settings)
+
+
+def _numeric_drop_reasons(
+    left_text: str, right_text: str, *, ignore: set[str] | None = None
+) -> list[str]:
+    left_ids = set(identifier_tokens(left_text, ignore=ignore))
+    right_ids = set(identifier_tokens(right_text, ignore=ignore))
+    if left_ids != right_ids:
+        return ["numeric_drop"]
+    return []
+
+
+def _structured_items(items: Sequence) -> bool:
+    return any(
+        getattr(item, "kind", "") != "paragraph" or bool(getattr(item, "headings", ()))
+        for item in items
+    )
+
+
+def _norm_table_cell(cell: str) -> str:
+    return _WS_RE.sub(" ", (cell or "").strip()).casefold()
+
+
+def _table_dup_mismatch(left_cells: Sequence[str], right_cells: Sequence[str]) -> bool:
+    def _dup_ratio(cells: Sequence[str]) -> float:
+        filled = [cell for cell in cells if cell]
+        if len(filled) < 4:
+            return 0.0
+        top = max(filled.count(cell) for cell in set(filled))
+        return top / len(filled)
+
+    def _max_dup(cells: Sequence[str]) -> int:
+        filled = [cell for cell in cells if cell]
+        if not filled:
+            return 0
+        return max(filled.count(cell) for cell in set(filled))
+
+    return abs(_dup_ratio(left_cells) - _dup_ratio(right_cells)) >= 0.34 or abs(
+        _max_dup(left_cells) - _max_dup(right_cells)
+    ) >= 2
+
+
+def _table_compare_reasons(left_items: Sequence, right_items: Sequence) -> list[str]:
+    reasons: list[str] = []
+    left_tables = _table_items(left_items)
+    right_tables = _table_items(right_items)
+    if bool(left_tables) != bool(right_tables):
+        structured_left = _structured_items(left_items)
+        structured_right = _structured_items(right_items)
+        table_words = compare_words(
+            " ".join(item.text for item in (left_tables or right_tables))
+        )
+        other_words = set(
+            compare_words(_page_text(right_items if left_tables else left_items))
+        )
+        dropped = bool(table_words) and not set(table_words).issubset(other_words)
+        if dropped or (structured_left and structured_right):
+            reasons.append("table_missing")
+        return reasons
+    if not left_tables:
+        return reasons
+    if len(left_tables) != len(right_tables):
+        reasons.append("table_missing")
+    left_rows = [row for item in left_tables for row in parse_table_rows(item.text)]
+    right_rows = [row for item in right_tables for row in parse_table_rows(item.text)]
+    if _table_shape(left_rows) != _table_shape(right_rows):
+        reasons.append("table_shape")
+    left_cells = [_norm_table_cell(cell) for cell in _table_cells(left_rows)]
+    right_cells = [_norm_table_cell(cell) for cell in _table_cells(right_rows)]
+    if left_cells != right_cells and sorted(left_cells) == sorted(right_cells):
+        reasons.append("table_shift")
+    left_empty = sum(1 for cell in left_cells if not cell)
+    right_empty = sum(1 for cell in right_cells if not cell)
+    if abs(left_empty - right_empty) >= 2:
+        reasons.append("table_empty_cells")
+    paired = (
+        zip(left_tables, right_tables)
+        if len(left_tables) == len(right_tables)
+        else ()
+    )
+    dup = False
+    for left_item, right_item in paired:
+        left_table_cells = [
+            _norm_table_cell(cell)
+            for cell in _table_cells(parse_table_rows(left_item.text))
+        ]
+        right_table_cells = [
+            _norm_table_cell(cell)
+            for cell in _table_cells(parse_table_rows(right_item.text))
+        ]
+        if _table_dup_mismatch(left_table_cells, right_table_cells):
+            dup = True
+            break
+    if dup:
+        reasons.append("table_dup_cells")
+    if left_cells != right_cells and "table_shift" not in reasons and "table_shape" not in reasons:
+        reasons.append("table_shape")
+    return reasons
+
+
+def _repeat_ratio(values: Sequence[str]) -> float:
+    if len(values) < 6:
+        return 0.0
+    top = max(values.count(item) for item in set(values))
+    return top / len(values)
+
+
+def _corruption_reasons(text: str, peer_text: str) -> list[str]:
+    reasons: list[str] = []
+    if _garbled_ratio(text) >= 0.05 and _garbled_ratio(peer_text) < 0.01:
+        reasons.append("garbled")
+    rows = parse_table_rows(text)
+    cells = [cell for cell in _table_cells(rows) if cell]
+    peer_cells = [
+        cell for cell in _table_cells(parse_table_rows(peer_text)) if cell
+    ]
+    if _repeat_ratio(cells) >= 0.5 and _repeat_ratio(peer_cells) < 0.5:
+        reasons.append("repeated_cells")
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    peer_lines = [line.strip() for line in (peer_text or "").splitlines() if line.strip()]
+    if (
+        _repeat_ratio(lines) >= 0.5
+        and _repeat_ratio(peer_lines) < 0.5
+        and "repeated_cells" not in reasons
+    ):
+        reasons.append("repeated_cells")
+    return reasons
+
+
+def needed_compare_reader_ids(
+    settings: Settings,
+    enabled: Sequence,
+    source: str,
+    path: Path,
+    *,
+    sha256: str | None = None,
+) -> list[str]:
+    """Readers whose shadows must be current before a compare report can be reused."""
+    initial = initial_compare_readers(enabled, settings)
+    ids = [reader.id for reader in initial]
+    if _compare_all_readers(settings):
+        return [reader.id for reader in enabled]
+    runs: list[ReaderRun] = []
+    for reader in initial:
+        if not sidecar_is_current(
+            settings, reader.id, source, path, sha256=sha256
+        ):
+            return ids
+        runs.append(_load_sidecar_run(settings, reader.id, source))
+    while True:
+        extra = next_compare_reader(settings, enabled, runs, path)
+        if extra is None:
+            return ids
+        ids.append(extra.id)
+        if not sidecar_is_current(
+            settings, extra.id, source, path, sha256=sha256
+        ):
+            return ids
+        runs.append(_load_sidecar_run(settings, extra.id, source))
+
+
 def _flag_runs(
     source: str,
     runs: Sequence[ReaderRun],
@@ -910,42 +1541,33 @@ def _flag_runs(
     for reason in _consensus_file_reasons(runs):
         if reason not in file_reasons:
             file_reasons.append(reason)
+    successes_for_checks = [run for run in runs if run.doc is not None]
+    for i, left in enumerate(successes_for_checks):
+        if left.doc is None:
+            continue
+        for right in successes_for_checks[i + 1 :]:
+            if right.doc is None:
+                continue
+            for reason in _numeric_drop_reasons(_doc_text(left.doc), _doc_text(right.doc)):
+                if reason not in file_reasons:
+                    file_reasons.append(reason)
+            for reason in _table_compare_reasons(left.doc.items, right.doc.items):
+                if reason not in file_reasons:
+                    file_reasons.append(reason)
+            for reason in _corruption_reasons(_doc_text(left.doc), _doc_text(right.doc)):
+                if reason not in file_reasons:
+                    file_reasons.append(reason)
+            for reason in _corruption_reasons(_doc_text(right.doc), _doc_text(left.doc)):
+                if reason not in file_reasons:
+                    file_reasons.append(reason)
     notes = []
     if not settings.allow_external_calls:
         notes.append("air_gap")
-    for run in runs:
-        license_note = READER_LICENSE_NOTES.get(run.reader_id)
-        if license_note:
-            notes.append(f"{run.reader_id}:{license_note}")
 
     rows: list[dict[str, Any]] = []
     flagged_files = 0
     flagged_pages = 0
     prefer = _agree_prefer_id(runs)
-    if file_reasons:
-        flagged_files = 1
-        rows.append(
-            {
-                "kind": "file_flag",
-                "source": source,
-                "reasons": file_reasons,
-                "notes": notes,
-                "readers": [run.reader_id for run in runs],
-                "samples": _samples_for_file(runs),
-                "agree_prefer": "",
-            }
-        )
-    else:
-        rows.append(
-            {
-                "kind": "file_agree",
-                "source": source,
-                "prefer": prefer,
-                "readers": [run.reader_id for run in runs],
-                "notes": notes,
-            }
-        )
-
     page_maps = {
         run.reader_id: _page_map(run.doc)  # type: ignore[arg-type]
         for run in successes
@@ -968,8 +1590,9 @@ def _flag_runs(
         for run in successes
         if run.doc is not None
     }
-    # Files whose stripped words agree stay off the page queue, except hot pages.
-    inspect_pages = bool(file_reasons)
+    # Inspect pages for empty/table/identifier/corruption flags even when
+    # file-level stripped words agree. word_delta stays a file-level pick.
+    inspect_pages = True
     for page in sorted(pages):
         reasons: list[str] = []
         if inspect_pages:
@@ -989,7 +1612,7 @@ def _flag_runs(
                         left_words=page_words.get((left_run.reader_id, page)),
                         right_words=page_words.get((right_run.reader_id, page)),
                     ):
-                        if reason == "empty_page" and reason not in reasons:
+                        if reason not in reasons and reason != "word_delta":
                             reasons.append(reason)
         if _is_hot_page(source, page, hot_pages) and "hot_page" not in reasons:
             reasons.append("hot_page")
@@ -1005,6 +1628,30 @@ def _flag_runs(
                 "samples": _samples_for_page(runs, page, page_maps=page_maps),
             }
         )
+        for reason in reasons:
+            if reason not in file_reasons and reason != "hot_page":
+                file_reasons.append(reason)
+    file_row: dict[str, Any]
+    if file_reasons:
+        flagged_files = 1
+        file_row = {
+            "kind": "file_flag",
+            "source": source,
+            "reasons": file_reasons,
+            "notes": notes,
+            "readers": [run.reader_id for run in runs],
+            "samples": _samples_for_file(runs),
+            "agree_prefer": "",
+        }
+    else:
+        file_row = {
+            "kind": "file_agree",
+            "source": source,
+            "prefer": prefer,
+            "readers": [run.reader_id for run in runs],
+            "notes": notes,
+        }
+    rows.insert(0, file_row)
     return rows, flagged_files, flagged_pages
 
 
@@ -1117,11 +1764,14 @@ def _compare_readers(
         for path in pdfs:
             source = normalize_source(path)
             sha256 = fingerprints[source][0]
-            if not enabled or any(
+            needed = needed_compare_reader_ids(
+                settings, enabled, source, path, sha256=sha256
+            )
+            if not needed or any(
                 not sidecar_is_current(
-                    settings, reader.id, source, path, sha256=sha256
+                    settings, reader_id, source, path, sha256=sha256
                 )
-                for reader in enabled
+                for reader_id in needed
             ):
                 reuse_all = False
                 break
@@ -1181,14 +1831,18 @@ def _compare_readers(
         "from_sidecars": from_sidecars,
         "force": force,
         "compare_rule": "stripped_words",
-        "agree_prefer": PDF_READER_PREFERENCE[0],
+        "agree_prefer": current_pdf_reader_preference()[0],
         "allow_external_calls": settings.allow_external_calls,
         "air_gap": (not settings.allow_external_calls),
-        "license_notes": READER_LICENSE_NOTES,
         "skipped_readers": skipped,
         "hot_pages": [{"file": name, "page": page} for name, page in hot_pages],
         "llm_shortlist": False,
         "llm_model": "",
+        "compare_all_readers": _compare_all_readers(settings),
+        "table_capable_readers": list(
+            getattr(settings, "table_capable_readers", ()) or ()
+        ),
+        "pdf_reader_preference": list(current_pdf_reader_preference()),
     }
 
     rows = ReportRows(header)
@@ -1206,7 +1860,21 @@ def _compare_readers(
                 source = normalize_source(path)
                 runs: list[ReaderRun] = []
                 if from_sidecars:
-                    reader_ids = [reader.id for reader in enabled]
+                    needed = set(
+                        needed_compare_reader_ids(
+                            settings,
+                            enabled,
+                            source,
+                            path,
+                            sha256=fingerprints.get(source, (None,))[0],
+                        )
+                    )
+                    reader_ids = [
+                        reader.id
+                        for reader in enabled
+                        if reader.id in needed
+                        or sidecar_path(settings, reader.id, source).is_file()
+                    ]
                     if not reader_ids:
                         # Fall back to any PDF reader that already wrote a sidecar.
                         reader_ids = [
@@ -1215,6 +1883,13 @@ def _compare_readers(
                             if ".pdf" in reader.extensions
                             and sidecar_path(settings, reader.id, source).is_file()
                         ]
+                    reader_ids = [
+                        reader_id
+                        for reader_id in reader_ids
+                        if sidecar_path(settings, reader_id, source).is_file()
+                    ]
+                    if not reader_ids:
+                        continue
                     for reader_id in reader_ids:
                         step += 1
                         notify(
@@ -1230,7 +1905,13 @@ def _compare_readers(
                         rows._append(_metrics_row(source, run))
                 else:
                     sha256, mtime, size = fingerprints[source]
-                    for reader in enabled:
+                    pending = list(initial_compare_readers(enabled, settings))
+                    seen_ids: set[str] = set()
+                    while pending:
+                        reader = pending.pop(0)
+                        if reader.id in seen_ids:
+                            continue
+                        seen_ids.add(reader.id)
                         step += 1
                         if not force and sidecar_is_current(
                             settings, reader.id, source, path, sha256=sha256
@@ -1246,6 +1927,12 @@ def _compare_readers(
                             run = _load_sidecar_run(settings, reader.id, source)
                             runs.append(run)
                             rows._append(_metrics_row(source, run))
+                            if not pending:
+                                extra = next_compare_reader(
+                                    settings, enabled, runs, path
+                                )
+                                if extra is not None:
+                                    pending.append(extra)
                             continue
                         if not runs_in_worker(reader, timeout_s) and active_reader is not reader:
                             cleanup.close()
@@ -1288,6 +1975,12 @@ def _compare_readers(
                         run.wall_s = time.perf_counter() - started
                         runs.append(run)
                         rows._append(_metrics_row(source, run))
+                        if not pending:
+                            extra = next_compare_reader(
+                                settings, enabled, runs, path
+                            )
+                            if extra is not None:
+                                pending.append(extra)
 
                 file_rows, file_n, page_n = _flag_runs(
                     source, runs, settings=settings, hot_pages=hot_pages
@@ -1335,6 +2028,9 @@ def _compare_readers(
         if report_path is None:
             prune_old_diff_reports(out.parent, out)
 
+        from grain.readers.review import route_compare_flags_to_review
+
+        route_compare_flags_to_review(settings, rows)
         spool.pop_all()
         return CompareResult(
             report_path=out,

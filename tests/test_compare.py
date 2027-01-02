@@ -1047,6 +1047,447 @@ class StreamingReportTests(unittest.TestCase):
         self.assertGreaterEqual(probes["n"], 2)
         self.assertFalse(second.rows[0].get("llm_shortlist"))
 
+    def test_numeric_drop_flags_when_word_jaccard_passes(self):
+        shared = "Bill of lading carrier north dock lockout procedure " * 20
+        left = _ItemsPdf(
+            "cmp-num-a",
+            (MillItem(kind="paragraph", text=shared + " Weight 1840 kg", locator=1),),
+        )
+        right = _ItemsPdf(
+            "cmp-num-b",
+            (MillItem(kind="paragraph", text=shared, locator=1),),
+        )
+        reasons = _compare_stub_reasons(self, left, right, "bol-num.pdf")
+        self.assertIn("numeric_drop", reasons)
+
+    def test_table_structure_flags_known_bol_faults(self):
+        good = (
+            "| SKU | Qty | Weight |\n|---|---|---|\n"
+            "| AB-100 | 12 | 40 |\n| CD-200 | 4 | 18 |\n| EF-300 | 9 | 22 |"
+        )
+        missing_row = (
+            "| SKU | Qty | Weight |\n|---|---|---|\n"
+            "| AB-100 | 12 | 40 |\n| CD-200 | 4 | 18 |"
+        )
+        shifted = (
+            "| SKU | Qty | Weight |\n|---|---|---|\n"
+            "| 12 | AB-100 | 40 |\n| 4 | CD-200 | 18 |\n| 9 | EF-300 | 22 |"
+        )
+        empty_cells = (
+            "| SKU | Qty | Weight |\n|---|---|---|\n"
+            "| AB-100 |  |  |\n| CD-200 |  |  |\n| EF-300 | 9 | 22 |"
+        )
+        duplicated = (
+            "| SKU | Qty | Weight |\n|---|---|---|\n"
+            "| AB-100 | 12 | 40 |\n| AB-100 | 12 | 40 |\n| AB-100 | 12 | 40 |"
+        )
+        left = _ItemsPdf(
+            "cmp-tbl-a",
+            (MillItem(kind="table", text=good, locator=1, headings=("BOL",)),),
+        )
+        for reader_id, table, expected in (
+            ("cmp-tbl-miss", missing_row, "table_shape"),
+            ("cmp-tbl-shift", shifted, "table_shift"),
+            ("cmp-tbl-empty", empty_cells, "table_empty_cells"),
+            ("cmp-tbl-dup", duplicated, "table_dup_cells"),
+        ):
+            with self.subTest(reader_id=reader_id):
+                right = _ItemsPdf(
+                    reader_id,
+                    (MillItem(kind="table", text=table, locator=1, headings=("BOL",)),),
+                )
+                reasons = _compare_stub_reasons(self, left, right, f"{reader_id}.pdf")
+                self.assertIn(expected, reasons)
+
+        no_table = _ItemsPdf(
+            "cmp-tbl-none",
+            (MillItem(kind="heading", text="BOL", locator=1, headings=("BOL",)),),
+        )
+        reasons = _compare_stub_reasons(self, left, no_table, "bol-missing-table.pdf")
+        self.assertIn("table_missing", reasons)
+
+    def test_garbled_and_repeated_boilerplate_flag(self):
+        clean = "Lockout tagout permit retained for one year. " * 8
+        garbled = _ItemsPdf(
+            "cmp-garbled",
+            (MillItem(kind="paragraph", text=clean + ("\ufffd" * 40), locator=1),),
+        )
+        peer = _ItemsPdf(
+            "cmp-clean",
+            (MillItem(kind="paragraph", text=clean, locator=1),),
+        )
+        reasons = _compare_stub_reasons(self, garbled, peer, "garbled.pdf")
+        self.assertIn("garbled", reasons)
+
+        repeated = _ItemsPdf(
+            "cmp-repeat",
+            (
+                MillItem(
+                    kind="paragraph",
+                    text="\n".join(["CONFIDENTIAL COPY"] * 8 + ["actual row"]),
+                    locator=1,
+                ),
+            ),
+        )
+        reasons = _compare_stub_reasons(self, repeated, peer, "repeat.pdf")
+        self.assertIn("repeated_cells", reasons)
+
+    def test_tiered_compare_escalates_on_tables_and_all_readers_runs_every_reader(self):
+        plain_a = _StubPdf("cmp-tier-a", "Plain lockout procedure text " * 12)
+        plain_b = _StubPdf("cmp-tier-b", "Plain lockout procedure text " * 12)
+        plain_c = _StubPdf("cmp-tier-c", "Plain lockout procedure text " * 12)
+        for reader in (plain_a, plain_b, plain_c):
+            register_reader(reader)
+            self.addCleanup(unregister_reader, reader.id)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "plain.pdf").write_bytes(b"%PDF-1.4 stub")
+            settings = _settings(root)
+            compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-tier-a,cmp-tier-b,cmp-tier-c",
+                disable_raw="",
+                report_path=root / "plain.jsonl",
+            )
+            self.assertEqual(plain_a.calls, ["cmp-tier-a"])
+            self.assertEqual(plain_b.calls, ["cmp-tier-b"])
+            self.assertEqual(plain_c.calls, [])
+
+            table_a = _ItemsPdf(
+                "cmp-tier-ta",
+                (
+                    MillItem(
+                        kind="table",
+                        text="| SKU | Qty |\n|---|---|\n| AB-100 | 12 |",
+                        locator=1,
+                    ),
+                ),
+            )
+            table_b = _ItemsPdf(
+                "cmp-tier-tb",
+                (
+                    MillItem(
+                        kind="table",
+                        text="| SKU | Qty |\n|---|---|\n| AB-100 | 12 |",
+                        locator=1,
+                    ),
+                ),
+            )
+            table_c = _ItemsPdf(
+                "cmp-tier-tc",
+                (
+                    MillItem(
+                        kind="table",
+                        text="| SKU | Qty |\n|---|---|\n| AB-100 | 12 |",
+                        locator=1,
+                    ),
+                ),
+            )
+            for reader in (table_a, table_b, table_c):
+                register_reader(reader)
+                self.addCleanup(unregister_reader, reader.id)
+            (raw / "plain.pdf").unlink()
+            (raw / "table.pdf").write_bytes(b"%PDF-1.4 table")
+            compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-tier-ta,cmp-tier-tb,cmp-tier-tc",
+                disable_raw="",
+                report_path=root / "table.jsonl",
+            )
+            self.assertEqual(table_c.calls, ["cmp-tier-tc"])
+
+            all_a = _StubPdf("cmp-all-a", "Plain lockout procedure text " * 12)
+            all_b = _StubPdf("cmp-all-b", "Plain lockout procedure text " * 12)
+            all_c = _StubPdf("cmp-all-c", "Plain lockout procedure text " * 12)
+            for reader in (all_a, all_b, all_c):
+                register_reader(reader)
+                self.addCleanup(unregister_reader, reader.id)
+            (raw / "table.pdf").unlink()
+            (raw / "all.pdf").write_bytes(b"%PDF-1.4 all")
+            compare_readers(
+                replace(settings, compare_all_readers=True),
+                readers_raw=".pdf:cmp-all-a,cmp-all-b,cmp-all-c",
+                disable_raw="",
+                report_path=root / "all.jsonl",
+            )
+            self.assertEqual(all_c.calls, ["cmp-all-c"])
+
+    def test_reuse_path_escalates_when_cached_readers_disagree(self):
+        left = _StubPdf("cmp-esc-a", "Alpha lockout procedure text " * 12)
+        mid = _StubPdf("cmp-esc-b", "Beta lockout procedure text " * 12)
+        extra = _StubPdf("cmp-esc-c", "Alpha lockout procedure text " * 12)
+        for reader in (left, mid, extra):
+            register_reader(reader)
+            self.addCleanup(unregister_reader, reader.id)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "esc.pdf").write_bytes(b"%PDF-1.4 stub")
+            settings = _settings(root)
+            compare_readers(
+                replace(settings, compare_all_readers=True),
+                readers_raw=".pdf:cmp-esc-a,cmp-esc-b",
+                disable_raw="",
+                report_path=root / "seed.jsonl",
+                force=True,
+            )
+            left.calls.clear()
+            mid.calls.clear()
+            extra.calls.clear()
+            compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-esc-a,cmp-esc-b,cmp-esc-c",
+                disable_raw="",
+                report_path=root / "esc.jsonl",
+            )
+            self.assertEqual(left.calls, [])
+            self.assertEqual(mid.calls, [])
+            self.assertEqual(extra.calls, ["cmp-esc-c"])
+
+    def test_tiered_compare_stops_after_one_successful_escalation(self):
+        readers = [
+            _ItemsPdf(
+                f"cmp-cap-{name}",
+                (
+                    MillItem(
+                        kind="table",
+                        text="| SKU | Qty |\n|---|---|\n| AB-100 | 12 |",
+                        locator=1,
+                    ),
+                ),
+            )
+            for name in ("a", "b", "c", "d")
+        ]
+        for reader in readers:
+            register_reader(reader)
+            self.addCleanup(unregister_reader, reader.id)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "cap.pdf").write_bytes(b"%PDF-1.4 table")
+            compare_readers(
+                _settings(root),
+                readers_raw=".pdf:cmp-cap-a,cmp-cap-b,cmp-cap-c,cmp-cap-d",
+                disable_raw="",
+                report_path=root / "cap.jsonl",
+            )
+        self.assertEqual(readers[0].calls, ["cmp-cap-a"])
+        self.assertEqual(readers[1].calls, ["cmp-cap-b"])
+        self.assertEqual(readers[2].calls, ["cmp-cap-c"])
+        self.assertEqual(readers[3].calls, [])
+
+    def test_from_sidecars_skips_tiered_readers_that_never_ran(self):
+        left = _StubPdf("cmp-side-a", "Plain lockout procedure text " * 12)
+        mid = _StubPdf("cmp-side-b", "Plain lockout procedure text " * 12)
+        extra = _StubPdf("cmp-side-c", "Plain lockout procedure text " * 12)
+        for reader in (left, mid, extra):
+            register_reader(reader)
+            self.addCleanup(unregister_reader, reader.id)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "side.pdf").write_bytes(b"%PDF-1.4 stub")
+            settings = _settings(root)
+            first = compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-side-a,cmp-side-b,cmp-side-c",
+                disable_raw="",
+                report_path=root / "first.jsonl",
+            )
+            self.assertEqual(extra.calls, [])
+            second = compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-side-a,cmp-side-b,cmp-side-c",
+                disable_raw="",
+                report_path=root / "second.jsonl",
+                from_sidecars=True,
+            )
+        self.assertEqual(first.flagged_files, 0)
+        self.assertEqual(second.flagged_files, 0)
+        metrics = [row["reader_id"] for row in second.rows if row.get("kind") == "metrics"]
+        self.assertEqual(metrics, ["cmp-side-a", "cmp-side-b"])
+        self.assertFalse(
+            any("reader_error" in (row.get("reasons") or []) for row in second.rows)
+        )
+
+    def test_page_numeric_drop_flags_when_file_words_agree(self):
+        shared = "Bill of lading carrier north dock lockout procedure " * 8
+        left = _ItemsPdf(
+            "cmp-page-num-a",
+            (
+                MillItem(kind="paragraph", text=shared + " Weight 1840 kg", locator=1),
+                MillItem(kind="paragraph", text=shared, locator=2),
+            ),
+        )
+        right = _ItemsPdf(
+            "cmp-page-num-b",
+            (
+                MillItem(kind="paragraph", text=shared, locator=1),
+                MillItem(kind="paragraph", text=shared + " Weight 1840 kg", locator=2),
+            ),
+        )
+        register_reader(left)
+        register_reader(right)
+        self.addCleanup(unregister_reader, left.id)
+        self.addCleanup(unregister_reader, right.id)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "bol-page-num.pdf").write_bytes(b"%PDF-1.4 stub")
+            result = compare_readers(
+                _settings(root),
+                readers_raw=".pdf:cmp-page-num-a,cmp-page-num-b",
+                disable_raw="",
+                report_path=root / "diff.jsonl",
+            )
+        reasons = [
+            reason
+            for row in result.rows
+            for reason in (row.get("reasons") or [])
+        ]
+        self.assertIn("numeric_drop", reasons)
+        kinds = [row.get("kind") for row in result.rows]
+        self.assertIn("file_flag", kinds)
+        self.assertNotIn("file_agree", kinds)
+        self.assertGreaterEqual(result.flagged_files, 1)
+
+    def test_dropped_small_quantity_flags_numeric_drop(self):
+        shared = "Bill of lading carrier north dock lockout procedure " * 20
+        left = _ItemsPdf(
+            "cmp-qty-a",
+            (MillItem(kind="paragraph", text=shared + " Qty 12", locator=1),),
+        )
+        right = _ItemsPdf(
+            "cmp-qty-b",
+            (MillItem(kind="paragraph", text=shared, locator=1),),
+        )
+        reasons = _compare_stub_reasons(self, left, right, "bol-qty.pdf")
+        self.assertIn("numeric_drop", reasons)
+
+    def test_page_numbers_and_grouped_thousands_do_not_flag_numeric_drop(self):
+        shared = "Bill of lading carrier north dock lockout procedure " * 20
+        left = _ItemsPdf(
+            "cmp-page-no-a",
+            (
+                MillItem(
+                    kind="paragraph",
+                    text=shared + " Weight 1,840 kg\n12",
+                    locator=1,
+                ),
+            ),
+        )
+        right = _ItemsPdf(
+            "cmp-page-no-b",
+            (MillItem(kind="paragraph", text=shared + " Weight 1840 kg", locator=1),),
+        )
+        reasons = _compare_stub_reasons(self, left, right, "bol-page-no.pdf")
+        self.assertNotIn("numeric_drop", reasons)
+
+    def test_agreed_repeated_boilerplate_does_not_flag(self):
+        repeated = "\n".join(["CONFIDENTIAL COPY"] * 8 + ["actual row"])
+        left = _ItemsPdf(
+            "cmp-repeat-a",
+            (MillItem(kind="paragraph", text=repeated, locator=1),),
+        )
+        right = _ItemsPdf(
+            "cmp-repeat-b",
+            (MillItem(kind="paragraph", text=repeated, locator=1),),
+        )
+        reasons = _compare_stub_reasons(self, left, right, "repeat-agree.pdf")
+        self.assertNotIn("repeated_cells", reasons)
+
+    def test_reuse_rejects_changed_pdf_reader_preference(self):
+        left = _StubPdf("cmp-pref-a", "Plain lockout procedure text " * 12)
+        right = _StubPdf("cmp-pref-b", "Plain lockout procedure text " * 12)
+        for reader in (left, right):
+            register_reader(reader)
+            self.addCleanup(unregister_reader, reader.id)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "pref.pdf").write_bytes(b"%PDF-1.4 stub")
+            settings = _settings(root)
+            first = compare_readers(
+                settings,
+                readers_raw=".pdf:cmp-pref-a,cmp-pref-b",
+                disable_raw="",
+                report_path=root / "pref.jsonl",
+            )
+            self.assertEqual(first.rows[0].get("pdf_reader_preference")[0], "docling")
+            left.calls.clear()
+            right.calls.clear()
+            second = compare_readers(
+                replace(
+                    settings,
+                    pdf_reader_preference=(
+                        "pypdf",
+                        "docling",
+                        "marker",
+                        "mineru",
+                        "pymupdf4llm",
+                        "unstructured",
+                    ),
+                ),
+                readers_raw=".pdf:cmp-pref-a,cmp-pref-b",
+                disable_raw="",
+                report_path=root / "pref.jsonl",
+            )
+        self.assertEqual(second.rows[0].get("pdf_reader_preference")[0], "pypdf")
+        self.assertEqual(left.calls, [])
+        self.assertEqual(right.calls, [])
+
+
+class _ItemsPdf:
+    extensions = frozenset({".pdf"})
+
+    def __init__(self, reader_id: str, items: tuple[MillItem, ...]) -> None:
+        self.id = reader_id
+        self._items = items
+        self.calls: list[str] = []
+
+    def available(self) -> bool:
+        return True
+
+    def read(self, path: Path) -> MillDocument:
+        self.calls.append(self.id)
+        return MillDocument(
+            source=str(path),
+            reader_id=self.id,
+            locator_type="page",
+            items=self._items,
+        )
+
+
+def _compare_stub_reasons(test, left, right, name: str) -> list[str]:
+    register_reader(left)
+    register_reader(right)
+    test.addCleanup(unregister_reader, left.id)
+    test.addCleanup(unregister_reader, right.id)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        raw = root / "raw"
+        raw.mkdir()
+        (raw / name).write_bytes(b"%PDF-1.4 stub")
+        result = compare_readers(
+            _settings(root),
+            readers_raw=f".pdf:{left.id},{right.id}",
+            disable_raw="",
+            report_path=root / "diff.jsonl",
+        )
+    reasons: list[str] = []
+    for row in result.rows:
+        for reason in row.get("reasons") or []:
+            if reason not in reasons:
+                reasons.append(reason)
+    return reasons
+
 
 if __name__ == "__main__":
     unittest.main()

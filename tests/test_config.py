@@ -82,6 +82,19 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.mineru_tier, "standard")
         self.assertEqual(settings.mineru_ocr_mode, "auto")
         self.assertEqual(settings.mineru_image_dir, "")
+        self.assertEqual(
+            settings.pdf_reader_preference,
+            ("docling", "marker", "mineru", "pymupdf4llm", "pypdf", "unstructured"),
+        )
+        self.assertEqual(settings.pdf_reader_preference[-1], "unstructured")
+        self.assertEqual(spec_for("PDF_READER_PREFERENCE").gui_section, "ingest")
+        self.assertTrue(spec_for("PDF_READER_PREFERENCE").requires_rebuild)
+        self.assertFalse(spec_for("COMPARE_ALL_READERS").requires_rebuild)
+        self.assertEqual(
+            settings.table_capable_readers,
+            ("docling", "marker", "mineru", "pymupdf4llm", "unstructured"),
+        )
+        self.assertEqual(spec_for("TABLE_CAPABLE_READERS").gui_section, "ingest")
         self.assertEqual(spec_for("OCR_DPI").gui_section, "ingest")
         self.assertTrue(spec_for("OCR_LANGUAGES").requires_rebuild)
         self.assertTrue(spec_for("UNSTRUCTURED_STRATEGY").requires_rebuild)

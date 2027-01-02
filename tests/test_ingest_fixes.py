@@ -530,6 +530,59 @@ class IngestFixTests(unittest.TestCase):
                     ).run()
                 self.assertEqual(calls, [(5, allow)])
 
+    def test_incremental_ingest_compares_new_pdf_only(self):
+        reads: list[str] = []
+
+        class _CountPdf:
+            extensions = frozenset({".pdf"})
+
+            def __init__(self, reader_id: str, text: str) -> None:
+                self.id = reader_id
+                self._text = text
+
+            def available(self) -> bool:
+                return True
+
+            def read(self, path: Path) -> MillDocument:
+                reads.append(f"{self.id}:{path.name}")
+                return MillDocument(
+                    source=str(path),
+                    reader_id=self.id,
+                    locator_type="page",
+                    items=(MillItem(kind="paragraph", text=self._text, locator=1),),
+                )
+
+        register_reader(_CountPdf("ing-cmp-a", "Alpha ingest compare lockout."))
+        register_reader(_CountPdf("ing-cmp-b", "Beta ingest compare lockout."))
+        self.addCleanup(unregister_reader, "ing-cmp-a")
+        self.addCleanup(unregister_reader, "ing-cmp-b")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = _settings(
+                root,
+                readers=("ing-cmp-a", "ing-cmp-b"),
+                pdf_reader_fallback="",
+            )
+            settings.raw_docs_dir.mkdir(parents=True)
+            settings.lance_dir.mkdir(parents=True)
+            first = settings.raw_docs_dir / "one.pdf"
+            first.write_bytes(b"%PDF-1.4 one\n")
+            store = open_store_for_write(settings)
+            Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run(
+                rebuild=True
+            )
+            reads.clear()
+            Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run(
+                rebuild=False
+            )
+            self.assertEqual(reads, [])
+            extra = settings.raw_docs_dir / "two.pdf"
+            extra.write_bytes(b"%PDF-1.4 two\n")
+            Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run(
+                rebuild=False
+            )
+            self.assertEqual(reads, ["ing-cmp-a:two.pdf", "ing-cmp-b:two.pdf"])
+
 
 if __name__ == "__main__":
     unittest.main()

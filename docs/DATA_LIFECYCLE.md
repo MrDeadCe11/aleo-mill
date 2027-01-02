@@ -100,7 +100,7 @@ Storage is `CorpusStore` only: LanceDB holds `spans`, and SQLite WAL `state.db` 
 
 ### Compare cache
 
-- **Location:** `corpora/<id>/compare_cache/<doc_sha256>-<reader_id>-<reader_cfg_hash>.json`, written by `compare_readers` (CLI `compare-readers`, GUI Compare, rebuild bakeoff).
+- **Location:** `corpora/<id>/compare_cache/<doc_sha256>-<reader_id>-<reader_cfg_hash>.json`, written by `compare_readers` (CLI `compare-readers`, GUI Compare, rebuild bakeoff, and incremental ingest of new or changed PDFs). Default compare runs the primary reader plus `pypdf`, then one reader from `TABLE_CAPABLE_READERS` when tables, scans, or word/number/page disagreement appear. Escalation follows `PDF_READER_PREFERENCE` and tries the next reader only if that escalated reader crashes or times out. `COMPARE_ALL_READERS=true` runs every enabled reader.
 - **Contents:** as parse cache, plus source sha256, mtime, size and reader config hash.
 - **Sensitivity:** Content. **Permissions:** `0600`.
 - **Retention:** reused while current. A failed rebuild leaves the live cache in place. The orphan sweep at the end of a successful full ingest removes hashes absent from the scanned root. The bakeoff regenerates compare files as needed. `maintenance purge` keeps blobs whose content is still on disk under the root or belongs to a live document, so shadows made before ingest survive.

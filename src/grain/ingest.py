@@ -862,8 +862,9 @@ class Ingestor:
         *,
         on_status: Callable[[str], None] | None = None,
         on_progress: ProgressFn | None = None,
+        rebuild: bool = True,
     ) -> bool:
-        """Run all enabled PDF readers on rebuild. Incremental ingest reuses current shadows."""
+        """Compare PDF readers for rebuild, or for new/changed files on incremental ingest."""
         if self.reader is not read_document:
             return False
         pdfs = [path for path in files if path.suffix.lower() == ".pdf"]
@@ -875,8 +876,9 @@ class Ingestor:
         max_bytes = int(self.settings.ingest_max_file_bytes or 0)
         eligible: list[Path] = []
         for path in pdfs:
+            source = normalize_source(path)
             entry = file_review_for(
-                review, normalize_source(path), raw_docs_dir=self.settings.raw_docs_dir
+                review, source, raw_docs_dir=self.settings.raw_docs_dir
             )
             if entry is not None and entry.skip_index:
                 continue
@@ -886,6 +888,35 @@ class Ingestor:
                 except OSError:
                     continue
                 if size > max_bytes:
+                    continue
+            if not rebuild:
+                try:
+                    sha256, _mtime, _size = file_fingerprint(path)
+                except OSError:
+                    continue
+                existing = self.store.get_manifest(source)
+                if existing is None and self.plan is not None:
+                    from grain.changes import CHANGE_RENAME
+                    from grain.store.corpus import source_key_to_path
+
+                    for op in self.plan.ops:
+                        if op.kind != CHANGE_RENAME or not op.new_key:
+                            continue
+                        new_host = source_key_to_path(op.new_key, self.store._roots)
+                        if normalize_source(new_host) == source:
+                            old_host = source_key_to_path(
+                                op.source_key, self.store._roots
+                            )
+                            existing = self.store.get_manifest(
+                                normalize_source(old_host)
+                            )
+                            break
+                if (
+                    existing is not None
+                    and str(existing.sha256 or "") == sha256
+                    and existing.status
+                    in {MANIFEST_STATUS_OK, MANIFEST_STATUS_DUPLICATE}
+                ):
                     continue
             eligible.append(path)
         if not eligible:
@@ -915,8 +946,45 @@ class Ingestor:
             paths=eligible,
             on_status=on_status,
             on_progress=on_progress,
-            force=True,
+            force=rebuild,
         )
+        if not rebuild:
+            # Subset compare writes a report for `eligible` only and would
+            # otherwise replace the corpus-wide Compare/review report.
+            from grain.compare import sidecar_path
+
+            report_paths: list[Path] = []
+            for path in corpus_files(self.settings.raw_docs_dir):
+                if path.suffix.lower() != ".pdf":
+                    continue
+                source = normalize_source(path)
+                entry = file_review_for(
+                    review, source, raw_docs_dir=self.settings.raw_docs_dir
+                )
+                if entry is not None and entry.skip_index:
+                    continue
+                if max_bytes > 0:
+                    try:
+                        size = path.stat().st_size
+                    except OSError:
+                        continue
+                    if size > max_bytes:
+                        continue
+                if any(
+                    sidecar_path(self.settings, reader.id, source).is_file()
+                    for reader in enabled
+                ):
+                    report_paths.append(path)
+            if report_paths:
+                compare_readers(
+                    self.settings,
+                    readers_raw=readers_raw,
+                    disable_raw=disable_raw,
+                    paths=report_paths,
+                    on_status=on_status,
+                    on_progress=on_progress,
+                    from_sidecars=True,
+                )
         return True
 
     def _prepare_pdf_readers(self, files: list[Path], review) -> None:
@@ -1401,16 +1469,21 @@ class Ingestor:
         if self.reader is read_document:
             self._prepare_pdf_readers(files, review)
         drop_stale_write_temps(structure_root(self.settings))
+        # Hashes whose canonical copy this batch may drop.
+        touched: set[str] = set()
         if rebuild:
             self.store.rebuild()
             self._run_rebuild_bakeoff(
-                files, on_status=on_status, on_progress=on_progress
+                files, on_status=on_status, on_progress=on_progress, rebuild=True
             )
         else:
             self._require_matching_stamp()
-        # Hashes whose canonical copy this batch may drop.
-        touched: set[str] = set()
+            self._run_rebuild_bakeoff(
+                files, on_status=on_status, on_progress=on_progress, rebuild=False
+            )
+        review = load_review(self.settings)
         if self.plan is not None:
+            self._follow_renames(review)
             for op in self.plan.ops:
                 for key in (op.source_key, op.new_key):
                     entry = self.store.get_manifest(key) if key else None
@@ -1667,7 +1740,10 @@ class Ingestor:
             prefer_matches = (
                 not preferred_reader
                 or existing is None
-                or existing.reader == preferred_reader
+                or (
+                    existing.reader == preferred_reader
+                    and not existing.fallback_from
+                )
             )
             unchanged = (
                 existing is not None
@@ -1687,7 +1763,10 @@ class Ingestor:
                 if (
                     sidecar
                     and preferred_reader
-                    and str(sidecar.get("reader_id") or "") != preferred_reader
+                    and (
+                        str(sidecar.get("reader_id") or "") != preferred_reader
+                        or str(sidecar.get("fallback_from") or "")
+                    )
                 ):
                     sidecar = {}
             sidecar_ready = (
@@ -1823,11 +1902,22 @@ class Ingestor:
                     pages = mill_document_to_pages(doc)
                     reader_id = doc.reader_id
                     fallback_from = doc.fallback_from
-                    suffix = (
-                        f" [{reader_id} fallback from {fallback_from}]"
-                        if fallback_from
-                        else f" [{reader_id}]"
-                    )
+                    if fallback_from and fallback_from != reader_id:
+                        preferred = preferred_reader
+                        if not preferred:
+                            enabled = enabled_readers_for_path(
+                                Path(source),
+                                readers_raw=readers_raw,
+                                disable_raw=disable_raw,
+                                allow_external_calls=self.settings.allow_external_calls,
+                            )
+                            preferred = enabled[0].id if enabled else reader_id
+                        if reader_id == preferred:
+                            suffix = f" [{reader_id}; filled from {fallback_from}]"
+                        else:
+                            suffix = f" [{reader_id} fallback from {fallback_from}]"
+                    else:
+                        suffix = f" [{reader_id}]"
                     notify(
                         on_status,
                         on_progress,

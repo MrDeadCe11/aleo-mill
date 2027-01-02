@@ -53,6 +53,12 @@ DEFAULT_RETRIEVE_MAX_PER_SOURCE = 3
 DEFAULT_LLM_TEMPERATURE = 0.1
 DEFAULT_LLM_MAX_TOKENS = 512
 DEFAULT_PDF_READER_FALLBACK = "pypdf"
+DEFAULT_PDF_READER_PREFERENCE = (
+    "docling,marker,mineru,pymupdf4llm,pypdf,unstructured"
+)
+DEFAULT_TABLE_CAPABLE_READERS = (
+    "docling,marker,mineru,pymupdf4llm,unstructured"
+)
 DEFAULT_OCR_LANGUAGES = "eng"
 DEFAULT_OCR_DPI = 200
 DEFAULT_UNSTRUCTURED_STRATEGY = "auto"
@@ -128,6 +134,9 @@ class Settings:
     readers: tuple[str, ...] = ()  # empty = all registered; else allow-list
     readers_disable: tuple[str, ...] = ()
     pdf_reader_fallback: str = DEFAULT_PDF_READER_FALLBACK
+    pdf_reader_preference: tuple[str, ...] = tuple(
+        DEFAULT_PDF_READER_PREFERENCE.split(",")
+    )
     ocr_languages: str = DEFAULT_OCR_LANGUAGES
     ocr_dpi: int = DEFAULT_OCR_DPI
     docling_artifacts_path: str = ""
@@ -136,6 +145,10 @@ class Settings:
     mineru_tier: str = DEFAULT_MINERU_TIER
     mineru_ocr_mode: str = DEFAULT_MINERU_OCR_MODE
     mineru_image_dir: str = ""
+    compare_all_readers: bool = False
+    table_capable_readers: tuple[str, ...] = tuple(
+        DEFAULT_TABLE_CAPABLE_READERS.split(",")
+    )
     filter_min_score: float = DEFAULT_FILTER_MIN_SCORE
     reader_timeout_s: int = 0  # ingest and compare; 0 disables the deadline
     filter_overlap_weight: float = DEFAULT_FILTER_OVERLAP_WEIGHT
@@ -187,6 +200,23 @@ def parse_reader_ids(raw: str | None) -> tuple[str, ...]:
         if token and token not in out:
             out.append(token)
     return tuple(out)
+
+
+def parse_table_capable_readers(raw: str | None) -> tuple[str, ...]:
+    """Readers that can escalate a tiered compare. Empty uses the default set."""
+    ids = parse_reader_ids(raw)
+    if ids:
+        return ids
+    return parse_reader_ids(DEFAULT_TABLE_CAPABLE_READERS)
+
+
+def parse_pdf_reader_preference(raw: str | None) -> tuple[str, ...]:
+    """PDF reader rank. Empty uses the default with unstructured last."""
+    ids = list(parse_reader_ids(raw) or parse_reader_ids(DEFAULT_PDF_READER_PREFERENCE))
+    for name in parse_reader_ids(DEFAULT_PDF_READER_PREFERENCE):
+        if name not in ids:
+            ids.append(name)
+    return tuple(ids)
 
 
 def parse_pdf_reader_fallback(raw: str | None) -> str:
@@ -529,6 +559,14 @@ def _validate_readers(raw: str) -> str:
     return _csv(parse_reader_ids(raw))
 
 
+def _validate_pdf_preference(raw: str) -> str:
+    return _csv(parse_pdf_reader_preference(raw))
+
+
+def _validate_table_capable(raw: str) -> str:
+    return _csv(parse_table_capable_readers(raw))
+
+
 def _validate_context_window(raw: str) -> str:
     if not raw.strip():
         return ""
@@ -672,6 +710,11 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
           "PDF fallback ('none' disables)", "str", DEFAULT_PDF_READER_FALLBACK,
           requires_rebuild=True, gui_section="ingest", reload_runtime=True,
           validate_fn=_validate_pdf_fallback),
+    _spec("PDF_READER_PREFERENCE", "pdf_reader_preference", "readers",
+          "PDF reader order (unstructured last by default)", "csv",
+          DEFAULT_PDF_READER_PREFERENCE, requires_rebuild=True,
+          gui_section="ingest", reload_runtime=True,
+          validate_fn=_validate_pdf_preference),
     _spec("READERS", "readers", "readers", "Reader allow-list", "csv", "",
           requires_rebuild=True, gui_section="readers", gui_widget="readers",
           reload_runtime=True, validate_fn=_validate_readers),
@@ -704,6 +747,14 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
     _spec("MINERU_IMAGE_DIR", "mineru_image_dir", "readers",
           "MinerU image dir (blank = scratch)", "str", "",
           requires_rebuild=True, gui_section="ingest", reload_runtime=True),
+    _spec("COMPARE_ALL_READERS", "compare_all_readers", "ingest",
+          "Compare every enabled PDF reader (off = tiered)", "bool", "false",
+          gui_section="ingest", gui_widget="checkbox",
+          reload_runtime=True),
+    _spec("TABLE_CAPABLE_READERS", "table_capable_readers", "readers",
+          "Readers used for compare escalation", "csv",
+          DEFAULT_TABLE_CAPABLE_READERS, gui_section="ingest",
+          reload_runtime=True, validate_fn=_validate_table_capable),
     _spec("ALLOW_EXTERNAL_CALLS", "allow_external_calls", "paths",
           "Allow unpinned readers to download models", "bool", "false", gui_section="paths",
           gui_widget="checkbox", reload_runtime=True),
@@ -843,6 +894,10 @@ def _parse_loaded(spec: ConfigSpec, raw: str | None) -> Any:
         return validated == "true"
     if spec.kind == "csv" and spec.attr in {"readers", "readers_disable"}:
         return parse_reader_ids(validated)
+    if spec.attr == "pdf_reader_preference":
+        return parse_pdf_reader_preference(validated)
+    if spec.attr == "table_capable_readers":
+        return parse_table_capable_readers(validated)
     if spec.kind == "int":
         return int(validated)
     if spec.kind == "float":

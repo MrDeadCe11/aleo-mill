@@ -733,7 +733,9 @@ class ReaderModelTests(_StoreCase):
                 items=(MillItem(kind="paragraph", text="Same procedure."),),
             )
 
-        online_settings = replace(settings, allow_external_calls=True)
+        online_settings = replace(
+            settings, allow_external_calls=True, compare_all_readers=True
+        )
         with patch("grain.compare.read_with_timeout", side_effect=read) as worker:
             online = compare_readers(online_settings, report_path=out)
             self.assertEqual(online.flagged_files, 1)

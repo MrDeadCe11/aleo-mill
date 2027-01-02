@@ -699,6 +699,23 @@ def main() -> None:
                 pdf_readers.append(reader)
             else:
                 builtin_readers.append(reader)
+        from grain.readers import current_pdf_reader_preference
+        from mill.config import parse_pdf_reader_preference
+
+        raw_pref = (
+            ",".join(getattr(settings, "pdf_reader_preference", ()) or ())
+            if settings is not None
+            else ""
+        )
+        pref = {
+            name: index
+            for index, name in enumerate(
+                parse_pdf_reader_preference(raw_pref)
+                if raw_pref
+                else current_pdf_reader_preference()
+            )
+        }
+        pdf_readers.sort(key=lambda reader: pref.get(reader.id, 100))
 
         def _add_group(title: str, readers) -> None:
             ttk.Label(readers_frame, text=title).pack(anchor="w", pady=(4, 2))
@@ -794,6 +811,7 @@ def main() -> None:
             elif spec.env_key in bool_fields:
                 bool_fields[spec.env_key].set(bool(getattr(settings, spec.attr)))
         refresh_reader_toggles(settings)
+        compare_pane.refresh_mode_label()
         rewrite_var.set("rewrite" in settings.llm_stages)
         assess_var.set("assess" in settings.llm_stages)
 

@@ -41,17 +41,34 @@ from grain.readers.builtin.ocr import (
 )
 from grain.readers.builtin.pypdf import page_image_count as _page_image_count
 from grain.readers.optional import OPTIONAL_PDF_READERS, OptionalPdfReader, offline, release_memory
-from mill.config import env_value, parse_pdf_reader_fallback, parse_reader_ids
+from mill.config import (
+    env_value,
+    parse_pdf_reader_fallback,
+    parse_pdf_reader_preference,
+    parse_reader_ids,
+)
 from mill.models import ModelError
 
 PDF_READER_PREFERENCE = (
     "docling",
     "marker",
     "mineru",
-    "unstructured",
     "pymupdf4llm",
     "pypdf",
+    "unstructured",
 )
+
+
+def current_pdf_reader_preference() -> tuple[str, ...]:
+    """Configured PDF reader rank. Unstructured stays last unless overridden."""
+    from grain.readers.optional import bound_reader_settings
+
+    bound = bound_reader_settings()
+    if bound is not None:
+        pref = getattr(bound, "pdf_reader_preference", ()) or ()
+        if pref:
+            return parse_pdf_reader_preference(",".join(pref))
+    return parse_pdf_reader_preference(env_value("PDF_READER_PREFERENCE"))
 
 _READERS: dict[str, DocumentReader] = {}
 _LOADED_READER_ID: str | None = None
@@ -210,7 +227,7 @@ def enabled_readers_for_path(
             continue
         matched.append(reader)
     if ext == ".pdf":
-        order = {name: i for i, name in enumerate(PDF_READER_PREFERENCE)}
+        order = {name: i for i, name in enumerate(current_pdf_reader_preference())}
         matched.sort(key=lambda r: order.get(r.id, 100))
     return tuple(matched)
 
@@ -527,6 +544,7 @@ __all__ = [
     "MillDocument",
     "MillItem",
     "PDF_READER_PREFERENCE",
+    "current_pdf_reader_preference",
     "SUPPORTED_EXTENSIONS",
     "TEXT_EXTENSIONS",
     "allow_for_reader",

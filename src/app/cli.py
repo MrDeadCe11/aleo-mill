@@ -9,7 +9,7 @@
   aleo-mill resolve ID [ID…] [--json] [--expand] [--expand-budget N]
   aleo-mill config show|set|reset
   aleo-mill readers
-  aleo-mill compare-readers [--readers IDS] [--timeout SEC] [--from-sidecars] [--rebuild] [--llm]
+  aleo-mill compare-readers [--readers IDS] [--timeout SEC] [--from-sidecars] [--rebuild] [--llm] [--all-readers]
   aleo-mill review status|list|shortlist|set|clear|import|export
   aleo-mill models install|verify|list|prune|export|import
   aleo-mill maintenance check-perms [--fix]
@@ -200,13 +200,22 @@ def compare_readers_cmd(
         "--llm",
         help="Opt-in local LLM shortlist for flagged diffs (advisory; does not index).",
     ),
+    all_readers: bool = typer.Option(
+        False,
+        "--all-readers",
+        help="Run every enabled PDF reader instead of the tiered default.",
+    ),
 ) -> None:
     """Compare PDF readers. Reuse current shadows unless --rebuild or files changed."""
+    from dataclasses import replace
+
     from grain.compare import compare_readers, flagged_rows, format_side_by_side
     from grain.readers.review import suggested_path
     from mill.models import ModelError
 
     settings = load_settings()
+    if all_readers:
+        settings = replace(settings, compare_all_readers=True)
     bar = _progress()
     try:
         result = compare_readers(

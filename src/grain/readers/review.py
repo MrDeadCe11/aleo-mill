@@ -37,7 +37,9 @@ KNOWN_REVIEW_TAGS: tuple[str, ...] = (
     "needs_rescan",
     "layout_fail",
     "skip_index",
+    "needs_review",
 )
+PENDING_REVIEW_TAG = "needs_review"
 
 _HEADER_COMMENT = (
     "# Human-curated reader review overrides (never overwritten by compare-readers).\n"
@@ -64,7 +66,12 @@ class ReviewDecision:
 
     @property
     def is_set(self) -> bool:
-        return bool(self.prefer or self.tags or self.notes.strip())
+        decided = tuple(tag for tag in self.tags if tag != PENDING_REVIEW_TAG)
+        return bool(self.prefer or decided or self.notes.strip())
+
+    @property
+    def is_recorded(self) -> bool:
+        return self.is_set or PENDING_REVIEW_TAG in self.tags
 
     @property
     def skip_index(self) -> bool:
@@ -99,8 +106,8 @@ class FileReview:
 
     @property
     def is_empty(self) -> bool:
-        return not self.file_decision.is_set and not any(
-            d.is_set for d in self.pages.values()
+        return not self.file_decision.is_recorded and not any(
+            d.is_recorded for d in self.pages.values()
         )
 
 
@@ -334,7 +341,7 @@ def _review_from_yaml(target: Path) -> ReaderReview:
                 except (TypeError, ValueError):
                     continue
                 dec = _parse_decision(p_val)
-                if dec.is_set:
+                if dec.is_recorded:
                     pages[page_num] = dec
         entry = FileReview(
             prefer=base.prefer,
@@ -373,7 +380,7 @@ def _group_review_rows(con, rows) -> dict[str, FileReview]:
                 notes=decision.notes,
                 pages=dict(entry.pages),
             )
-        elif decision.is_set:
+        elif decision.is_recorded:
             pages = dict(entry.pages)
             pages[int(page)] = decision
             grouped[label] = FileReview(
@@ -445,13 +452,13 @@ def _write_review_row(con, source_key: str, page: int, decision: ReviewDecision)
 
 def write_file_review_rows(con, source_key: str, entry: FileReview) -> None:
     """Write one source's review on a caller-owned connection."""
-    if entry.file_decision.is_set:
+    if entry.file_decision.is_recorded:
         _write_review_row(con, source_key, 0, entry.file_decision)
     elif entry.pages:
         _write_review_row(con, source_key, 0, ReviewDecision())
     for page, decision in entry.pages.items():
-        if decision.is_set:
-            if not entry.file_decision.is_set:
+        if decision.is_recorded:
+            if not entry.file_decision.is_recorded:
                 _write_review_row(con, source_key, 0, ReviewDecision())
             _write_review_row(con, source_key, int(page), decision)
 
@@ -552,7 +559,7 @@ def set_page_review(
         tags=normalize_tags(tags),
         notes=notes.strip(),
     )
-    if dec.is_set:
+    if dec.is_recorded:
         pages[int(page)] = dec
     else:
         pages.pop(int(page), None)
@@ -582,7 +589,7 @@ def clear_review(
         return False
     entry = review.files[key]
     if page is None:
-        if not entry.file_decision.is_set and not entry.pages:
+        if not entry.file_decision.is_recorded and not entry.pages:
             return False
         if entry.pages:
             review.files[key] = FileReview(pages=dict(entry.pages))
@@ -887,3 +894,72 @@ def render_pdf_page_png(
         idx = max(0, min(len(doc) - 1, int(page) - 1))
         pix = doc[idx].get_pixmap(dpi=dpi, alpha=False)
         return pix.tobytes("png"), int(pix.width), int(pix.height)
+
+
+AMBIGUOUS_REVIEW_REASONS = frozenset(
+    {
+        "numeric_drop",
+        "table_missing",
+        "table_shape",
+        "table_shift",
+        "table_empty_cells",
+        "table_dup_cells",
+        "garbled",
+        "repeated_cells",
+    }
+)
+
+
+def route_compare_flags_to_review(
+    settings: Settings,
+    rows: Iterable[dict[str, Any]],
+) -> None:
+    """Record pending review for ambiguous compare flags. Human decisions stay."""
+    review = load_review(settings)
+    changed = False
+    raw_docs_dir = settings.raw_docs_dir
+    for row in rows:
+        if row.get("kind") not in {"file_flag", "page_flag"}:
+            continue
+        reasons = {str(item) for item in (row.get("reasons") or [])}
+        if not reasons.intersection(AMBIGUOUS_REVIEW_REASONS):
+            continue
+        source = str(row.get("source") or "")
+        if not source:
+            continue
+        key = resolve_review_key(review, source, raw_docs_dir=raw_docs_dir) or review_key(
+            source, raw_docs_dir=raw_docs_dir
+        )
+        entry = review.files.get(key) or FileReview()
+        if row.get("kind") == "page_flag" and row.get("page") is not None:
+            if entry.file_decision.is_set:
+                continue
+            page = int(row["page"])
+            current = entry.pages.get(page, ReviewDecision())
+            if current.is_set or PENDING_REVIEW_TAG in current.tags:
+                continue
+            pages = dict(entry.pages)
+            pages[page] = ReviewDecision(
+                prefer=current.prefer,
+                tags=normalize_tags((*current.tags, PENDING_REVIEW_TAG)),
+                notes=current.notes,
+            )
+            review.files[key] = FileReview(
+                prefer=entry.prefer,
+                tags=entry.tags,
+                notes=entry.notes,
+                pages=pages,
+            )
+            changed = True
+            continue
+        if entry.file_decision.is_set or PENDING_REVIEW_TAG in entry.tags:
+            continue
+        review.files[key] = FileReview(
+            prefer=entry.prefer,
+            tags=normalize_tags((*entry.tags, PENDING_REVIEW_TAG)),
+            notes=entry.notes,
+            pages=dict(entry.pages),
+        )
+        changed = True
+    if changed:
+        save_review(review, settings)
