@@ -154,16 +154,3 @@ def format_context(hits: list[dict]) -> str:
         body = hit.get("expanded_text") or hit["text"]
         blocks.append(f"[{i}] source={passage_label(hit)}\n{body}")
     return "\n\n".join(blocks)
-
-
-def format_references(hits: list[dict]) -> str:
-    """Every passage the answer was allowed to use, in retrieval order."""
-    labels: list[str] = []
-    for hit in hits:
-        label = passage_label(hit)
-        if label not in labels:
-            labels.append(label)
-    if not labels:
-        return ""
-    lines = "\n".join(f"- {label}" for label in labels)
-    return f"\n\nReferences:\n{lines}"

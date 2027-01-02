@@ -210,6 +210,9 @@ class ComparePhase2Tests(unittest.TestCase):
             self.assertIn("file_flag", kinds)
             file_row = next(row for row in flags if row["kind"] == "file_flag")
             self.assertIn("word_delta", file_row["reasons"])
+            for row in flags:
+                if row.get("kind") == "page_flag":
+                    self.assertNotIn("word_delta", row.get("reasons") or [])
             self.assertIn("cmp-a", file_row["samples"])
             self.assertIn("cmp-b", file_row["samples"])
             rendered = format_side_by_side(file_row)

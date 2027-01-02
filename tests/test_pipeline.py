@@ -493,15 +493,13 @@ class PipelineTests(unittest.TestCase):
 class LlmEndpointTests(unittest.TestCase):
     def test_remote_url_rejected_before_client_call(self):
         from mill.config import EndpointPolicyError
-        from mill.llm import complete, complete_result
+        from mill.llm import complete_result
 
         with tempfile.TemporaryDirectory() as tmp:
             settings = _settings(Path(tmp), openai_base_url="http://10.0.0.5:8000/v1")
         client = MagicMock()
-        for fn in (complete_result, complete):
-            with self.subTest(fn=fn.__name__):
-                with self.assertRaises(EndpointPolicyError):
-                    fn(settings, "system", "user", client=client)
+        with self.assertRaises(EndpointPolicyError):
+            complete_result(settings, "system", "user", client=client)
         client.chat.completions.create.assert_not_called()
 
     def test_reused_client_with_remote_base_url_is_rejected(self):

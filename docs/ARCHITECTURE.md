@@ -61,7 +61,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `mill/stamp.py` | `index_stamp_for` (re-embed gate) vs `stamp_for` (Run exhaust) |
 | `mill/runtime.py` | Long-lived `Mill` caching embeddings, reranker, store, needle policy. `Mill.close` releases those handles and persistent reader workers |
 | `mill/evidence.py` | Per-query `EvidenceStore`, filtering |
-| `mill/pipeline.py` | `run_query()` → `QueryResult` + stamped `Run`. Retrieve uses `max(k, top_n)`. With reranking, the candidate pool is at least `RERANK_POOL_MIN`. A count cap that drops candidates is recorded on the run attempt |
+| `mill/pipeline.py` | `run_query()` → `QueryResult` + stamped `Run`. Retrieve uses `max(k, top_n)`. With reranking, the candidate pool is at least `RERANK_POOL_MIN`. A count cap that drops candidates is recorded on the run attempt. Optional LLM stages call `complete_result` only |
 | `mill/runs.py` | Append-only runs in `corpora/<id>/audit.db`; verified daily archives under `runs/archive/`, export and clearing |
 | `app/cli.py`, `app/gui.py`, `app/lifecycle.py` | CLI + Workbench GUI (config/packs, drop-folder import, query). Step 4: Readers panel (active / disabled / unavailable), compare/diff, review queue |
 

@@ -110,25 +110,6 @@ def search_query(question: str, intent: str) -> str:
     return q
 
 
-def detect_intent(question: str) -> str:
-    q = question.strip()
-    if re.search(
-        r"\bwhat is (?:a |an )?(?:jsa|jha|job safety analysis|job hazard analysis)\b",
-        q,
-        re.I,
-    ):
-        return "qa"
-    if re.search(r"\b(?:jsa|jha|job safety analysis|job hazard analysis)\b", q, re.I) and re.search(
-        r"\b(?:write|draft|create|make|for|about|outline|include)\b",
-        q,
-        re.I,
-    ):
-        return "jsa"
-    if re.search(r"\b(?:procedure|sop|step[- ]by[- ]step)\b", q, re.I):
-        return "procedure"
-    return "qa"
-
-
 def format_offered(store: EvidenceStore, ids: list[str]) -> str:
     blocks: list[str] = []
     for sid in ids:
@@ -136,41 +117,6 @@ def format_offered(store: EvidenceStore, ids: list[str]) -> str:
         quote, label = resolve_span(span, store.chunks)
         blocks.append(f"[{sid}] source={label}\n{quote}")
     return "\n\n".join(blocks)
-
-
-def cited_bullet(sid: str, store: EvidenceStore) -> str:
-    quote, label = resolve_span(store.spans[sid], store.chunks)
-    return f"- {quote} [source: {label}]"
-
-
-def references_for(store: EvidenceStore, ids: list[str]) -> str:
-    labels: list[str] = []
-    for sid in ids:
-        try:
-            _, label = resolve_span(store.spans[sid], store.chunks)
-        except (KeyError, ValueError):
-            continue
-        if label not in labels:
-            labels.append(label)
-    if not labels:
-        return ""
-    return "\n\nReferences:\n" + "\n".join(f"- {label}" for label in labels)
-
-
-def hits_for_ids(store: EvidenceStore, ids: list[str]) -> list[dict]:
-    """Original retrieve hits for kept spans, in selection order, deduped by chunk."""
-    out: list[dict] = []
-    seen: set[str] = set()
-    for sid in ids:
-        span = store.spans.get(sid)
-        if span is None or span.chunk_id in seen:
-            continue
-        hit = store.chunks.get(span.chunk_id)
-        if hit is None:
-            continue
-        seen.add(span.chunk_id)
-        out.append(hit)
-    return out
 
 
 def query_terms(query: str, hygiene: ActiveHygiene | None = None) -> set[str]:

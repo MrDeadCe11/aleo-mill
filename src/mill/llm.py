@@ -42,19 +42,6 @@ def message_text(message: object) -> tuple[str, str]:
     return _as_text(content), _as_text(reasoning)
 
 
-def visible_reply(message: object, finish_reason: str | None) -> str:
-    content, reasoning = message_text(message)
-    if content:
-        return content
-    if reasoning and finish_reason == "length":
-        return f"Stopped at the token limit.\n\n{reasoning}"
-    if reasoning:
-        return reasoning
-    if finish_reason == "length":
-        return "The model hit the token limit before it wrote an answer."
-    return ""
-
-
 def _client_for(settings: Settings, client: OpenAI | None) -> OpenAI:
     """Check the endpoint policy, then reuse `client` or build one bound to `settings`.
 
@@ -169,51 +156,3 @@ def complete_result(
             int(completion_tokens) if completion_tokens is not None else None
         ),
     )
-
-
-def complete(
-    settings: Settings,
-    system: str,
-    user: str,
-    *,
-    client: OpenAI | None = None,
-):
-    """Raw chat completion choice. Prefer complete_result() for decisions."""
-    openai = _client_for(settings, client)
-    extra: dict[str, object] = {}
-    if settings.llm_thinking_budget is not None:
-        extra["thinking_budget_tokens"] = settings.llm_thinking_budget
-    resp = openai.chat.completions.create(
-        model=settings.llm_model,
-        temperature=settings.llm_temperature,
-        max_tokens=settings.llm_max_tokens,
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        extra_body=extra or None,
-    )
-    return resp.choices[0]
-
-
-def content_only(
-    settings: Settings,
-    system: str,
-    user: str,
-    *,
-    client: OpenAI | None = None,
-) -> tuple[str, str | None]:
-    """Final message content and finish_reason. Empty content is not filled from reasoning."""
-    res = complete_result(settings, system, user, client=client)
-    return res.content, res.finish_reason
-
-
-def chat(
-    settings: Settings,
-    system: str,
-    user: str,
-    *,
-    client: OpenAI | None = None,
-) -> str:
-    choice = complete(settings, system, user, client=client)
-    return visible_reply(choice.message, choice.finish_reason)

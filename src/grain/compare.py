@@ -66,17 +66,6 @@ REPORT_SCHEMA_VERSION = 1
 
 _LOG = logging.getLogger(__name__)
 
-# Kept for tests / callers that still import the old length thresholds.
-PAGE_CHAR_DELTA_ABS = 80
-PAGE_CHAR_DELTA_RATIO = 0.25
-PAGE_EMPTY_MIN_CHARS = 20
-FILE_CHAR_DELTA_ABS = 200
-FILE_CHAR_DELTA_RATIO = 0.25
-STRUCT_HEADING_DELTA_ABS = 10
-STRUCT_HEADING_DELTA_RATIO = 0.50
-STRUCT_TABLE_DELTA_ABS = 5
-STRUCT_TABLE_DELTA_RATIO = 0.50
-STRUCT_TABLE_MISSING_MIN = 3
 SAMPLE_CHARS = 1200
 
 # Word-level compare after stripping Markdown / table chrome.
@@ -625,14 +614,6 @@ def _clip(text: str) -> str:
     return text[: SAMPLE_CHARS - 1] + "…"
 
 
-def _char_delta_flag(a: int, b: int, *, abs_min: int, ratio: float) -> bool:
-    delta = abs(a - b)
-    if delta < abs_min:
-        return False
-    scale = max(a, b, 1)
-    return (delta / scale) >= ratio
-
-
 def strip_formatting(text: str) -> str:
     """Drop Markdown / HTML / table chrome so compare sees words, not markup."""
     cleaned = _HTML_COMMENT_RE.sub(" ", text or "")
@@ -656,11 +637,6 @@ def word_jaccard(left: Sequence[str], right: Sequence[str]) -> float:
     if not a or not b:
         return 0.0
     return len(a & b) / len(a | b)
-
-
-def _normalized_len(text: str) -> int:
-    """Measure stripped content length (legacy helper used by review diagnostics)."""
-    return len(strip_formatting(text))
 
 
 def _token_delta_flag(a: int, b: int, *, abs_min: int, ratio: float) -> bool:
@@ -688,49 +664,12 @@ def _word_lists_disagree(
     )
 
 
-def _words_disagree(
-    left_text: str,
-    right_text: str,
-    *,
-    abs_min: int,
-    ratio: float,
-) -> bool:
-    return _word_lists_disagree(
-        compare_words(left_text),
-        compare_words(right_text),
-        abs_min=abs_min,
-        ratio=ratio,
-    )
-
-
-def _has_structure(doc: MillDocument) -> bool:
-    """True when a reader emitted typed structure (not flat page paragraphs like pypdf)."""
-    return any(item.kind != "paragraph" or bool(item.headings) for item in doc.items)
-
-
 def _structure_counts(doc: MillDocument) -> dict[str, int]:
     counts = {"heading": 0, "table": 0, "figure": 0}
     for item in doc.items:
         if item.kind in counts:
             counts[item.kind] += 1
     return counts
-
-
-def _structure_delta_flag(left: dict[str, int], right: dict[str, int]) -> bool:
-    """Flag large heading/table count disagreements between two structured readers."""
-    lh, rh = left["heading"], right["heading"]
-    if _char_delta_flag(
-        lh, rh, abs_min=STRUCT_HEADING_DELTA_ABS, ratio=STRUCT_HEADING_DELTA_RATIO
-    ):
-        return True
-    lt, rt = left["table"], right["table"]
-    if (lt == 0) != (rt == 0) and max(lt, rt) >= STRUCT_TABLE_MISSING_MIN:
-        return True
-    if _char_delta_flag(
-        lt, rt, abs_min=STRUCT_TABLE_DELTA_ABS, ratio=STRUCT_TABLE_DELTA_RATIO
-    ):
-        return True
-    return False
 
 
 def _metrics_row(source: str, run: ReaderRun) -> dict[str, Any]:
@@ -756,26 +695,6 @@ def _metrics_row(source: str, run: ReaderRun) -> dict[str, Any]:
 
 def _doc_text(doc: MillDocument) -> str:
     return " ".join(item.text for item in doc.items)
-
-
-def _pair_file_reasons(left: ReaderRun, right: ReaderRun) -> list[str]:
-    reasons: list[str] = []
-    if bool(left.error) != bool(right.error):
-        reasons.append("reader_error")
-    left_empty = left.doc is None or not left.doc.items
-    right_empty = right.doc is None or not right.doc.items
-    if left_empty != right_empty:
-        reasons.append("empty_doc")
-    if left.doc is None or right.doc is None:
-        return reasons
-    if _word_lists_disagree(
-        compare_words(_doc_text(left.doc)),
-        compare_words(_doc_text(right.doc)),
-        abs_min=FILE_TOKEN_DELTA_ABS,
-        ratio=FILE_TOKEN_DELTA_RATIO,
-    ):
-        reasons.append("word_delta")
-    return reasons
 
 
 def _consensus_file_reasons(runs: Sequence[ReaderRun]) -> list[str]:
@@ -837,10 +756,9 @@ def _page_reasons(
     left_items: Sequence,
     right_items: Sequence,
     *,
-    left_structured: bool = True,
-    right_structured: bool = True,
     left_words: Sequence[str] | None = None,
     right_words: Sequence[str] | None = None,
+    include_word_delta: bool = True,
 ) -> list[str]:
     reasons: list[str] = []
     if left_words is None:
@@ -850,7 +768,7 @@ def _page_reasons(
     left_n, right_n = len(left_words), len(right_words)
     if (left_n == 0) != (right_n == 0) and max(left_n, right_n) >= PAGE_EMPTY_MIN_WORDS:
         reasons.append("empty_page")
-    elif _word_lists_disagree(
+    elif include_word_delta and _word_lists_disagree(
         left_words,
         right_words,
         abs_min=PAGE_TOKEN_DELTA_ABS,
@@ -878,8 +796,6 @@ def _page_reasons(
     for reason in _corruption_reasons(right_text, left_text):
         if reason not in reasons:
             reasons.append(reason)
-    # Structure / heading role is display-only once words agree.
-    _ = (left_structured, right_structured)
     return reasons
 
 
@@ -1346,24 +1262,14 @@ def runs_need_escalation(
     pages: set[int] = set()
     for mapped in page_maps.values():
         pages.update(mapped)
-    structured = {
-        run.reader_id: _has_structure(run.doc)
-        for run in successes
-        if run.doc is not None
-    }
     for page in pages:
         page_runs = [
             (run, page_maps.get(run.reader_id, {}).get(page, []))
             for run in successes
         ]
-        for i, (left_run, left_items) in enumerate(page_runs):
-            for right_run, right_items in page_runs[i + 1 :]:
-                reasons = _page_reasons(
-                    left_items,
-                    right_items,
-                    left_structured=structured.get(left_run.reader_id, False),
-                    right_structured=structured.get(right_run.reader_id, False),
-                )
+        for i, (_left_run, left_items) in enumerate(page_runs):
+            for _right_run, right_items in page_runs[i + 1 :]:
+                reasons = _page_reasons(left_items, right_items)
                 if _ESCALATE_PAGE_REASONS.intersection(reasons):
                     return True
                 left_text = _page_text(left_items)
@@ -1614,35 +1520,25 @@ def _flag_runs(
     for hot_name, hot_page in hot_pages:
         if name == hot_name:
             pages.add(hot_page)
-    structured = {
-        run.reader_id: _has_structure(run.doc)
-        for run in successes
-        if run.doc is not None
-    }
     # Inspect pages for empty/table/identifier/corruption flags even when
     # file-level stripped words agree. word_delta stays a file-level pick.
-    inspect_pages = True
     for page in sorted(pages):
         reasons: list[str] = []
-        if inspect_pages:
-            # File pick covers word disagreement; queue pages only when a reader
-            # is empty vs peers, which a file-level prefer cannot fix alone.
-            page_runs = []
-            for run in successes:
-                items = page_maps.get(run.reader_id, {}).get(page, [])
-                page_runs.append((run, items))
-            for i, (left_run, left_items) in enumerate(page_runs):
-                for right_run, right_items in page_runs[i + 1 :]:
-                    for reason in _page_reasons(
-                        left_items,
-                        right_items,
-                        left_structured=structured.get(left_run.reader_id, False),
-                        right_structured=structured.get(right_run.reader_id, False),
-                        left_words=page_words.get((left_run.reader_id, page)),
-                        right_words=page_words.get((right_run.reader_id, page)),
-                    ):
-                        if reason not in reasons and reason != "word_delta":
-                            reasons.append(reason)
+        page_runs = []
+        for run in successes:
+            items = page_maps.get(run.reader_id, {}).get(page, [])
+            page_runs.append((run, items))
+        for i, (left_run, left_items) in enumerate(page_runs):
+            for right_run, right_items in page_runs[i + 1 :]:
+                for reason in _page_reasons(
+                    left_items,
+                    right_items,
+                    left_words=page_words.get((left_run.reader_id, page)),
+                    right_words=page_words.get((right_run.reader_id, page)),
+                    include_word_delta=False,
+                ):
+                    if reason not in reasons:
+                        reasons.append(reason)
         if _is_hot_page(source, page, hot_pages) and "hot_page" not in reasons:
             reasons.append("hot_page")
         if not reasons:
