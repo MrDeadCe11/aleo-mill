@@ -134,3 +134,5 @@ so unlinked historical grades are omitted when filtering.
 Nothing in Mill's core code depends on this corpus; point `RAW_DOCS_DIR` at any other folder to index a different library.
 
 Multiple folders bind through `CORPUS_ROOTS` (`root_id=path` pairs). When that setting is unset, `RAW_DOCS_DIR` binds as `default`. Overlapping or nested roots are rejected. `aleo-mill roots list|add|relocate|remove --prune` manages bound roots. Queries keep working from local `state.db` and spans when a root is offline. `LANCE_DIR` must stay on local disk.
+
+`aleo-mill watch` polls every bound root on `WATCH_POLL_INTERVAL_S`. A file is queued only after its size and mtime stay unchanged for `WATCH_SETTLE_S`. Bursts coalesce until `WATCH_BATCH_MAX_WAIT_S` or `WATCH_BATCH_MAX_OPS`. `aleo-mill watch --status` and `aleo-mill status` report monitor and per-root health without document names.

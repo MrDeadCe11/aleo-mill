@@ -607,6 +607,7 @@ class Mill:
         on_progress: ProgressFn | None = None,
         verify_hashes: bool = False,
         allow_mass_delete: bool = False,
+        reconcile: bool = False,
     ) -> int:
         """Apply a ChangeBatch, targeted paths, or a full-root reconciliation diff."""
         from grain.changes import (
@@ -682,8 +683,6 @@ class Mill:
                     corpus_id=corpus_id, root_id="*", ops=tuple(ops)
                 )
                 reconcile = True
-        else:
-            reconcile = False
         return ingest_changes(
             self.settings,
             batch,
@@ -695,6 +694,18 @@ class Mill:
             verify_hashes=verify_hashes,
             allow_mass_delete=allow_mass_delete,
         )
+
+    def watch(
+        self,
+        *,
+        once: bool = False,
+        on_status: StatusFn | None = None,
+        stop=None,
+    ) -> None:
+        """Poll corpus roots and apply settled ChangeBatches until stopped."""
+        from grain.watch import CorpusWatcher
+
+        CorpusWatcher(self, on_status=on_status, stop=stop).run(once=once)
 
     def add_root(self, root_id: str, path) -> None:
         from pathlib import Path

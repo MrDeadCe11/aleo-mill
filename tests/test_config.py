@@ -98,6 +98,14 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(spec_for("OCR_DPI").gui_section, "ingest")
         self.assertTrue(spec_for("OCR_LANGUAGES").requires_rebuild)
         self.assertTrue(spec_for("UNSTRUCTURED_STRATEGY").requires_rebuild)
+        self.assertEqual(settings.watch_poll_interval_s, 5.0)
+        self.assertEqual(settings.watch_settle_s, 2.0)
+        self.assertEqual(settings.watch_batch_max_wait_s, 10.0)
+        self.assertEqual(settings.watch_batch_max_ops, 32)
+        self.assertEqual(spec_for("WATCH_POLL_INTERVAL_S").gui_section, "paths")
+        self.assertEqual(spec_for("WATCH_SETTLE_S").gui_section, "paths")
+        self.assertEqual(spec_for("WATCH_BATCH_MAX_WAIT_S").gui_section, "paths")
+        self.assertEqual(spec_for("WATCH_BATCH_MAX_OPS").gui_section, "paths")
 
     def test_config_show_readers_group_defaults(self):
         from typer.testing import CliRunner
@@ -293,6 +301,35 @@ class ConfigTests(unittest.TestCase):
             settings, {"FILTER_MIN_SCORE": "0.3"}
         )
         self.assertEqual(no_rebuild, [])
+
+    def test_watch_settings_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / "empty.env"
+            env_path.write_text("", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                settings = load_settings(dotenv_path=env_path)
+        with self.assertRaises(ValueError):
+            validate_config_updates(settings, {"WATCH_POLL_INTERVAL_S": "0.05"})
+        with self.assertRaises(ValueError):
+            validate_config_updates(settings, {"WATCH_SETTLE_S": "-0.1"})
+        with self.assertRaises(ValueError):
+            validate_config_updates(settings, {"WATCH_BATCH_MAX_WAIT_S": "-1"})
+        with self.assertRaises(ValueError):
+            validate_config_updates(settings, {"WATCH_BATCH_MAX_OPS": "0"})
+        normalized, rebuild = validate_config_updates(
+            settings,
+            {
+                "WATCH_POLL_INTERVAL_S": "0.1",
+                "WATCH_SETTLE_S": "0",
+                "WATCH_BATCH_MAX_WAIT_S": "0",
+                "WATCH_BATCH_MAX_OPS": "1",
+            },
+        )
+        self.assertEqual(normalized["WATCH_POLL_INTERVAL_S"], "0.1")
+        self.assertEqual(normalized["WATCH_SETTLE_S"], "0.0")
+        self.assertEqual(normalized["WATCH_BATCH_MAX_WAIT_S"], "0.0")
+        self.assertEqual(normalized["WATCH_BATCH_MAX_OPS"], "1")
+        self.assertEqual(rebuild, [])
 
     def test_reset_env_values_writes_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:

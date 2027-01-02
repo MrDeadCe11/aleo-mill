@@ -3,6 +3,7 @@
   aleo-mill doctor [--chat] [--discover]
   aleo-mill status [--json]
   aleo-mill ingest [--rebuild] [--verify-hashes] [--allow-mass-delete]
+  aleo-mill watch [--once] [--status] [--json]
   aleo-mill roots list|add|relocate|remove [--prune]
   aleo-mill needles discover|apply|import|export
   aleo-mill query "…" [--k N] [--top-n N] [--full] [--llm-stages S] [--no-log] [--json]
@@ -309,6 +310,10 @@ def status_cmd(
             "corpus_id": getattr(store, "corpus_id", ""),
             "stamp": store.read_stamp() if hasattr(store, "read_stamp") else "",
         }
+        from grain.watch import probe_root_health, read_watch_status
+
+        payload["watch"] = read_watch_status(settings)
+        payload["roots"] = probe_root_health(settings)
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         return
     typer.echo(format_coverage(coverage))
@@ -323,6 +328,57 @@ def status_cmd(
             f"{stats.reviewed}/{stats.total_flagged} reviewed, "
             f"{stats.preferred_files} prefer, {stats.skipped_files} skip_index."
         )
+    from grain.watch import format_monitor_status
+
+    typer.echo(format_monitor_status(settings))
+
+
+@app.command("watch")
+def watch_cmd(
+    once: bool = typer.Option(False, "--once", help="Catch up once, then exit."),
+    status_only: bool = typer.Option(
+        False, "--status", help="Print monitor and root health, then exit."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit monitor status as JSON."),
+) -> None:
+    """Poll corpus roots and ingest settled changes. No listening sockets."""
+    from grain.store import init_corpus
+    from grain.watch import format_monitor_status, probe_root_health, read_watch_status
+
+    settings = load_settings()
+    if status_only or as_json:
+        if as_json:
+            payload = read_watch_status(settings)
+            payload["roots"] = probe_root_health(settings)
+            typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        typer.echo(format_monitor_status(settings))
+        return
+    try:
+        init_corpus(settings)
+    except Exception as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    mill, report = open_mill(
+        settings,
+        warmup=True,
+        chat=False,
+        embeddings=True,
+        reranker=False,
+        index=True,
+    )
+    if report is not None and not report.embeddings_ok:
+        mill.close()
+        typer.echo("; ".join(report.errors) or "embeddings failed", err=True)
+        raise typer.Exit(code=1)
+    try:
+        mill.watch(once=once, on_status=lambda message: typer.echo(message, err=True))
+    except Exception as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        mill.close()
+    typer.echo(format_monitor_status(settings))
 
 
 @app.command("ingest")

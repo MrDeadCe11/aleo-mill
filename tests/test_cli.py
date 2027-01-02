@@ -795,5 +795,89 @@ class CliTests(unittest.TestCase):
             self.assertEqual([run["id"] for run in iter_runs(settings)], ["r2"])
 
 
+    def test_watch_status_reports_health_without_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "secret-name.txt").write_text(
+                "Lockout tagout procedure.", encoding="utf-8"
+            )
+            settings = _settings(root)
+            from grain.store import init_corpus
+
+            init_corpus(settings)
+            with patch("app.cli.load_settings", return_value=settings):
+                result = self.runner.invoke(app, ["watch", "--status"])
+                payload = self.runner.invoke(app, ["watch", "--json"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("watch:", result.stdout)
+        self.assertNotIn("secret-name.txt", result.stdout)
+        self.assertEqual(payload.exit_code, 0, payload.output)
+        self.assertNotIn("secret-name.txt", payload.stdout)
+
+    def test_status_json_includes_watch_without_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "secret-name.txt").write_text(
+                "Lockout tagout procedure.", encoding="utf-8"
+            )
+            settings = _settings(root)
+            from grain.store import init_corpus
+
+            init_corpus(settings)
+            with patch("app.cli.load_settings", return_value=settings):
+                result = self.runner.invoke(app, ["status", "--json"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        payload = json.loads(result.stdout)
+        self.assertIn("watch", payload)
+        self.assertIn("roots", payload)
+        self.assertNotIn("secret-name.txt", json.dumps(payload["watch"]))
+        self.assertNotIn("secret-name.txt", json.dumps(payload["roots"]))
+
+    def test_watch_once_ingests_settled_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            (raw / "keep.txt").write_text(
+                "Lockout tagout procedure.", encoding="utf-8"
+            )
+            settings = replace(
+                _settings(root),
+                watch_poll_interval_s=0.1,
+                watch_settle_s=0.0,
+                watch_batch_max_wait_s=0.0,
+                watch_batch_max_ops=2,
+            )
+            from grain.store import init_corpus, open_store
+            from tests.test_store import _FakeEmbeddings
+
+            init_corpus(settings)
+            mill = Mill(settings)
+            mill._embeddings = _FakeEmbeddings()
+            report = WarmupReport(embeddings_ok=True)
+
+            def _open(*_args, **_kwargs):
+                return mill, report
+
+            with (
+                patch("app.cli.load_settings", return_value=settings),
+                patch("app.cli.open_mill", side_effect=_open),
+            ):
+                result = self.runner.invoke(app, ["watch", "--once"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            store = open_store(settings)
+            try:
+                row = store.document_row("default:keep.txt")
+                self.assertIsNotNone(row)
+                self.assertEqual(row["status"], "ok")
+            finally:
+                store.close()
+            mill.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -49,6 +49,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `grain/bbox.py` | On-demand `resolve()` page-local boxes from the active structure sidecar |
 | `grain/ingest.py` | Digester: walk each configured corpus root → **reader interface** → extract caps (`INGEST_MAX_PAGES`, `INGEST_MAX_EXTRACTED_BYTES`) → structure-aware chunk (window fallback) → manifest → batched embed → Layer-1 needles. Unavailable roots are isolated; `--verify-hashes` forces a full rehash |
 | `grain/changes.py` | `ChangeBatch` validation, reconciliation diffs, and `ingest_changes` incremental apply; empty batches do not scan |
+| `grain/watch.py` | Polling-first `aleo-mill watch` monitor. Stat scans are the source of truth; optional inotify hints run only on local filesystems. Settled changes coalesce into `ChangeBatch`es for `Mill.ingest_changes` |
 | `grain/embeddings.py` | Local SentenceTransformer embedder, loaded by path from the verified model store |
 | `grain/store/` | `SpanStore` protocol + `CorpusStore` (Lance `spans` generation, SQLite documents/needles/meta) |
 | `grain/needles/` | Layer-1 extractors, Layer-2 discover over streamed spans, HITL overrides, apply, query matcher. Indexing and queries share `canonical_needle_key` (normalize, exclude, alias, exclude canonical) |

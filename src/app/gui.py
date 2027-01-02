@@ -664,14 +664,28 @@ def main() -> None:
 
     def refresh_roots_list() -> None:
         roots_list.delete(0, "end")
+        settings = load_settings()
         try:
             from grain.store.corpus import bound_corpus_roots
 
-            roots = bound_corpus_roots(load_settings())
+            roots = bound_corpus_roots(settings)
         except Exception:
-            roots = {"default": load_settings().raw_docs_dir}
+            roots = {"default": settings.raw_docs_dir}
+        health = {}
+        try:
+            from grain.watch import probe_root_health
+
+            health = probe_root_health(settings)
+        except Exception:
+            health = {}
         for root_id, path in roots.items():
-            roots_list.insert("end", f"{root_id}  {path}")
+            row = health.get(root_id) or {}
+            status = str(row.get("status") or "")
+            uncertainty = str(row.get("uncertainty") or "")
+            extra = f"  {status}" if status else ""
+            if uncertainty:
+                extra = f"{extra} ({uncertainty})"
+            roots_list.insert("end", f"{root_id}  {path}{extra}")
 
     def gui_add_root() -> None:
         root_id = simpledialog.askstring("Add root", "Root id:", parent=root)
@@ -957,9 +971,16 @@ def main() -> None:
             if stats.pending:
                 extras.append(f"{stats.pending} review pending")
         suffix = f" · {', '.join(extras)}" if extras else ""
+        watch_line = ""
+        try:
+            from grain.watch import format_monitor_status
+
+            watch_line = " · " + format_monitor_status(mill.settings)
+        except Exception:
+            watch_line = ""
         return (
             f"{len(cov.ingested)}/{len(cov.corpus)} files indexed · "
-            f"{chunks} chunks ({mill.settings.store_backend}){suffix}"
+            f"{chunks} chunks ({mill.settings.store_backend}){suffix}{watch_line}"
         )
 
     def boot() -> None:

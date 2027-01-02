@@ -68,6 +68,10 @@ DEFAULT_MINERU_OCR_MODE = "auto"
 DEFAULT_LANCE_CLEANUP_GRACE_MIN = 10
 DEFAULT_LANCE_REBUILD_HEADROOM_BYTES = 64 * 1024 * 1024
 DEFAULT_RECONCILE_MAX_DELETE_FRACTION = 0.5
+DEFAULT_WATCH_POLL_INTERVAL_S = 5.0
+DEFAULT_WATCH_SETTLE_S = 2.0
+DEFAULT_WATCH_BATCH_MAX_WAIT_S = 10.0
+DEFAULT_WATCH_BATCH_MAX_OPS = 32
 NETWORK_FILESYSTEMS = frozenset({"nfs", "nfs4", "cifs", "smb3", "smb2", "fuse.sshfs"})
 _ROOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 DEFAULT_RUN_LOG = "full"
@@ -166,6 +170,10 @@ class Settings:
     run_archive_clear_after_export: bool = False
     corpus_roots: str = ""
     reconcile_max_delete_fraction: float = DEFAULT_RECONCILE_MAX_DELETE_FRACTION
+    watch_poll_interval_s: float = DEFAULT_WATCH_POLL_INTERVAL_S
+    watch_settle_s: float = DEFAULT_WATCH_SETTLE_S
+    watch_batch_max_wait_s: float = DEFAULT_WATCH_BATCH_MAX_WAIT_S
+    watch_batch_max_ops: int = DEFAULT_WATCH_BATCH_MAX_OPS
 
     @property
     def store_dir(self) -> Path:
@@ -695,6 +703,26 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
           "Max prune fraction", "float", str(DEFAULT_RECONCILE_MAX_DELETE_FRACTION),
           gui_section="paths", reload_runtime=True,
           validate_fn=lambda v: _validate_float(v, minimum=0.0, maximum=1.0)),
+    _spec("WATCH_POLL_INTERVAL_S", "watch_poll_interval_s", "paths",
+          "Watch poll interval (seconds)", "float",
+          str(DEFAULT_WATCH_POLL_INTERVAL_S), gui_section="paths",
+          reload_runtime=True,
+          validate_fn=lambda v: _validate_float(v, minimum=0.1)),
+    _spec("WATCH_SETTLE_S", "watch_settle_s", "paths",
+          "Watch settle window (seconds)", "float",
+          str(DEFAULT_WATCH_SETTLE_S), gui_section="paths",
+          reload_runtime=True,
+          validate_fn=lambda v: _validate_float(v, minimum=0.0)),
+    _spec("WATCH_BATCH_MAX_WAIT_S", "watch_batch_max_wait_s", "paths",
+          "Watch batch max wait (seconds)", "float",
+          str(DEFAULT_WATCH_BATCH_MAX_WAIT_S), gui_section="paths",
+          reload_runtime=True,
+          validate_fn=lambda v: _validate_float(v, minimum=0.0)),
+    _spec("WATCH_BATCH_MAX_OPS", "watch_batch_max_ops", "paths",
+          "Watch batch max ops", "int",
+          str(DEFAULT_WATCH_BATCH_MAX_OPS), gui_section="paths",
+          reload_runtime=True,
+          validate_fn=lambda v: _validate_int(v, minimum=1)),
     _spec("COLLECTION_NAME", "collection_name", "paths", "Collection", "str", "corpus",
           requires_rebuild=True, gui_section="paths", reload_runtime=True,
           validate_fn=_validate_nonempty),
