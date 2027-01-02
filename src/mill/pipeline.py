@@ -102,6 +102,8 @@ class QueryResult:
     trace: list[str] = field(default_factory=list)
     run: dict[str, Any] | None = field(default=None, repr=False)
     logged: bool = True  # False when `run` was not persisted
+    corpus_id: str = ""
+    stamp: dict[str, Any] | None = None
 
 
 class QueryError(RuntimeError):
@@ -440,6 +442,11 @@ def run_query(
             append_run(run, settings=mill.settings)
             written = True
 
+        corpus_id = ""
+        try:
+            corpus_id = str(getattr(mill.store, "corpus_id", "") or "")
+        except Exception:
+            corpus_id = ""
         return QueryResult(
             query=query,
             effective_query=effective,
@@ -448,6 +455,8 @@ def run_query(
             trace=trace,
             run=run,
             logged=written,
+            corpus_id=corpus_id,
+            stamp=dict(run.get("stamp") or {}),
         )
     except Exception as exc:
         error_run: dict[str, Any] = {

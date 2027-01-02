@@ -115,7 +115,7 @@ def open_store(settings: Settings) -> SpanStore:
     if settings.store_backend == "lance":
         from grain.store.corpus import open_corpus_store
 
-        return open_corpus_store(settings)
+        return open_corpus_store(settings, require_roots=False)
     raise ValueError(f"Unsupported store_backend={settings.store_backend!r}")
 
 

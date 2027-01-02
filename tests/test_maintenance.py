@@ -799,8 +799,12 @@ class AcceptanceTests(_Case):
         mill.ingest()
         away = self.tmp / "away"
         shutil.move(str(self.root), str(away))
-        with self.assertRaises(CorpusError):
-            mill.ingest()
+        mill.ingest()
+        store = open_store(self.settings)
+        try:
+            self.assertGreater(store.count(), 0)
+        finally:
+            store.close()
         shutil.move(str(away), str(self.root))
 
         self.write("charlie.txt", CHARLIE)

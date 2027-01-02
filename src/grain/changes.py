@@ -8,6 +8,8 @@ and needles, and parse-cache blobs independently, and does not mutate storage.
 from __future__ import annotations
 
 import json
+import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,6 +27,7 @@ from grain.store.corpus import (
     DEFAULT_ROOT_ID,
     CorpusError,
     CorpusStore,
+    configured_roots,
     corpus_stamp,
     make_source_key,
     open_corpus_store,
@@ -50,6 +53,8 @@ CHANGE_EDIT = "edit"
 CHANGE_REMOVE = "remove"
 CHANGE_RENAME = "rename"
 CHANGE_KINDS = frozenset({CHANGE_ADD, CHANGE_EDIT, CHANGE_REMOVE, CHANGE_RENAME})
+HASH_MTIME_SKEW_S = 2.0
+IO_ERROR = "io:"
 
 _STAGING_PREFIXES = (".ingest-", ".previous-", ".tmp", ".import-")
 _LIVE_CACHE_STATUSES = frozenset({MANIFEST_STATUS_OK, MANIFEST_STATUS_DUPLICATE})
@@ -115,6 +120,7 @@ class ReconciliationPlan:
     uncertainty: str = ""
     empty_root: bool = False
     unrelated_roots: tuple[str, ...] = field(default_factory=tuple)
+    mass_delete_paused: bool = False
 
 
 def _as_batch(batch: ChangeBatch) -> ChangeBatch:
@@ -189,11 +195,11 @@ def _validate_source_key(
         canonical = make_source_key(root_id, rel)
     except CorpusError as exc:
         raise ChangeError("source key is invalid") from exc
-    if root_id != batch.root_id:
-        raise ChangeError("source key is outside the batch root")
-    if batch.root_id not in roots:
+    if root_id not in roots:
         raise ChangeError("corpus root is not bound")
-    root = Path(roots[batch.root_id])
+    if batch.root_id not in {"*", root_id}:
+        raise ChangeError("source key is outside the batch root")
+    root = Path(roots[root_id])
     try:
         root_resolved = root.resolve(strict=True)
     except OSError as exc:
@@ -226,7 +232,10 @@ def _enabled_prefer(settings: Settings, prefer: str) -> str:
 
 def _target_reader_id(settings: Settings, host: Path) -> str:
     review = file_review_for(
-        load_review(settings), host, raw_docs_dir=settings.raw_docs_dir
+        load_review(settings),
+        host,
+        raw_docs_dir=settings.raw_docs_dir,
+        roots=configured_roots(settings),
     )
     if review is None:
         return ""
@@ -288,6 +297,8 @@ def plan_changes(
     batch: ChangeBatch,
     *,
     store: CorpusStore | None = None,
+    skip_missing: bool = False,
+    allow_unreadable: bool = False,
 ) -> ChangePlan:
     """Validate a ChangeBatch and plan indexed lookups. Empty batches do not scan."""
     batch = _as_batch(batch)
@@ -296,7 +307,7 @@ def plan_changes(
         raise ChangeError("corpus binding is stale")
     opened, close = _open_bound_store(settings, batch, store)
     try:
-        if batch.root_id not in opened._roots:
+        if batch.root_id != "*" and batch.root_id not in opened._roots:
             raise ChangeError("corpus root is not bound")
         if not batch.ops:
             return ChangePlan(
@@ -307,7 +318,20 @@ def plan_changes(
             )
         planned: list[PlannedChange] = []
         for op in batch.ops:
-            planned.append(_plan_op(settings, opened, batch, op))
+            try:
+                planned.append(
+                    _plan_op(
+                        settings,
+                        opened,
+                        batch,
+                        op,
+                        allow_unreadable=allow_unreadable,
+                    )
+                )
+            except ChangeError as exc:
+                if skip_missing and str(exc) == "change target is not a regular corpus file":
+                    continue
+                raise
         return ChangePlan(
             corpus_id=batch.corpus_id,
             root_id=batch.root_id,
@@ -324,6 +348,8 @@ def _plan_op(
     store: CorpusStore,
     batch: ChangeBatch,
     op: ChangeOp,
+    *,
+    allow_unreadable: bool = False,
 ) -> PlannedChange:
     expect_file = op.kind in {CHANGE_ADD, CHANGE_EDIT}
     source_key = _validate_source_key(
@@ -356,34 +382,40 @@ def _plan_op(
     exclude = {source_key}
     if new_key:
         exclude.add(new_key)
-    root = Path(store._roots[batch.root_id]).resolve()
+    root_id = parse_source_key(lookup_key)[0]
+    root = Path(store._roots[root_id]).resolve()
     if op.kind != CHANGE_REMOVE:
         host = (root / parse_source_key(lookup_key)[1]).resolve()
+        readable = True
         try:
             sha256, _, _ = file_fingerprint(host)
         except OSError as exc:
-            raise ChangeError("change target is unreadable") from exc
-        parse_cache_key = _reuse_cache_key(settings, store, sha256, host)
-        siblings = store.document_rows_for_sha256(sha256)
-        canonical = next(
-            (
-                item["source_key"]
-                for item in siblings
-                if item["status"] == MANIFEST_STATUS_OK and item["source_key"] not in exclude
-            ),
-            "",
-        )
-        if canonical:
-            duplicate_of = canonical
-        if (
-            row is not None
-            and str(row.get("status") or "") == MANIFEST_STATUS_OK
-            and str(row.get("sha256") or "")
-            and str(row.get("sha256") or "") != sha256
-        ):
-            promote = _promote_duplicates(
-                store, str(row.get("sha256") or ""), exclude=exclude
+            if not allow_unreadable:
+                raise ChangeError("change target is unreadable") from exc
+            readable = False
+            sha256 = ""
+        if readable:
+            parse_cache_key = _reuse_cache_key(settings, store, sha256, host)
+            siblings = store.document_rows_for_sha256(sha256)
+            canonical = next(
+                (
+                    item["source_key"]
+                    for item in siblings
+                    if item["status"] == MANIFEST_STATUS_OK and item["source_key"] not in exclude
+                ),
+                "",
             )
+            if canonical:
+                duplicate_of = canonical
+            if (
+                row is not None
+                and str(row.get("status") or "") == MANIFEST_STATUS_OK
+                and str(row.get("sha256") or "")
+                and str(row.get("sha256") or "") != sha256
+            ):
+                promote = _promote_duplicates(
+                    store, str(row.get("sha256") or ""), exclude=exclude
+                )
     elif row is not None:
         sha256 = str(row.get("sha256") or "")
         if sha256 and str(row.get("status") or "") == MANIFEST_STATUS_OK:
@@ -464,30 +496,99 @@ def _scan_root(root: Path) -> tuple[list[str], str]:
     return sorted(set(found)), ""
 
 
+def _previously_populated(documents: list[dict], root_id: str) -> bool:
+    prefix = f"{root_id}:"
+    return any(str(row["source_key"]).startswith(prefix) for row in documents)
+
+
+def _delete_fraction_exceeded(
+    settings: Settings, prune_count: int, previous_count: int
+) -> bool:
+    if previous_count <= 0 or prune_count <= 0:
+        return False
+    limit = float(
+        getattr(settings, "reconcile_max_delete_fraction", 0.5) or 0.0
+    )
+    return (prune_count / previous_count) > limit
+
+
+def _rename_paired_extras(
+    root: Path,
+    extra_files: tuple[str, ...],
+    missing_documents: tuple[str, ...],
+    root_docs: dict[str, dict],
+) -> tuple[tuple[str, ...], int]:
+    """Return extras whose hashes reappear as new files, and unmatched deletes."""
+    from collections import Counter
+
+    if not extra_files:
+        return (), 0
+    extra_hashes: Counter[str] = Counter()
+    extra_by_hash: dict[str, list[str]] = {}
+    for key in extra_files:
+        digest = str((root_docs.get(key) or {}).get("sha256") or "")
+        extra_hashes[digest] += 1
+        extra_by_hash.setdefault(digest, []).append(key)
+    missing_hashes: Counter[str] = Counter()
+    for key in missing_documents:
+        try:
+            host = source_key_to_path(key, {parse_source_key(key)[0]: root})
+            digest, _mtime, _size = file_fingerprint(host)
+        except (CorpusError, OSError, ValueError):
+            continue
+        if digest:
+            missing_hashes[digest] += 1
+    paired: list[str] = []
+    unmatched = 0
+    for digest, extras in extra_by_hash.items():
+        keep = min(len(extras), missing_hashes.get(digest, 0) if digest else 0)
+        paired.extend(sorted(extras)[:keep])
+        unmatched += len(extras) - keep
+    return tuple(sorted(paired)), unmatched
+
+
 def plan_reconciliation(
     settings: Settings,
     *,
     root_id: str = DEFAULT_ROOT_ID,
     store: CorpusStore | None = None,
+    allow_mass_delete: bool = False,
 ) -> ReconciliationPlan:
     """Read-only full-root diff against spans, documents, needles, and parse cache."""
     corpus_id = resolve_corpus_id(settings)
     if store is not None and store.corpus_id != corpus_id:
         raise ChangeError("corpus handle is stale")
     recorded = store.recorded_root_identity(root_id) if store is not None else None
-    inspect = open_corpus_store(settings, require_roots=False)
+    close_inspect = store is None
+    inspect = (
+        store
+        if store is not None
+        else open_corpus_store(settings, require_roots=False)
+    )
     try:
         if inspect.corpus_id != corpus_id:
             raise ChangeError("corpus binding is stale")
         if root_id not in inspect._roots:
             raise ChangeError("corpus root is not bound")
+        if recorded is None:
+            recorded = inspect.recorded_root_identity(root_id)
         root = Path(inspect._roots[root_id])
         current_identity = root_identity(root)
         uncertainty = ""
         rels: list[str] = []
+        recorded_row = {}
+        try:
+            from grain.store.corpus import recorded_root_rows
+
+            recorded_row = recorded_root_rows(inspect._con).get(root_id) or {}
+        except Exception:
+            recorded_row = {}
+        sentinel = str(recorded_row.get("mount_sentinel") or "")
         if recorded is not None and current_identity is not None and current_identity != recorded:
             uncertainty = "changed_identity"
         elif recorded is not None and current_identity is None:
+            uncertainty = "missing_mount"
+        elif sentinel and not Path(sentinel).exists():
             uncertainty = "missing_mount"
         else:
             rels, uncertainty = _scan_root(root)
@@ -515,25 +616,6 @@ def plan_reconciliation(
             if key and not str(key).startswith(prefix)
         }
         unrelated = tuple(sorted(unrelated_ids))
-        live_docs = {
-            key: row
-            for key, row in root_docs.items()
-            if row["status"] in _LIVE_CACHE_STATUSES
-            and (uncertainty or key in scanned_set)
-        }
-        live_hashes = {row["sha256"] for row in live_docs.values() if row["sha256"]}
-        other_hashes = {
-            row["sha256"]
-            for row in documents
-            if row["sha256"]
-            and not str(row["source_key"]).startswith(prefix)
-            and row["status"] in _LIVE_CACHE_STATUSES
-        }
-        referenced_cache = {
-            row["parse_cache_key"]
-            for row in live_docs.values()
-            if row["parse_cache_key"]
-        }
 
         ok_docs = {
             key: row
@@ -577,6 +659,55 @@ def plan_reconciliation(
                 if key.startswith(prefix) and key in ok_docs and key not in span_keys
             )
         )
+
+        empty_root = not uncertainty and not scanned
+        previously = bool(root_docs)
+        if (
+            not uncertainty
+            and empty_root
+            and previously
+            and os.path.ismount(root)
+        ):
+            uncertainty = "empty_mount"
+            prune_suppressed = True
+            missing_documents = ()
+            extra_files = ()
+        mass_delete_paused = False
+        rename_extras, unmatched_deletes = _rename_paired_extras(
+            root, extra_files, missing_documents, root_docs
+        )
+        if (
+            not prune_suppressed
+            and not allow_mass_delete
+            and _delete_fraction_exceeded(
+                settings, unmatched_deletes, len(root_docs)
+            )
+        ):
+            prune_suppressed = True
+            mass_delete_paused = True
+            extra_files = rename_extras
+        prune = extra_files if mass_delete_paused else (
+            () if prune_suppressed else extra_files
+        )
+        live_docs = {
+            key: row
+            for key, row in root_docs.items()
+            if row["status"] in _LIVE_CACHE_STATUSES
+            and (uncertainty or mass_delete_paused or key in scanned_set)
+        }
+        live_hashes = {row["sha256"] for row in live_docs.values() if row["sha256"]}
+        other_hashes = {
+            row["sha256"]
+            for row in documents
+            if row["sha256"]
+            and not str(row["source_key"]).startswith(prefix)
+            and row["status"] in _LIVE_CACHE_STATUSES
+        }
+        referenced_cache = {
+            row["parse_cache_key"]
+            for row in live_docs.values()
+            if row["parse_cache_key"]
+        }
         orphan_parse_cache = tuple(
             sorted(
                 blob
@@ -586,9 +717,6 @@ def plan_reconciliation(
                 and blob not in referenced_cache
             )
         )
-
-        empty_root = not uncertainty and not scanned
-        prune = () if prune_suppressed else extra_files
         return ReconciliationPlan(
             corpus_id=corpus_id,
             root_id=root_id,
@@ -605,9 +733,40 @@ def plan_reconciliation(
             uncertainty=uncertainty,
             empty_root=empty_root,
             unrelated_roots=unrelated,
+            mass_delete_paused=mass_delete_paused,
         )
     finally:
-        inspect.close()
+        if close_inspect:
+            inspect.close()
+
+
+def plan_all_reconciliation(
+    settings: Settings,
+    *,
+    store: CorpusStore | None = None,
+    allow_mass_delete: bool = False,
+) -> tuple[ReconciliationPlan, ...]:
+    """Reconcile every bound root. Faults stay isolated to one root."""
+    inspect = store
+    close = False
+    if inspect is None:
+        inspect = open_corpus_store(settings, require_roots=False)
+        close = True
+    try:
+        plans = []
+        for root_id in inspect._roots:
+            plans.append(
+                plan_reconciliation(
+                    settings,
+                    root_id=root_id,
+                    store=inspect,
+                    allow_mass_delete=allow_mass_delete,
+                )
+            )
+        return tuple(plans)
+    finally:
+        if close:
+            inspect.close()
 
 
 def apply_change_batch(settings: Settings, batch: ChangeBatch) -> ChangePlan:
@@ -625,7 +784,33 @@ def batch_from_paths(
     seen: set[str] = set()
     for raw in paths:
         path = Path(raw)
-        host = path if path.is_absolute() else Path(settings.raw_docs_dir) / path
+        if path.is_absolute():
+            host = path
+        else:
+            existing: list[Path] = []
+            indexed: list[Path] = []
+            for root_id, root in store._roots.items():
+                candidate = Path(root) / path
+                if candidate.is_file():
+                    existing.append(candidate)
+                    continue
+                try:
+                    rel = path.as_posix()
+                    key = make_source_key(root_id, rel)
+                except CorpusError:
+                    continue
+                if store.document_row(key) is not None:
+                    indexed.append(candidate)
+            if len(existing) > 1:
+                raise ChangeError("path is ambiguous across corpus roots")
+            if existing:
+                host = existing[0]
+            elif len(indexed) > 1:
+                raise ChangeError("path is ambiguous across corpus roots")
+            elif indexed:
+                host = indexed[0]
+            else:
+                host = Path(settings.raw_docs_dir) / path
         key = path_to_source_key(host, store._roots)
         if key in seen:
             continue
@@ -637,7 +822,7 @@ def batch_from_paths(
             ops.append(ChangeOp(CHANGE_REMOVE, key))
             continue
         ops.append(ChangeOp(CHANGE_ADD if row is None else CHANGE_EDIT, key))
-    return ChangeBatch(corpus_id=store.corpus_id, root_id=DEFAULT_ROOT_ID, ops=tuple(ops))
+    return ChangeBatch(corpus_id=store.corpus_id, root_id="*", ops=tuple(ops))
 
 
 def _by_suffix(keys: list[str], depth: int) -> dict[tuple[str, ...], list[str]]:
@@ -700,6 +885,8 @@ def batch_from_reconciliation(
     settings: Settings,
     store: CorpusStore,
     plan: ReconciliationPlan,
+    *,
+    verify_hashes: bool = False,
 ) -> ChangeBatch:
     """Turn a verified full-root diff into add/edit/remove ops."""
     if plan.uncertainty:
@@ -719,8 +906,8 @@ def batch_from_reconciliation(
         host = source_key_to_path(key, store._roots)
         try:
             digest, _mtime, _size = file_fingerprint(host)
-        except OSError as exc:
-            raise ChangeError("change target is unreadable") from exc
+        except OSError:
+            continue
         if digest:
             add_by_hash.setdefault(digest, []).append(key)
     renamed_from: set[str] = set()
@@ -752,12 +939,38 @@ def batch_from_reconciliation(
         if entry is None:
             continue
         host = source_key_to_path(key, store._roots)
+        row = store.document_row(key)
         try:
-            sha256, _mtime, size = file_fingerprint(host)
-        except OSError as exc:
-            raise ChangeError("change target is unreadable") from exc
+            stat = host.stat()
+            size = int(stat.st_size)
+            mtime = float(stat.st_mtime)
+        except OSError:
+            ops.append(ChangeOp(CHANGE_EDIT, key))
+            known.add(key)
+            continue
+        stored_mtime = float(row.get("mtime") or 0.0) if row is not None else 0.0
+        stored_size = int(row.get("size") or 0) if row is not None else 0
+        recent = abs(time.time() - mtime) <= HASH_MTIME_SKEW_S
+        if (
+            not verify_hashes
+            and not recent
+            and row is not None
+            and stored_size == size
+            and stored_mtime == mtime
+        ):
+            sha256 = str(entry.sha256 or "")
+        else:
+            try:
+                sha256, _mtime, size = file_fingerprint(host)
+            except OSError:
+                ops.append(ChangeOp(CHANGE_EDIT, key))
+                known.add(key)
+                continue
         file_review = file_review_for(
-            review, host, raw_docs_dir=settings.raw_docs_dir
+            review,
+            host,
+            raw_docs_dir=settings.raw_docs_dir,
+            roots=store._roots,
         )
         want_skip = file_review is not None and file_review.skip_index
         want_prefer = (
@@ -834,16 +1047,24 @@ def ingest_changes(
     on_status=None,
     on_progress=None,
     reconcile: bool = False,
+    verify_hashes: bool = False,
+    allow_mass_delete: bool = False,
 ) -> int:
     """Apply a ChangeBatch through the incremental writer. Empty batches do not scan."""
     from grain.ingest import Ingestor
 
-    plan = plan_changes(settings, batch, store=store)
+    plan = plan_changes(
+        settings,
+        batch,
+        store=store,
+        skip_missing=reconcile,
+        allow_unreadable=reconcile,
+    )
     if not plan.ops:
         if reconcile:
             # A full scan with nothing to apply still reclaims expired storage.
             maintainer = store
-            if maintainer is None or not getattr(maintainer, "_require_roots", False):
+            if maintainer is None or not getattr(maintainer, "_writable", False):
                 maintainer = open_store_for_write(settings)
             try:
                 maintainer.reclaim_expired()
@@ -853,7 +1074,7 @@ def ingest_changes(
         return 0
     close = False
     writer = store
-    if writer is not None and not getattr(writer, "_require_roots", False):
+    if writer is not None and not getattr(writer, "_writable", False):
         writer = None
     if writer is None:
         writer = open_store_for_write(settings)
@@ -866,6 +1087,8 @@ def ingest_changes(
             plan=plan,
         )
         ingestor._reconcile = reconcile
+        ingestor.verify_hashes = verify_hashes
+        ingestor.allow_mass_delete = allow_mass_delete
         return ingestor.run(
             rebuild=False, on_status=on_status, on_progress=on_progress
         )

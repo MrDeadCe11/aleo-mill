@@ -495,7 +495,9 @@ class StructureSidecarTests(unittest.TestCase):
             self.assertTrue(active_sidecar_path(settings, keep).is_file())
             keep.unlink()
             dup.unlink()
-            Ingestor(settings, embeddings=_FakeEmbeddings(), store=store).run()
+            ingest = Ingestor(settings, embeddings=_FakeEmbeddings(), store=store)
+            ingest.allow_mass_delete = True
+            ingest.run()
             cache_files = list(
                 (Path(settings.lance_dir) / "corpora").glob("*/parse_cache/*.json")
             )

@@ -47,7 +47,7 @@ data/raw/**/*  (PDF, EPUB, DOCX, PPTX, HTML, TXT/MD, CSV/TSV, images)
 | `grain/spans.py` | Content-addressed `span_id`, `SpanRef` builders |
 | `grain/expand.py` | Query-time `resolve(..., expand=True)` section context, heading-bounded. Reads neighbors outward from the hit in `(page, ordinal, id)` order, in small batches, until the section or char budget ends |
 | `grain/bbox.py` | On-demand `resolve()` page-local boxes from the active structure sidecar |
-| `grain/ingest.py` | Digester: walk corpus → **reader interface** → extract caps (`INGEST_MAX_PAGES`, `INGEST_MAX_EXTRACTED_BYTES`) → structure-aware chunk (window fallback) → manifest → batched embed → Layer-1 needles |
+| `grain/ingest.py` | Digester: walk each configured corpus root → **reader interface** → extract caps (`INGEST_MAX_PAGES`, `INGEST_MAX_EXTRACTED_BYTES`) → structure-aware chunk (window fallback) → manifest → batched embed → Layer-1 needles. Unavailable roots are isolated; `--verify-hashes` forces a full rehash |
 | `grain/changes.py` | `ChangeBatch` validation, reconciliation diffs, and `ingest_changes` incremental apply; empty batches do not scan |
 | `grain/embeddings.py` | Local SentenceTransformer embedder, loaded by path from the verified model store |
 | `grain/store/` | `SpanStore` protocol + `CorpusStore` (Lance `spans` generation, SQLite documents/needles/meta) |
@@ -74,7 +74,7 @@ Same pattern across packs, needles, and readers: **protocol + `register_*` + con
 | OCR / HTR | Tesseract print in `grain/readers/builtin/` | Multi-hypothesis `alts`, boxes, quality, English form handwriting |
 | Normalizer / hygiene | `grain/hygiene.py` + `grain/packs/` | Script normalizers (polytonic Greek, …) via `register_language` / `register_context` |
 | Embeddings | `LocalEmbeddings` | Embedder interface; in index stamp |
-| Store | `SpanStore` → `CorpusStore`: LanceDB strictly for `spans` (vectors + FTS + scalar BTree, batched writes); stdlib SQLite WAL `state.db` (meta, roots, documents, needles, curation, active pointer), plus `registry.json`, keyed by relative `source_key`. Separate `audit.db` for runs with rolling `.jsonl.gz` archives, verified export and tombstoned clearing | — |
+| Store | `SpanStore` → `CorpusStore`: LanceDB strictly for `spans` (vectors + FTS + scalar BTree, batched writes); stdlib SQLite WAL `state.db` (meta, roots, documents, needles, curation, active pointer), plus `registry.json`, keyed by `source_key` (`root_id:rel`). `CORPUS_ROOTS` binds multiple host folders. Queries read local state when a root is offline. `LANCE_DIR` stays on local disk. Separate `audit.db` for runs with rolling `.jsonl.gz` archives, verified export and tombstoned clearing | — |
 | Exact / needles | `grain/needles/` + HITL overrides in `state.db` | Domain extractors via `register_extractor` |
 | Rerank | `LocalReranker` | Reranker interface |
 | Retrieval backend | `embeddings` | Later `pageindex` |

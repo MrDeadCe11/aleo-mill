@@ -25,6 +25,7 @@ from typing import Any
 from weakref import finalize
 
 from grain.ingest import corpus_files, file_fingerprint
+from grain.store.corpus import configured_roots
 from grain.readers import (
     MillDocument,
     configured_allow_disable,
@@ -919,7 +920,35 @@ def _samples_for_page(
 
 
 def _pdf_paths(settings: Settings, paths: Sequence[str | Path] | None) -> list[Path]:
-    files = corpus_files(settings.raw_docs_dir, paths)
+    from grain.ingest import _accept_corpus_path
+
+    roots = configured_roots(settings)
+    files: list[Path] = []
+    if not paths:
+        for root in roots.values():
+            try:
+                files.extend(corpus_files(root, strict=True))
+            except OSError:
+                continue
+        return sorted({path for path in files if path.suffix.lower() == ".pdf"})
+    for raw in paths:
+        path = Path(raw)
+        candidates = [path] if path.is_absolute() else [path]
+        if not path.is_absolute():
+            candidates.extend(Path(root) / path for root in roots.values())
+        match = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if match is None:
+            raise FileNotFoundError(raw)
+        accepted = None
+        for root in roots.values():
+            accepted = _accept_corpus_path(match, Path(root))
+            if accepted is not None:
+                break
+        if accepted is None:
+            raise FileNotFoundError(
+                f"refusing path outside corpus or locked/hidden: {raw}"
+            )
+        files.append(accepted)
     return [path for path in files if path.suffix.lower() == ".pdf"]
 
 
@@ -1824,6 +1853,10 @@ def _compare_readers(
         "schema_version": REPORT_SCHEMA_VERSION,
         "ts": datetime.now(timezone.utc).isoformat(),
         "root": str(Path(settings.raw_docs_dir).resolve()),
+        "roots": {
+            root_id: str(Path(path).resolve(strict=False))
+            for root_id, path in configured_roots(settings).items()
+        },
         "files": len(pdfs),
         "readers_raw": readers_raw,
         "readers_disable": disable_raw,

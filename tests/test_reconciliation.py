@@ -169,7 +169,7 @@ class ReconciliationTests(unittest.TestCase):
             store.close()
 
             target.unlink()
-            empty = plan_reconciliation(settings)
+            empty = plan_reconciliation(settings, allow_mass_delete=True)
             self.assertTrue(empty.empty_root)
             self.assertFalse(empty.prune_suppressed)
             self.assertEqual(empty.uncertainty, "")
@@ -262,7 +262,7 @@ class ReconciliationTests(unittest.TestCase):
                 con.close()
             store.close()
             (settings.raw_docs_dir / "a.txt").unlink()
-            plan = plan_reconciliation(settings)
+            plan = plan_reconciliation(settings, allow_mass_delete=True)
             self.assertIn("other", plan.unrelated_roots)
             self.assertIn("default:a.txt", plan.prune)
             self.assertNotIn("other:note.txt", plan.prune)

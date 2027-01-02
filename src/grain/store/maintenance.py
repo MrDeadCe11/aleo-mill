@@ -316,7 +316,10 @@ def _scan_sources(roots: dict[str, Path]) -> dict[Path, dict[str, str]]:
     corpus = _corpus()
     scanned: dict[Path, dict[str, str]] = {}
     for raw in roots.values():
-        root = Path(raw).resolve(strict=True)
+        try:
+            root = Path(raw).resolve(strict=True)
+        except OSError as exc:
+            raise corpus.CorpusError("corpus root is unavailable") from exc
         rels, uncertainty = _scan_root(root)
         if uncertainty:
             raise corpus.CorpusError(f"corpus root scan failed: {uncertainty}")

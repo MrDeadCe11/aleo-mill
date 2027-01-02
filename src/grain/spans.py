@@ -39,6 +39,12 @@ def to_span_ref(hit: dict, *, include_text: bool = False) -> dict[str, Any]:
         "path": str(source),
         "score": score,
     }
+    source_key = meta.get("source_key") or hit.get("source_key")
+    if source_key:
+        out["source_key"] = str(source_key)
+    corpus_id = meta.get("corpus_id") or hit.get("corpus_id")
+    if corpus_id:
+        out["corpus_id"] = str(corpus_id)
     if page is not None:
         out["page"] = int(page)
     if include_text:

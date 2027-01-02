@@ -561,6 +561,8 @@ class Mill:
         paths=None,
         on_status: StatusFn | None = None,
         on_progress: ProgressFn | None = None,
+        verify_hashes: bool = False,
+        allow_mass_delete: bool = False,
     ) -> int:
         """Index grain using warmed embeddings and store; refresh handle after rebuild."""
         from grain.ingest import ingest
@@ -592,6 +594,8 @@ class Mill:
             paths=paths,
             on_status=on_status,
             on_progress=on_progress,
+            verify_hashes=verify_hashes,
+            allow_mass_delete=allow_mass_delete,
         )
 
     def ingest_changes(
@@ -601,13 +605,16 @@ class Mill:
         paths=None,
         on_status: StatusFn | None = None,
         on_progress: ProgressFn | None = None,
+        verify_hashes: bool = False,
+        allow_mass_delete: bool = False,
     ) -> int:
         """Apply a ChangeBatch, targeted paths, or a full-root reconciliation diff."""
         from grain.changes import (
+            ChangeBatch,
             batch_from_paths,
             batch_from_reconciliation,
             ingest_changes,
-            plan_reconciliation,
+            plan_all_reconciliation,
         )
         from grain.store import open_store_for_write
         from grain.store.corpus import CorpusStore
@@ -619,7 +626,7 @@ class Mill:
             except Exception:
                 store = None
                 self._store = None
-        if store is None or not isinstance(store, CorpusStore) or not store._require_roots:
+        if store is None or not isinstance(store, CorpusStore) or not store._writable:
             if store is not None:
                 try:
                     store.close()
@@ -632,8 +639,48 @@ class Mill:
                 batch = batch_from_paths(self.settings, store, list(paths))
                 reconcile = False
             else:
-                recon = plan_reconciliation(self.settings, store=store)
-                batch = batch_from_reconciliation(self.settings, store, recon)
+                ops = []
+                corpus_id = store.corpus_id
+                for recon in plan_all_reconciliation(
+                    self.settings,
+                    store=store,
+                    allow_mass_delete=allow_mass_delete,
+                ):
+                    if recon.uncertainty:
+                        message = (
+                            f"root {recon.root_id} skipped: {recon.uncertainty}"
+                        )
+                        print(message)
+                        notify(
+                            on_status,
+                            on_progress,
+                            current=0,
+                            total=0,
+                            message=message,
+                            stage="Ingest",
+                        )
+                        continue
+                    if recon.mass_delete_paused:
+                        message = (
+                            f"prune paused for {recon.root_id}: too many deletions; "
+                            "re-run with --allow-mass-delete"
+                        )
+                        print(message)
+                        notify(
+                            on_status,
+                            on_progress,
+                            current=0,
+                            total=0,
+                            message=message,
+                            stage="Ingest",
+                        )
+                    planned = batch_from_reconciliation(
+                        self.settings, store, recon, verify_hashes=verify_hashes
+                    )
+                    ops.extend(planned.ops)
+                batch = ChangeBatch(
+                    corpus_id=corpus_id, root_id="*", ops=tuple(ops)
+                )
                 reconcile = True
         else:
             reconcile = False
@@ -645,7 +692,50 @@ class Mill:
             on_status=on_status,
             on_progress=on_progress,
             reconcile=reconcile,
+            verify_hashes=verify_hashes,
+            allow_mass_delete=allow_mass_delete,
         )
+
+    def add_root(self, root_id: str, path) -> None:
+        from pathlib import Path
+
+        from grain.store.corpus import format_corpus_roots_setting, open_corpus_store
+
+        store = open_corpus_store(
+            self._settings, require_roots=False, writable=True
+        )
+        try:
+            store.add_root(root_id, Path(path))
+            roots = dict(store._roots)
+        finally:
+            store.close()
+        previous = self._store
+        self._store = None
+        self._close_handle(previous)
+        self._settings = replace(
+            self._settings, corpus_roots=format_corpus_roots_setting(roots)
+        )
+
+    def remove_root(self, root_id: str, *, prune: bool = False) -> None:
+        from grain.store.corpus import format_corpus_roots_setting, open_corpus_store
+
+        store = open_corpus_store(
+            self._settings, require_roots=False, writable=True
+        )
+        try:
+            store.remove_root(root_id, prune=prune)
+            roots = dict(store._roots)
+        finally:
+            store.close()
+        previous = self._store
+        self._store = None
+        self._close_handle(previous)
+        prior_roots = str(getattr(self._settings, "corpus_roots", "") or "").strip()
+        if prior_roots or len(roots) > 1 or "default" not in roots:
+            corpus_roots = format_corpus_roots_setting(roots)
+        else:
+            corpus_roots = ""
+        self._settings = replace(self._settings, corpus_roots=corpus_roots)
 
     def relocate_root(self, new_path, *, root_id: str = "default") -> None:
         """Update `corpus_roots` after a mount move. Zero re-parse and re-embed."""
@@ -666,8 +756,17 @@ class Mill:
         previous = self._store
         self._store = None
         self._close_handle(previous)
+        from grain.store.corpus import bound_corpus_roots, format_corpus_roots_setting
+
+        prior_roots = str(getattr(self._settings, "corpus_roots", "") or "").strip()
+        bound = bound_corpus_roots(self._settings)
+        updates: dict = {}
+        if prior_roots or len(bound) > 1:
+            updates["corpus_roots"] = format_corpus_roots_setting(bound)
         if root_id == "default":
-            self._settings = replace(self._settings, raw_docs_dir=Path(new_path))
+            updates["raw_docs_dir"] = Path(bound.get("default", new_path)).resolve()
+        if updates:
+            self._settings = replace(self._settings, **updates)
 
     def close(self) -> None:
         """Release the store, chat client, models, and any persistent reader workers."""

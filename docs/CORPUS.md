@@ -133,4 +133,4 @@ so unlinked historical grades are omitted when filtering.
 
 Nothing in Mill's core code depends on this corpus; point `RAW_DOCS_DIR` at any other folder to index a different library.
 
-**Later:** multiple network folders / call sites on one Mill box via `RAW_DOCS_DIRS` or a site map (sequential walk, per-site stamp). See [PLAN.md](PLAN.md) — *Later — Multi-root corpus sites*. Mounting shares under one parent tree works today with a single `RAW_DOCS_DIR`.
+Multiple folders bind through `CORPUS_ROOTS` (`root_id=path` pairs). When that setting is unset, `RAW_DOCS_DIR` binds as `default`. Overlapping or nested roots are rejected. `aleo-mill roots list|add|relocate|remove --prune` manages bound roots. Queries keep working from local `state.db` and spans when a root is offline. `LANCE_DIR` must stay on local disk.

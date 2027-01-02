@@ -213,7 +213,8 @@ class ExpandResolveTests(unittest.TestCase):
             span = to_span(hit)
             self.assertNotIn("expanded_text", span)
             self.assertEqual(
-                to_span_ref(hit).keys() <= {"id", "source", "path", "page", "score"},
+                to_span_ref(hit).keys()
+                <= {"id", "source", "path", "page", "score", "source_key", "corpus_id"},
                 True,
             )
 

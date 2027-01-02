@@ -105,11 +105,22 @@ def preview_render_dpi(
     return max(1, int(dpi * scale))
 
 
-def _display_source(source: str, raw_docs_dir: Path | None) -> str:
+def _display_source(
+    source: str,
+    raw_docs_dir: Path | None,
+    roots: dict[str, Path] | None = None,
+) -> str:
     if ":" in source and not Path(source).is_absolute():
-        _root_id, _sep, rel = source.partition(":")
-        if rel:
-            return rel
+        root_id, _sep, rel = source.partition(":")
+        if root_id and rel:
+            return rel if root_id == "default" else source
+    if roots:
+        try:
+            from grain.store.corpus import path_to_source_key, source_key_review_label
+
+            return source_key_review_label(path_to_source_key(source, roots))
+        except Exception:
+            pass
     if raw_docs_dir is not None:
         try:
             return Path(source).resolve().relative_to(raw_docs_dir.resolve()).as_posix()
@@ -558,7 +569,11 @@ class CompareReviewPane:
         # Populate file filter dropdown
         counts: dict[str, int] = {}
         for row in self._flagged:
-            label = _display_source(str(row.get("source") or ""), settings.raw_docs_dir)
+            label = _display_source(
+                str(row.get("source") or ""),
+                settings.raw_docs_dir,
+                self._review_roots(settings),
+            )
             counts[label] = counts.get(label, 0) + 1
         file_values = ["All files"] + [
             f"{label} ({counts[label]})" for label in sorted(counts)
@@ -612,9 +627,20 @@ class CompareReviewPane:
         if chosen:
             self.show_report(Path(chosen))
 
+    def _review_roots(self, settings: Settings) -> dict[str, Path]:
+        from grain.store.corpus import configured_roots
+
+        return configured_roots(settings)
+
     def _row_matches_filters(self, row: dict[str, Any], raw_docs_dir: Path | None) -> bool:
         q_mode = self._queue_filter.get()
-        is_rev, _ = effective_status_for_row(self._review, row, raw_docs_dir=raw_docs_dir)
+        settings = self._get_settings()
+        is_rev, _ = effective_status_for_row(
+            self._review,
+            row,
+            raw_docs_dir=raw_docs_dir,
+            roots=self._review_roots(settings),
+        )
         if q_mode == "Pending" and is_rev:
             return False
         if q_mode == "Reviewed" and not is_rev:
@@ -629,13 +655,25 @@ class CompareReviewPane:
         f_choice = self._file_filter.get()
         if f_choice and f_choice != "All files":
             wanted = f_choice.rsplit(" (", 1)[0]
-            if _display_source(str(row.get("source") or ""), raw_docs_dir) != wanted:
+            if (
+                _display_source(
+                    str(row.get("source") or ""),
+                    raw_docs_dir,
+                    self._review_roots(self._get_settings()),
+                )
+                != wanted
+            ):
                 return False
         return True
 
     def _update_status_line(self) -> None:
         settings = self._get_settings()
-        stats = queue_stats(self._flagged, self._review, raw_docs_dir=settings.raw_docs_dir)
+        stats = queue_stats(
+            self._flagged,
+            self._review,
+            raw_docs_dir=settings.raw_docs_dir,
+            roots=self._review_roots(settings),
+        )
         name = self._report_path.name if self._report_path is not None else "(no report)"
         extras: list[str] = []
         if stats.preferred_files:
@@ -662,12 +700,24 @@ class CompareReviewPane:
             if not self._row_matches_filters(row, raw_dir):
                 continue
             _, status_label = effective_status_for_row(
-                self._review, row, raw_docs_dir=raw_dir
+                self._review,
+                row,
+                raw_docs_dir=raw_dir,
+                roots=self._review_roots(settings),
             )
-            sug = suggestion_for_row(self._suggestions, row, raw_docs_dir=raw_dir)
+            sug = suggestion_for_row(
+                self._suggestions,
+                row,
+                raw_docs_dir=raw_dir,
+                roots=self._review_roots(settings),
+            )
             llm_label = sug.label() if sug is not None else "—"
             kind_short = "file" if row.get("kind") == "file_flag" else "page"
-            disp_src = _display_source(str(row.get("source") or ""), raw_dir)
+            disp_src = _display_source(
+                str(row.get("source") or ""),
+                raw_dir,
+                self._review_roots(settings),
+            )
             page_val = row.get("page")
             iid = self._tree.insert(
                 "",
@@ -743,7 +793,10 @@ class CompareReviewPane:
         iid_by_key = {self._row_key(row): iid for iid, row in self._tree_rows.items()}
         for row in order:
             is_rev, _ = effective_status_for_row(
-                self._review, row, raw_docs_dir=raw_dir
+                self._review,
+                row,
+                raw_docs_dir=raw_dir,
+                roots=self._review_roots(settings),
             )
             if is_rev:
                 continue
@@ -765,7 +818,12 @@ class CompareReviewPane:
     def _clear_viewer(self) -> None:
         self._pdf_canvas.delete("all")
         settings = self._get_settings()
-        stats = queue_stats(self._flagged, self._review, raw_docs_dir=settings.raw_docs_dir)
+        stats = queue_stats(
+            self._flagged,
+            self._review,
+            raw_docs_dir=settings.raw_docs_dir,
+            roots=self._review_roots(settings),
+        )
         if self._queue_filter.get() == "Pending" and stats.pending == 0 and stats.total_flagged > 0:
             empty_text = "Review queue clear."
         else:
@@ -1091,12 +1149,19 @@ class CompareReviewPane:
     def _populate_review_form(self, row: dict[str, Any]) -> None:
         settings = self._get_settings()
         source = str(row.get("source") or "")
-        disp = _display_source(source, settings.raw_docs_dir)
+        disp = _display_source(source, settings.raw_docs_dir, self._review_roots(settings))
         is_page = row.get("kind") == "page_flag" and row.get("page") is not None
 
-        dec = decision_for_row(self._review, row, raw_docs_dir=settings.raw_docs_dir)
-        file_rev = file_review_for(self._review, source, raw_docs_dir=settings.raw_docs_dir)
-        sug = suggestion_for_row(self._suggestions, row, raw_docs_dir=settings.raw_docs_dir)
+        roots = self._review_roots(settings)
+        dec = decision_for_row(
+            self._review, row, raw_docs_dir=settings.raw_docs_dir, roots=roots
+        )
+        file_rev = file_review_for(
+            self._review, source, raw_docs_dir=settings.raw_docs_dir, roots=roots
+        )
+        sug = suggestion_for_row(
+            self._suggestions, row, raw_docs_dir=settings.raw_docs_dir, roots=roots
+        )
 
         scope_bits = [f"{'Page ' + str(row['page']) + ' of ' if is_page else 'File: '}{disp}"]
         if is_page and file_rev is not None and file_rev.file_decision.is_set:
@@ -1146,7 +1211,10 @@ class CompareReviewPane:
             return
         settings = self._get_settings()
         sug = suggestion_for_row(
-            self._suggestions, self._current_row, raw_docs_dir=settings.raw_docs_dir
+            self._suggestions,
+            self._current_row,
+            raw_docs_dir=settings.raw_docs_dir,
+            roots=self._review_roots(settings),
         )
         if sug is None or not sug.reader_id:
             return
@@ -1172,6 +1240,7 @@ class CompareReviewPane:
             tags=tags,
             notes=notes,
             raw_docs_dir=settings.raw_docs_dir,
+            roots=self._review_roots(settings),
         )
         save_review(self._review, settings)
         saved_msg = "Saved file-level override → state.db"
@@ -1207,6 +1276,7 @@ class CompareReviewPane:
                 tags=tags,
                 notes=notes,
                 raw_docs_dir=settings.raw_docs_dir,
+                roots=self._review_roots(settings),
             )
         else:
             set_file_review(
@@ -1216,6 +1286,7 @@ class CompareReviewPane:
                 tags=tags,
                 notes=notes,
                 raw_docs_dir=settings.raw_docs_dir,
+                roots=self._review_roots(settings),
             )
         save_review(self._review, settings)
         saved_msg = "Saved → state.db"
@@ -1246,6 +1317,7 @@ class CompareReviewPane:
             source,
             page=page,
             raw_docs_dir=settings.raw_docs_dir,
+            roots=self._review_roots(settings),
         )
         if changed:
             save_review(self._review, settings)

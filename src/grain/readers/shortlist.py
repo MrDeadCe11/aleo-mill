@@ -15,6 +15,7 @@ from typing import Any
 
 from grain.compare import flagged_rows
 from grain.readers.review import review_key, save_suggestions
+from grain.store.corpus import configured_roots
 from mill.config import (
     ChatProbe,
     EndpointPolicyError,
@@ -157,9 +158,10 @@ def _prompt_for_row(
     *,
     metrics: Sequence[dict[str, Any]],
     raw_docs_dir: Path | None,
+    roots: dict[str, Path] | None = None,
 ) -> str:
     source = str(row.get("source") or "")
-    key = review_key(source, raw_docs_dir=raw_docs_dir)
+    key = review_key(source, raw_docs_dir=raw_docs_dir, roots=roots)
     samples = row.get("samples") or {}
     excerpts: list[str] = []
     qualities: list[str] = []
@@ -192,10 +194,11 @@ def _pending_row(
     raw_docs_dir: Path | None,
     state: str,
     notes: str,
+    roots: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
     source = str(row.get("source") or "")
     return {
-        "source": review_key(source, raw_docs_dir=raw_docs_dir),
+        "source": review_key(source, raw_docs_dir=raw_docs_dir, roots=roots),
         "page": None if row.get("page") is None else int(row["page"]),
         "reader_id": "",
         "confidence": None,
@@ -262,6 +265,7 @@ def shortlist_readers(
     Invalid or unknown picks become `error`. Human review YAML is not read or written.
     """
     flagged = flagged_rows(rows)
+    roots = configured_roots(settings)
     probe = _policy_probe(settings, settings.openai_base_url)
     if probe is None:
         probe = (probe_fn or probe_chat)(settings)
@@ -291,6 +295,7 @@ def shortlist_readers(
                     raw_docs_dir=settings.raw_docs_dir,
                     state="pending_llm",
                     notes=error,
+                    roots=roots,
                 )
             )
             pending += 1
@@ -368,8 +373,13 @@ def _shortlist_flagged(
     pending = 0
     failed = 0
     total = len(flagged)
+    roots = configured_roots(settings)
     for index, row in enumerate(flagged, 1):
-        key = review_key(str(row.get("source") or ""), raw_docs_dir=settings.raw_docs_dir)
+        key = review_key(
+            str(row.get("source") or ""),
+            raw_docs_dir=settings.raw_docs_dir,
+            roots=roots,
+        )
         page = row.get("page")
         label = f"{key} p.{page}" if page is not None else key
         notify(
@@ -385,6 +395,7 @@ def _shortlist_flagged(
             row,
             metrics=_metrics_for_source(rows, str(row.get("source") or "")),
             raw_docs_dir=settings.raw_docs_dir,
+            roots=roots,
         )
         try:
             result = completer(
@@ -405,6 +416,7 @@ def _shortlist_flagged(
                     raw_docs_dir=settings.raw_docs_dir,
                     state="pending_llm",
                     notes=str(exc),
+                    roots=roots,
                 )
             )
             pending += 1
@@ -416,6 +428,7 @@ def _shortlist_flagged(
                     raw_docs_dir=settings.raw_docs_dir,
                     state="error",
                     notes="invalid LLM JSON or unknown reader_id",
+                    roots=roots,
                 )
             )
             failed += 1
@@ -443,6 +456,7 @@ def _shortlist_flagged(
                 "source": review_key(
                     str(row.get("source") or ""),
                     raw_docs_dir=settings.raw_docs_dir,
+                    roots=roots,
                 ),
                 "page": None if row.get("page") is None else int(row["page"]),
                 "reader_id": reader_id,

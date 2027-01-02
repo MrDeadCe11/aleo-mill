@@ -131,9 +131,13 @@ def _source_page_prefers(
     settings: Settings, source: str | Path
 ) -> dict[int, str]:
     from grain.readers.review import file_review_for, load_review
+    from grain.store.corpus import configured_roots
 
     entry = file_review_for(
-        load_review(settings), source, raw_docs_dir=settings.raw_docs_dir
+        load_review(settings),
+        source,
+        raw_docs_dir=settings.raw_docs_dir,
+        roots=configured_roots(settings),
     )
     if entry is None:
         return {}

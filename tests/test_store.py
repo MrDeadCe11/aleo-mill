@@ -629,8 +629,9 @@ class CorpusMigrationTests(unittest.TestCase):
             migrate(con, STATE_MIGRATIONS[:1], latest=1)
             for table, rows in kept.items():
                 for row in rows:
-                    marks = ", ".join("?" for _ in row)
-                    con.execute(f"INSERT INTO {table} VALUES ({marks})", row)
+                    values = row[:2] if table == "corpus_roots" else row
+                    marks = ", ".join("?" for _ in values)
+                    con.execute(f"INSERT INTO {table} VALUES ({marks})", values)
             con.execute(
                 "INSERT INTO reader_suggestions (source_key, prefer, notes) "
                 "VALUES ('default:a.txt', 'docling', 'kept')"

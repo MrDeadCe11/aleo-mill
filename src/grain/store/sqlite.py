@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 BUSY_TIMEOUT_MS = 5000
-STATE_USER_VERSION = 2
+STATE_USER_VERSION = 3
 AUDIT_USER_VERSION = 1
 
 _STATE_V1: tuple[str, ...] = (
@@ -203,9 +203,18 @@ _STATE_V2: tuple[str, ...] = (
     """,
 )
 
+_STATE_V3: tuple[str, ...] = (
+    "ALTER TABLE corpus_roots ADD COLUMN device_id INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE corpus_roots ADD COLUMN inode INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE corpus_roots ADD COLUMN last_seen_utc TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE corpus_roots ADD COLUMN status TEXT NOT NULL DEFAULT 'ok'",
+    "ALTER TABLE corpus_roots ADD COLUMN mount_sentinel TEXT NOT NULL DEFAULT ''",
+)
+
 STATE_MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
     (1, _STATE_V1),
     (2, _STATE_V2),
+    (3, _STATE_V3),
 )
 AUDIT_MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((1, _AUDIT_V1),)
 

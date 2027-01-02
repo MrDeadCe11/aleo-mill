@@ -2,7 +2,8 @@
 
   aleo-mill doctor [--chat] [--discover]
   aleo-mill status [--json]
-  aleo-mill ingest [--rebuild]
+  aleo-mill ingest [--rebuild] [--verify-hashes] [--allow-mass-delete]
+  aleo-mill roots list|add|relocate|remove [--prune]
   aleo-mill needles discover|apply|import|export
   aleo-mill query "…" [--k N] [--top-n N] [--full] [--llm-stages S] [--no-log] [--json]
   aleo-mill retrieve "…" [--k N] [--min-cosine F] [--full] [--json]
@@ -34,7 +35,12 @@ from app.open_doc import document_uri, osc8_link
 from grain.ingest import corpus_coverage_for, format_coverage
 from grain.retrieve import format_context, passage_label
 from grain.spans import hits_to_span_refs, to_span, to_span_ref
-from grain.store.corpus import apply_private_umask, check_private_permissions, chmod_owner_only
+from grain.store.corpus import (
+    apply_private_umask,
+    check_private_permissions,
+    chmod_owner_only,
+    configured_roots,
+)
 from mill.config import (
     CONFIG_SPECS,
     default_dotenv_path,
@@ -276,7 +282,12 @@ def status_cmd(
     review = load_review(settings)
     latest = latest_diff_report(settings=settings)
     stats = (
-        queue_stats(load_diff_rows(latest), review, raw_docs_dir=settings.raw_docs_dir)
+        queue_stats(
+            load_diff_rows(latest),
+            review,
+            raw_docs_dir=settings.raw_docs_dir,
+            roots=configured_roots(settings),
+        )
         if latest is not None
         else None
     )
@@ -295,6 +306,8 @@ def status_cmd(
             "review_pending": stats.pending if stats is not None else 0,
             "review_preferred": stats.preferred_files if stats is not None else sum(1 for e in review.files.values() if e.prefer),
             "review_skipped": stats.skipped_files if stats is not None else sum(1 for e in review.files.values() if e.skip_index),
+            "corpus_id": getattr(store, "corpus_id", ""),
+            "stamp": store.read_stamp() if hasattr(store, "read_stamp") else "",
         }
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         return
@@ -315,6 +328,8 @@ def status_cmd(
 @app.command("ingest")
 def ingest_cmd(
     rebuild: bool = typer.Option(False, "--rebuild"),
+    verify_hashes: bool = typer.Option(False, "--verify-hashes"),
+    allow_mass_delete: bool = typer.Option(False, "--allow-mass-delete"),
 ) -> None:
     """Chunk + index data/raw into the vector store (no LLM).
 
@@ -351,7 +366,11 @@ def ingest_cmd(
 
     try:
         written = mill.ingest(
-            rebuild=rebuild, on_status=bar.status, on_progress=bar.progress
+            rebuild=rebuild,
+            on_status=bar.status,
+            on_progress=bar.progress,
+            verify_hashes=verify_hashes,
+            allow_mass_delete=allow_mass_delete,
         )
         bar.close()
     except (CorpusError, RebuildAbortedError, ModelError) as exc:
@@ -471,6 +490,8 @@ def query_cmd(
             "spans": res.spans,
             "trace": res.trace,
             "run_id": (res.run or {}).get("id") if res.logged else None,
+            "corpus_id": res.corpus_id,
+            "stamp": res.stamp,
         }
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         return
@@ -730,6 +751,7 @@ def review_status_cmd(
         load_diff_rows(report_path),
         review,
         raw_docs_dir=settings.raw_docs_dir,
+        roots=configured_roots(settings),
     )
     typer.echo(f"report: {report_path}")
     typer.echo("review_store: state.db")
@@ -761,6 +783,7 @@ def review_list_cmd(
     )
 
     settings = load_settings()
+    roots = configured_roots(settings)
     review = load_review(settings)
     suggestions = load_suggestions(settings)
     report_path = _resolve_diff_report(report, settings)
@@ -769,7 +792,7 @@ def review_list_cmd(
     shown = 0
     for row in rows:
         is_rev, status_label = effective_status_for_row(
-            review, row, raw_docs_dir=settings.raw_docs_dir
+            review, row, raw_docs_dir=settings.raw_docs_dir, roots=roots
         )
         if not all_rows and is_rev:
             continue
@@ -779,10 +802,12 @@ def review_list_cmd(
         src = str(row.get("source") or "")
         if file_filter and file_filter.lower() not in src.lower():
             continue
-        key = review_key(src, raw_docs_dir=settings.raw_docs_dir)
+        key = review_key(src, raw_docs_dir=settings.raw_docs_dir, roots=roots)
         page_str = f"p.{row['page']}" if row.get("page") is not None else "-"
         reasons = ",".join(row.get("reasons") or [])
-        sug = suggestion_for_row(suggestions, row, raw_docs_dir=settings.raw_docs_dir)
+        sug = suggestion_for_row(
+            suggestions, row, raw_docs_dir=settings.raw_docs_dir, roots=roots
+        )
         sug_str = f"  llm={sug.label()}" if sug is not None else ""
         typer.echo(f"[{status_label}] {rkind:4s} {key} {page_str:5s} ({reasons}){sug_str}")
         shown += 1
@@ -841,6 +866,7 @@ def review_set_cmd(
     )
 
     settings = load_settings()
+    roots = configured_roots(settings)
     review = load_review(settings)
     if page is not None:
         key = set_page_review(
@@ -851,6 +877,7 @@ def review_set_cmd(
             tags=tag,
             notes=notes,
             raw_docs_dir=settings.raw_docs_dir,
+            roots=roots,
         )
         scope = f"{key} p.{page}"
     else:
@@ -861,6 +888,7 @@ def review_set_cmd(
             tags=tag,
             notes=notes,
             raw_docs_dir=settings.raw_docs_dir,
+            roots=roots,
         )
         scope = key
     save_review(review, settings)
@@ -877,7 +905,13 @@ def review_clear_cmd(
 
     settings = load_settings()
     review = load_review(settings)
-    changed = clear_review(review, source, page=page, raw_docs_dir=settings.raw_docs_dir)
+    changed = clear_review(
+        review,
+        source,
+        page=page,
+        raw_docs_dir=settings.raw_docs_dir,
+        roots=configured_roots(settings),
+    )
     if changed:
         save_review(review, settings)
         typer.echo(f"Cleared override for {source}" + (f" p.{page}" if page is not None else ""))
@@ -1234,6 +1268,84 @@ def models_import_cmd(
         if c.notice:
             typer.echo(c.notice)
         typer.echo(f"{c.name}: {'already installed' if reused else 'installed'} {path}")
+
+
+roots_app = typer.Typer(
+    add_completion=False,
+    no_args_is_help=True,
+    help="List, add, relocate, or remove corpus roots.",
+)
+app.add_typer(roots_app, name="roots")
+
+
+@roots_app.command("list")
+def roots_list_cmd() -> None:
+    from grain.store.corpus import bound_corpus_roots, recorded_root_rows, resolve_corpus_id, state_db_path
+    from grain.store.sqlite import open_state_db_existing
+
+    settings = load_settings()
+    try:
+        roots = bound_corpus_roots(settings)
+        corpus_id = resolve_corpus_id(settings)
+        con = open_state_db_existing(state_db_path(settings.lance_dir, corpus_id))
+        try:
+            rows = recorded_root_rows(con)
+        finally:
+            con.close()
+    except Exception as exc:
+        _fail(str(exc))
+        return
+    for root_id, path in roots.items():
+        status = str((rows.get(root_id) or {}).get("status") or "")
+        typer.echo(f"{root_id}\t{path}\t{status}")
+
+
+@roots_app.command("add")
+def roots_add_cmd(root_id: str, path: Path) -> None:
+    mill, _report = open_mill(warmup=False, chat=False, embeddings=False, reranker=False, index=False)
+    try:
+        mill.add_root(root_id, path)
+        save_env_values({"CORPUS_ROOTS": mill.settings.corpus_roots})
+    except Exception as exc:
+        _fail(str(exc))
+    finally:
+        mill.close()
+    typer.echo(f"added {root_id}")
+
+
+@roots_app.command("relocate")
+def roots_relocate_cmd(root_id: str, path: Path) -> None:
+    mill, _report = open_mill(warmup=False, chat=False, embeddings=False, reranker=False, index=False)
+    try:
+        mill.relocate_root(path, root_id=root_id)
+        updates: dict[str, str] = {}
+        if root_id == "default":
+            updates["RAW_DOCS_DIR"] = str(Path(mill.settings.raw_docs_dir).resolve())
+        if mill.settings.corpus_roots:
+            updates["CORPUS_ROOTS"] = mill.settings.corpus_roots
+        if updates:
+            save_env_values(updates)
+    except Exception as exc:
+        _fail(str(exc))
+    finally:
+        mill.close()
+    typer.echo(f"relocated {root_id}")
+
+
+@roots_app.command("remove")
+def roots_remove_cmd(
+    root_id: str,
+    prune: bool = typer.Option(False, "--prune"),
+) -> None:
+    mill, _report = open_mill(warmup=False, chat=False, embeddings=False, reranker=False, index=False)
+    try:
+        mill.remove_root(root_id, prune=prune)
+        save_env_values({"CORPUS_ROOTS": mill.settings.corpus_roots})
+    except Exception as exc:
+        _fail(str(exc))
+    finally:
+        mill.close()
+    typer.echo(f"removed {root_id}")
 
 
 maintenance_app = typer.Typer(

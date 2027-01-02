@@ -21,7 +21,7 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
 from app.lifecycle import open_mill
 from app.open_doc import open_corpus_doc
@@ -654,6 +654,103 @@ def main() -> None:
                 )
             row_idx += 1
         frame.columnconfigure(1, weight=1)
+
+    roots_frame = ttk.LabelFrame(config_body, text="Corpus roots", padding=8)
+    roots_frame.pack(fill="x", pady=(0, 8))
+    roots_list = tk.Listbox(roots_frame, height=4)
+    roots_list.pack(fill="x")
+    roots_btns = ttk.Frame(roots_frame)
+    roots_btns.pack(fill="x", pady=(6, 0))
+
+    def refresh_roots_list() -> None:
+        roots_list.delete(0, "end")
+        try:
+            from grain.store.corpus import bound_corpus_roots
+
+            roots = bound_corpus_roots(load_settings())
+        except Exception:
+            roots = {"default": load_settings().raw_docs_dir}
+        for root_id, path in roots.items():
+            roots_list.insert("end", f"{root_id}  {path}")
+
+    def gui_add_root() -> None:
+        root_id = simpledialog.askstring("Add root", "Root id:", parent=root)
+        if not root_id:
+            return
+        chosen = filedialog.askdirectory(title="Root folder", parent=root)
+        if not chosen:
+            return
+        mill, _report = open_mill(
+            warmup=False, chat=False, embeddings=False, reranker=False, index=False
+        )
+        try:
+            mill.add_root(root_id, chosen)
+            save_env_values({"CORPUS_ROOTS": mill.settings.corpus_roots})
+        except Exception as exc:
+            messagebox.showerror("Add root", str(exc), parent=root)
+        finally:
+            mill.close()
+        refresh_roots_list()
+
+    def gui_relocate_root() -> None:
+        selection = roots_list.curselection()
+        if not selection:
+            return
+        root_id = roots_list.get(selection[0]).split()[0]
+        chosen = filedialog.askdirectory(title="Relocate root", parent=root)
+        if not chosen:
+            return
+        mill, _report = open_mill(
+            warmup=False, chat=False, embeddings=False, reranker=False, index=False
+        )
+        try:
+            mill.relocate_root(chosen, root_id=root_id)
+            updates: dict[str, str] = {}
+            if mill.settings.corpus_roots:
+                updates["CORPUS_ROOTS"] = mill.settings.corpus_roots
+            if root_id == "default":
+                updates["RAW_DOCS_DIR"] = str(Path(mill.settings.raw_docs_dir).resolve())
+            if updates:
+                save_env_values(updates)
+        except Exception as exc:
+            messagebox.showerror("Relocate root", str(exc), parent=root)
+        finally:
+            mill.close()
+        refresh_roots_list()
+
+    def gui_remove_root() -> None:
+        selection = roots_list.curselection()
+        if not selection:
+            return
+        root_id = roots_list.get(selection[0]).split()[0]
+        prune = messagebox.askyesnocancel(
+            "Remove root",
+            f"Remove {root_id}?\n\nYes: prune its indexed documents.\n"
+            "No: unbind only if the root has no indexed documents.",
+            parent=root,
+        )
+        if prune is None:
+            return
+        mill, _report = open_mill(
+            warmup=False, chat=False, embeddings=False, reranker=False, index=False
+        )
+        try:
+            mill.remove_root(root_id, prune=bool(prune))
+            save_env_values({"CORPUS_ROOTS": mill.settings.corpus_roots})
+        except Exception as exc:
+            messagebox.showerror("Remove root", str(exc), parent=root)
+        finally:
+            mill.close()
+        refresh_roots_list()
+
+    ttk.Button(roots_btns, text="Add…", command=gui_add_root).pack(side="left")
+    ttk.Button(roots_btns, text="Relocate…", command=gui_relocate_root).pack(
+        side="left", padx=(8, 0)
+    )
+    ttk.Button(roots_btns, text="Remove…", command=gui_remove_root).pack(
+        side="left", padx=(8, 0)
+    )
+    refresh_roots_list()
 
     stage_frame = ttk.LabelFrame(
         section_frames["llm"], text="Opt-in LLM stages (off by default)", padding=8

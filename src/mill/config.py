@@ -67,6 +67,9 @@ DEFAULT_MINERU_TIER = "standard"
 DEFAULT_MINERU_OCR_MODE = "auto"
 DEFAULT_LANCE_CLEANUP_GRACE_MIN = 10
 DEFAULT_LANCE_REBUILD_HEADROOM_BYTES = 64 * 1024 * 1024
+DEFAULT_RECONCILE_MAX_DELETE_FRACTION = 0.5
+NETWORK_FILESYSTEMS = frozenset({"nfs", "nfs4", "cifs", "smb3", "smb2", "fuse.sshfs"})
+_ROOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 DEFAULT_RUN_LOG = "full"
 VALID_RUN_LOG = ("full", "off")
 DEFAULT_RUN_RETENTION_DAYS = 30
@@ -161,6 +164,8 @@ class Settings:
     run_log: str = DEFAULT_RUN_LOG  # "full" or "off"
     run_retention_days: int = DEFAULT_RUN_RETENTION_DAYS  # 0 never archives
     run_archive_clear_after_export: bool = False
+    corpus_roots: str = ""
+    reconcile_max_delete_fraction: float = DEFAULT_RECONCILE_MAX_DELETE_FRACTION
 
     @property
     def store_dir(self) -> Path:
@@ -567,6 +572,97 @@ def _validate_table_capable(raw: str) -> str:
     return _csv(parse_table_capable_readers(raw))
 
 
+def parse_corpus_roots(raw: str | None) -> tuple[tuple[str, str], ...]:
+    """Parse `root_id=path` pairs. Empty input means the RAW_DOCS_DIR fallback."""
+    text = "" if raw is None else str(raw).strip()
+    if not text:
+        return ()
+    pairs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for item in text.split(","):
+        piece = item.strip()
+        if not piece:
+            continue
+        if "=" not in piece:
+            raise ValueError("CORPUS_ROOTS entries must be root_id=path")
+        root_id, path = piece.split("=", 1)
+        root_id = root_id.strip()
+        path = path.strip()
+        if not _ROOT_ID_RE.fullmatch(root_id):
+            raise ValueError(f"root id is invalid: {root_id!r}")
+        if not path:
+            raise ValueError(f"root path is missing for {root_id}")
+        if root_id in seen:
+            raise ValueError(f"duplicate root id {root_id}")
+        seen.add(root_id)
+        pairs.append((root_id, path))
+    if not pairs:
+        raise ValueError("CORPUS_ROOTS is empty")
+    return tuple(pairs)
+
+
+def format_corpus_roots(pairs: tuple[tuple[str, str], ...] | list[tuple[str, str]]) -> str:
+    return ",".join(f"{root_id}={path}" for root_id, path in pairs)
+
+
+def _validate_corpus_roots(raw: str) -> str:
+    pairs = parse_corpus_roots(raw)
+    return format_corpus_roots(pairs)
+
+
+def _unescape_mount(value: str) -> str:
+    return re.sub(
+        r"\\([0-7]{3})",
+        lambda match: chr(int(match.group(1), 8)),
+        value,
+    )
+
+
+def filesystem_type(path: Path) -> str:
+    """Return the mount filesystem type for `path`, or '' when unknown."""
+    try:
+        target = Path(path).resolve(strict=False)
+    except OSError:
+        target = Path(path)
+    best = ""
+    best_len = -1
+    try:
+        lines = Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        left, sep, right = line.partition(" - ")
+        if not sep:
+            continue
+        fields = left.split()
+        kind = right.split()
+        if len(fields) < 5 or not kind:
+            continue
+        mountpoint = Path(_unescape_mount(fields[4]))
+        try:
+            target.relative_to(mountpoint)
+        except ValueError:
+            continue
+        length = len(mountpoint.parts)
+        if length > best_len:
+            best_len = length
+            best = kind[0]
+    return best
+
+
+def require_local_lance_dir(path: Path) -> None:
+    """Refuse SQLite WAL / flock storage on network filesystems."""
+    kind = filesystem_type(path).lower()
+    if kind in NETWORK_FILESYSTEMS or kind.startswith("nfs"):
+        raise ValueError("LANCE_DIR must stay on a local filesystem")
+
+
+def _validate_lance_dir(raw: str) -> str:
+    text = _validate_path(raw)
+    require_local_lance_dir(_path_from_raw(text, text))
+    return text
+
+
 def _validate_context_window(raw: str) -> str:
     if not raw.strip():
         return ""
@@ -592,7 +688,13 @@ CONFIG_SPECS: tuple[ConfigSpec, ...] = (
           DEFAULT_STORE_BACKEND, requires_rebuild=True, gui_section="paths",
           reload_runtime=True, validate_fn=_validate_store_backend),
     _spec("LANCE_DIR", "lance_dir", "paths", "LanceDB dir", "path", "data/processed/lance",
-          gui_section="paths", reload_runtime=True, validate_fn=_validate_path),
+          gui_section="paths", reload_runtime=True, validate_fn=_validate_lance_dir),
+    _spec("CORPUS_ROOTS", "corpus_roots", "paths", "Corpus roots (id=path)", "str", "",
+          gui_section="paths", reload_runtime=True, validate_fn=_validate_corpus_roots),
+    _spec("RECONCILE_MAX_DELETE_FRACTION", "reconcile_max_delete_fraction", "paths",
+          "Max prune fraction", "float", str(DEFAULT_RECONCILE_MAX_DELETE_FRACTION),
+          gui_section="paths", reload_runtime=True,
+          validate_fn=lambda v: _validate_float(v, minimum=0.0, maximum=1.0)),
     _spec("COLLECTION_NAME", "collection_name", "paths", "Collection", "str", "corpus",
           requires_rebuild=True, gui_section="paths", reload_runtime=True,
           validate_fn=_validate_nonempty),
@@ -924,6 +1026,7 @@ def _settings_from_raw(
     values["language_packs"] = language_packs
     values["context_packs"] = context_packs
     _validate_chunk_pair(values["chunk_size"], values["chunk_overlap"])
+    require_local_lance_dir(values["lance_dir"])
     return values
 
 

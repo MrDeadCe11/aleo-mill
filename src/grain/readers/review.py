@@ -208,8 +208,31 @@ def suggested_path(settings: Settings) -> Path:
     return review_path(settings)
 
 
-def review_key(source: str | Path, raw_docs_dir: Path | None = None) -> str:
+def review_key(
+    source: str | Path,
+    raw_docs_dir: Path | None = None,
+    roots: dict[str, Path] | None = None,
+) -> str:
     """Stable portable key for a source file (relative posix under `raw_docs_dir` when possible)."""
+    text = str(source)
+    if ":" in text and not Path(text).is_absolute():
+        try:
+            from grain.store.corpus import parse_source_key, source_key_review_label
+
+            parse_source_key(text)
+            return source_key_review_label(text)
+        except Exception:
+            pass
+    if roots:
+        try:
+            from grain.store.corpus import path_to_source_key, source_key_review_label
+
+            candidate = Path(source)
+            if not candidate.is_absolute() and raw_docs_dir is not None:
+                candidate = Path(raw_docs_dir) / candidate
+            return source_key_review_label(path_to_source_key(candidate, roots))
+        except Exception:
+            pass
     if raw_docs_dir is not None:
         root = Path(raw_docs_dir)
         candidate = Path(source)
@@ -234,11 +257,15 @@ def _relative_review_key(source: str | Path) -> str:
     return path.as_posix()
 
 
-def _candidate_keys(source: str | Path, raw_docs_dir: Path | None = None) -> list[str]:
+def _candidate_keys(
+    source: str | Path,
+    raw_docs_dir: Path | None = None,
+    roots: dict[str, Path] | None = None,
+) -> list[str]:
     raw = str(source)
     norm = normalize_source(source)
     candidates: list[str] = []
-    portable = review_key(source, raw_docs_dir=raw_docs_dir)
+    portable = review_key(source, raw_docs_dir=raw_docs_dir, roots=roots)
     for item in (portable, _relative_review_key(raw), raw, norm):
         if item and item not in candidates:
             candidates.append(item)
@@ -250,9 +277,10 @@ def resolve_review_key(
     source: str | Path,
     *,
     raw_docs_dir: Path | None = None,
+    roots: dict[str, Path] | None = None,
 ) -> str | None:
     """Find the existing key in `review.files` matching `source`, if any."""
-    for key in _candidate_keys(source, raw_docs_dir=raw_docs_dir):
+    for key in _candidate_keys(source, raw_docs_dir=raw_docs_dir, roots=roots):
         if key in review.files:
             return key
     return None
@@ -263,8 +291,11 @@ def file_review_for(
     source: str | Path,
     *,
     raw_docs_dir: Path | None = None,
+    roots: dict[str, Path] | None = None,
 ) -> FileReview | None:
-    key = resolve_review_key(review, source, raw_docs_dir=raw_docs_dir)
+    key = resolve_review_key(
+        review, source, raw_docs_dir=raw_docs_dir, roots=roots
+    )
     return review.files.get(key) if key is not None else None
 
 
@@ -273,10 +304,13 @@ def decision_for_row(
     row: dict[str, Any],
     *,
     raw_docs_dir: Path | None = None,
+    roots: dict[str, Path] | None = None,
 ) -> ReviewDecision:
     """Direct decision recorded for a `file_flag` or `page_flag` row."""
     source = str(row.get("source") or "")
-    entry = file_review_for(review, source, raw_docs_dir=raw_docs_dir)
+    entry = file_review_for(
+        review, source, raw_docs_dir=raw_docs_dir, roots=roots
+    )
     if entry is None:
         return ReviewDecision()
     if row.get("kind") == "page_flag" and row.get("page") is not None:
@@ -289,17 +323,25 @@ def effective_status_for_row(
     row: dict[str, Any],
     *,
     raw_docs_dir: Path | None = None,
+    roots: dict[str, Path] | None = None,
 ) -> tuple[bool, str]:
     """Return `(is_reviewed, display_label)` for queue rendering.
 
     A `page_flag` counts as reviewed if it has its own page decision OR its parent
     file already has a file-level decision (`skip_index`, `prefer:...`, or tag).
     """
-    direct = decision_for_row(review, row, raw_docs_dir=raw_docs_dir)
+    direct = decision_for_row(
+        review, row, raw_docs_dir=raw_docs_dir, roots=roots
+    )
     if direct.is_set:
         return True, direct.summary()
     if row.get("kind") == "page_flag":
-        entry = file_review_for(review, str(row.get("source") or ""), raw_docs_dir=raw_docs_dir)
+        entry = file_review_for(
+            review,
+            str(row.get("source") or ""),
+            raw_docs_dir=raw_docs_dir,
+            roots=roots,
+        )
         if entry is not None and entry.file_decision.is_set:
             return True, f"file:{entry.file_decision.summary()}"
     return False, "pending"
@@ -470,8 +512,15 @@ def save_review_state(settings: Settings, review: ReaderReview) -> Path:
         try:
             con.execute("DELETE FROM reader_review_tags")
             con.execute("DELETE FROM reader_reviews")
+            from grain.store.corpus import configured_roots, parse_source_key
+
+            roots = configured_roots(settings)
             for key, entry in review.files.items():
-                write_file_review_rows(con, review_source_key(key, settings), entry)
+                source_key = review_source_key(key, settings)
+                root_id, _rel = parse_source_key(source_key)
+                if root_id not in roots:
+                    raise CorpusError("corpus root is not bound")
+                write_file_review_rows(con, source_key, entry)
             con.execute("COMMIT")
         except Exception:
             con.execute("ROLLBACK")
@@ -521,10 +570,15 @@ def set_file_review(
     tags: Iterable[str] = (),
     notes: str = "",
     raw_docs_dir: Path | None = None,
+    roots: dict[str, Path] | None = None,
 ) -> str:
     """Set or update the file-level review for `source`; returns the stored key."""
-    existing_key = resolve_review_key(review, source, raw_docs_dir=raw_docs_dir)
-    key = existing_key or review_key(source, raw_docs_dir=raw_docs_dir)
+    existing_key = resolve_review_key(
+        review, source, raw_docs_dir=raw_docs_dir, roots=roots
+    )
+    key = existing_key or review_key(
+        source, raw_docs_dir=raw_docs_dir, roots=roots
+    )
     prev = review.files.get(key)
     entry = FileReview(
         prefer=prefer.strip().lower(),
@@ -548,10 +602,15 @@ def set_page_review(
     tags: Iterable[str] = (),
     notes: str = "",
     raw_docs_dir: Path | None = None,
+    roots: dict[str, Path] | None = None,
 ) -> str:
     """Set or update a page-level review for `(source, page)`; returns the stored key."""
-    existing_key = resolve_review_key(review, source, raw_docs_dir=raw_docs_dir)
-    key = existing_key or review_key(source, raw_docs_dir=raw_docs_dir)
+    existing_key = resolve_review_key(
+        review, source, raw_docs_dir=raw_docs_dir, roots=roots
+    )
+    key = existing_key or review_key(
+        source, raw_docs_dir=raw_docs_dir, roots=roots
+    )
     prev = review.files.get(key) or FileReview()
     pages = dict(prev.pages)
     dec = ReviewDecision(
@@ -582,9 +641,12 @@ def clear_review(
     *,
     page: int | None = None,
     raw_docs_dir: Path | None = None,
+    roots: dict[str, Path] | None = None,
 ) -> bool:
     """Remove a file-level or page-level override. Returns True if anything changed."""
-    key = resolve_review_key(review, source, raw_docs_dir=raw_docs_dir)
+    key = resolve_review_key(
+        review, source, raw_docs_dir=raw_docs_dir, roots=roots
+    )
     if key is None or key not in review.files:
         return False
     entry = review.files[key]
@@ -715,12 +777,13 @@ def suggestion_for_row(
     row: dict[str, Any],
     *,
     raw_docs_dir: Path | None = None,
+    roots: dict[str, Path] | None = None,
 ) -> ReaderSuggestion | None:
     if not suggestions:
         return None
     source = str(row.get("source") or "")
     page = None if row.get("page") is None else int(row["page"])
-    for key in _candidate_keys(source, raw_docs_dir=raw_docs_dir):
+    for key in _candidate_keys(source, raw_docs_dir=raw_docs_dir, roots=roots):
         found = suggestions.get((key, page))
         if found is not None:
             return found
@@ -732,13 +795,16 @@ def queue_stats(
     review: ReaderReview,
     *,
     raw_docs_dir: Path | None = None,
+    roots: dict[str, Path] | None = None,
 ) -> ReviewQueueStats:
     flagged = [r for r in rows if r.get("kind") in {"file_flag", "page_flag"}]
     reviewed = 0
     pending_files = 0
     pending_pages = 0
     for row in flagged:
-        is_rev, _ = effective_status_for_row(review, row, raw_docs_dir=raw_docs_dir)
+        is_rev, _ = effective_status_for_row(
+            review, row, raw_docs_dir=raw_docs_dir, roots=roots
+        )
         if is_rev:
             reviewed += 1
         elif row.get("kind") == "file_flag":

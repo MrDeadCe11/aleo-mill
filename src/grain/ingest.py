@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -40,8 +41,11 @@ from grain.store.corpus import (
     CorpusStore,
     SavepointError,
     StampMismatchError,
+    configured_roots,
     corpus_stamp,
+    path_to_source_key,
     source_key_for_path,
+    source_key_to_path,
 )
 from grain.structure import (
     delete_sidecars_for_source,
@@ -71,6 +75,7 @@ from mill.stamp import index_stamp_for
 # Prefixes of `documents.error` that decide whether a full scan retries.
 UPSERT_ERROR = "upsert:"
 SIDECAR_ERROR = "sidecar:"
+IO_ERROR = "io:"
 SIZE_CAP_ERROR = "file too large:"
 PAGE_CAP_ERROR = "too many pages:"
 EXTRACT_CAP_ERROR = "extracted text too large:"
@@ -82,7 +87,7 @@ class RebuildAbortedError(RuntimeError):
 
 def is_transient_error(error: str) -> bool:
     """True for runtime or storage failures unrelated to document content."""
-    return str(error or "").startswith((UPSERT_ERROR, SIDECAR_ERROR))
+    return str(error or "").startswith((UPSERT_ERROR, SIDECAR_ERROR, IO_ERROR))
 
 
 def is_kept_revision_error(error: str) -> bool:
@@ -138,15 +143,47 @@ def _accept_corpus_path(path: Path, raw_docs_dir: Path) -> Path | None:
     return resolve_under_root(path, raw_docs_dir)
 
 
-def _live_canonical(source: str, sha256: str, root: Path, review, max_bytes: int) -> bool:
+def _root_for_host(path: Path, roots: dict[str, Path]) -> Path | None:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return None
+    matches: list[tuple[int, Path]] = []
+    for root in roots.values():
+        try:
+            root_resolved = Path(root).resolve(strict=False)
+            resolved.relative_to(root_resolved)
+        except (OSError, ValueError):
+            continue
+        matches.append((len(root_resolved.parts), root_resolved))
+    if not matches:
+        return None
+    matches.sort(reverse=True)
+    return matches[0][1]
+
+
+def _live_canonical(
+    source: str, sha256: str, roots: dict[str, Path] | Path, review, max_bytes: int
+) -> bool:
     """True when an out-of-batch source on disk still backs this content."""
     from grain.readers.review import file_review_for
 
+    root_map = (
+        roots
+        if isinstance(roots, dict)
+        else {"default": Path(roots)}
+    )
     try:
-        path = _accept_corpus_path(Path(source), root)
+        host = Path(source)
+        root = _root_for_host(host, root_map)
+        if root is None:
+            return False
+        path = _accept_corpus_path(host, root)
         if path is None or str(path) != source:
             return False
-        decision = file_review_for(review, source, raw_docs_dir=root)
+        decision = file_review_for(
+            review, source, raw_docs_dir=root, roots=root_map
+        )
         if decision is not None and decision.skip_index:
             return False
         digest, _, size = file_fingerprint(path)
@@ -287,7 +324,83 @@ def corpus_coverage_for(
     active = store if store is not None else open_store(settings)
     if isinstance(active, CorpusStore):
         active.rebind(settings)
-    return corpus_coverage(settings.raw_docs_dir, store=active)
+    roots = (
+        active._roots
+        if isinstance(active, CorpusStore)
+        else configured_roots(settings)
+    )
+    files: list[Path] = []
+    scanned_roots: list[Path] = []
+    for root in roots.values():
+        try:
+            files.extend(corpus_files(root, strict=True))
+            scanned_roots.append(Path(root).resolve(strict=True))
+        except OSError:
+            continue
+    corpus = sorted(set(path.resolve() for path in files))
+    corpus_set = set(corpus)
+    if active is None:
+        return CorpusCoverage(
+            corpus=corpus,
+            ingested=[],
+            missing=corpus,
+            extra=[],
+            failed=[],
+            duplicates=[],
+            skipped=[],
+        )
+
+    ok: set[Path] = set()
+    failed: set[Path] = set()
+    duplicates: set[Path] = set()
+    skipped: set[Path] = set()
+    stale: dict[Path, str] = {}
+    known: set[Path] = set()
+    for entry in active.list_manifest():
+        path = Path(entry.source).resolve()
+        known.add(path)
+        if entry.status in {MANIFEST_STATUS_OK, MANIFEST_STATUS_DUPLICATE} and (
+            is_kept_revision_error(entry.error)
+        ):
+            stale[path] = str(entry.error)
+        if entry.status == MANIFEST_STATUS_OK:
+            ok.add(path)
+        elif entry.status == MANIFEST_STATUS_FAILED:
+            failed.add(path)
+        elif entry.status == MANIFEST_STATUS_DUPLICATE:
+            duplicates.add(path)
+        elif entry.status == MANIFEST_STATUS_SKIPPED:
+            skipped.add(path)
+
+    if not known:
+        known = active.list_sources()
+        ok = set(known)
+
+    def _on_scanned_root(path: Path) -> bool:
+        for root in scanned_roots:
+            try:
+                path.relative_to(root)
+                return True
+            except ValueError:
+                continue
+        return False
+
+    covered = ok | duplicates
+    stale_paths = sorted(corpus_set & stale.keys())
+    extra = sorted(
+        path for path in (known - corpus_set) if _on_scanned_root(path)
+    )
+    return CorpusCoverage(
+        corpus=corpus,
+        ingested=sorted(corpus_set & covered),
+        missing=sorted(corpus_set - covered - failed - skipped),
+        extra=extra,
+        failed=sorted(corpus_set & failed),
+        duplicates=sorted(corpus_set & duplicates),
+        skipped=sorted(corpus_set & skipped),
+        stale=stale_paths,
+        stale_errors={path: stale[path] for path in stale_paths},
+    )
 
 
 def format_coverage(coverage: CorpusCoverage) -> str:
@@ -658,6 +771,10 @@ class Ingestor:
         self.paths = list(paths) if paths else []
         self.plan = plan
         self._reconcile = plan is None and not self.paths
+        self.verify_hashes = False
+        self.allow_mass_delete = False
+        self._prune_blocked_roots: set[str] = set()
+        self._mass_delete_prune: dict[str, set[str]] = {}
         self.reader = reader
         self.embeddings = (
             embeddings if embeddings is not None else LocalEmbeddings(settings)
@@ -725,7 +842,10 @@ class Ingestor:
                 print(f"  {line}")
             return None
         source = normalize_source(page["path"])
-        source_key = source_key_for_path(source, self.settings.raw_docs_dir)
+        try:
+            source_key = path_to_source_key(source, configured_roots(self.settings))
+        except CorpusError:
+            source_key = source_key_for_path(source, self.settings.raw_docs_dir)
         rows: list[dict] = []
         for ordinal, text in enumerate(texts):
             if packed_headings is not None:
@@ -878,7 +998,10 @@ class Ingestor:
         for path in pdfs:
             source = normalize_source(path)
             entry = file_review_for(
-                review, source, raw_docs_dir=self.settings.raw_docs_dir
+                review,
+                source,
+                raw_docs_dir=self.settings.raw_docs_dir,
+                roots=self._roots(),
             )
             if entry is not None and entry.skip_index:
                 continue
@@ -954,12 +1077,21 @@ class Ingestor:
             from grain.compare import sidecar_path
 
             report_paths: list[Path] = []
-            for path in corpus_files(self.settings.raw_docs_dir):
+            report_files: list[Path] = []
+            for root in self._roots().values():
+                try:
+                    report_files.extend(corpus_files(root))
+                except OSError:
+                    continue
+            for path in report_files:
                 if path.suffix.lower() != ".pdf":
                     continue
                 source = normalize_source(path)
                 entry = file_review_for(
-                    review, source, raw_docs_dir=self.settings.raw_docs_dir
+                    review,
+                    source,
+                    raw_docs_dir=self.settings.raw_docs_dir,
+                    roots=self._roots(),
                 )
                 if entry is not None and entry.skip_index:
                     continue
@@ -997,7 +1129,10 @@ class Ingestor:
         named: set[str] = set()
         for path in pdfs:
             entry = file_review_for(
-                review, normalize_source(path), raw_docs_dir=self.settings.raw_docs_dir
+                review,
+                normalize_source(path),
+                raw_docs_dir=self.settings.raw_docs_dir,
+                roots=self._roots(),
             )
             if entry is not None and not entry.skip_index:
                 named |= {
@@ -1177,7 +1312,10 @@ class Ingestor:
         if suffix != ".pdf" or self.reader is not read_document:
             return suffix or "custom"
         entry = file_review_for(
-            review, normalize_source(path), raw_docs_dir=self.settings.raw_docs_dir
+            review,
+            normalize_source(path),
+            raw_docs_dir=self.settings.raw_docs_dir,
+            roots=self._roots(),
         )
         if (
             entry is not None
@@ -1319,13 +1457,13 @@ class Ingestor:
             return 0
         self._pending_applied_sidecars = []
         self._preserved_hashes = set()
+        if self._store is None:
+            self._store = open_store_for_write(self.settings, rebuild=rebuild)
         files = (
             []
             if self.plan is not None
-            else corpus_files(self.settings.raw_docs_dir, self.paths, strict=True)
+            else self._scan_corpus_files(rebuild=rebuild, on_status=on_status)
         )
-        if self._store is None:
-            self._store = open_store_for_write(self.settings, rebuild=rebuild)
 
         def after_commit() -> None:
             pending = list(dict.fromkeys(self._pending_applied_sidecars))
@@ -1334,12 +1472,21 @@ class Ingestor:
                 stamp_sidecar_applied(cache_path)
             if self._reconcile:
                 keep = getattr(self.store, "list_sources", lambda: [])()
-                if self._preserved_hashes:
-                    drop_orphan_active_sidecars(
-                        self.settings, keep, keep_hashes=self._preserved_hashes
-                    )
-                else:
-                    drop_orphan_active_sidecars(self.settings, keep)
+                keep_hashes = set(self._preserved_hashes)
+                listing = getattr(self.store, "list_document_index", None)
+                if callable(listing):
+                    for row in listing():
+                        if str(row.get("status") or "") not in {
+                            MANIFEST_STATUS_OK,
+                            MANIFEST_STATUS_DUPLICATE,
+                        }:
+                            continue
+                        digest = str(row.get("sha256") or "")
+                        if digest:
+                            keep_hashes.add(digest)
+                drop_orphan_active_sidecars(
+                    self.settings, keep, keep_hashes=keep_hashes
+                )
             else:
                 drop = getattr(self.store, "drop_deferred_cache", None)
                 if callable(drop):
@@ -1367,6 +1514,113 @@ class Ingestor:
                 self.store.finalize_ingest()
                 after_commit()
             return written
+
+    def _roots(self) -> dict:
+        store_roots = getattr(self.store, "_roots", None)
+        if store_roots:
+            return store_roots
+        return configured_roots(self.settings)
+
+    def _scan_corpus_files(
+        self,
+        *,
+        rebuild: bool = False,
+        on_status: Callable[[str], None] | None = None,
+    ) -> list[Path]:
+        from grain.changes import plan_all_reconciliation
+
+        roots = self._roots()
+        self._prune_blocked_roots = set()
+        self._mass_delete_prune = {}
+        if self.paths:
+            files: list[Path] = []
+            for raw in self.paths:
+                path = Path(raw)
+                matched = None
+                candidates = [path] if path.is_absolute() else [path]
+                if not path.is_absolute():
+                    candidates.extend(Path(root) / path for root in roots.values())
+                for candidate in candidates:
+                    if not candidate.is_file():
+                        continue
+                    for root in roots.values():
+                        accepted = _accept_corpus_path(candidate, Path(root))
+                        if accepted is not None:
+                            matched = accepted
+                            break
+                    if matched is not None:
+                        break
+                if matched is None:
+                    if any(Path(candidate).exists() for candidate in candidates):
+                        raise FileNotFoundError(
+                            f"refusing path outside corpus or locked/hidden: {raw}"
+                        )
+                    raise FileNotFoundError(raw)
+                files.append(matched.resolve())
+            return files
+        files = []
+        if rebuild or not isinstance(self.store, CorpusStore):
+            for root_id, root in roots.items():
+                try:
+                    files.extend(corpus_files(root, None, strict=True))
+                except OSError as exc:
+                    if rebuild:
+                        raise CorpusError(
+                            f"corpus root is unavailable: {root_id}"
+                        ) from exc
+                    continue
+            return sorted(set(files))
+        if isinstance(self.store, CorpusStore):
+            plans = plan_all_reconciliation(
+                self.settings,
+                store=self.store,
+                allow_mass_delete=self.allow_mass_delete,
+            )
+            for plan in plans:
+                if plan.uncertainty:
+                    self._prune_blocked_roots.add(plan.root_id)
+                elif plan.mass_delete_paused:
+                    self._mass_delete_prune[plan.root_id] = set(plan.prune)
+                    message = (
+                        f"prune paused for {plan.root_id}: too many deletions; "
+                        "re-run with --allow-mass-delete"
+                    )
+                    print(message)
+                    notify(
+                        on_status,
+                        None,
+                        current=0,
+                        total=0,
+                        message=message,
+                        stage="Ingest",
+                    )
+                elif plan.prune_suppressed:
+                    self._prune_blocked_roots.add(plan.root_id)
+                if plan.uncertainty:
+                    continue
+                for key in plan.scanned:
+                    files.append(source_key_to_path(key, roots))
+            return sorted(set(files))
+        for root in roots.values():
+            files.extend(corpus_files(root, None, strict=True))
+        return sorted(set(files))
+
+    def _fingerprint_for_ingest(self, file: Path) -> tuple[str, float, int]:
+        from grain.changes import HASH_MTIME_SKEW_S
+
+        stat = file.stat()
+        if not self.verify_hashes:
+            entry = self.store.get_manifest(str(file))
+            recent = abs(time.time() - float(stat.st_mtime)) <= HASH_MTIME_SKEW_S
+            if (
+                entry is not None
+                and not recent
+                and int(entry.size) == int(stat.st_size)
+                and float(entry.mtime) == float(stat.st_mtime)
+                and entry.sha256
+            ):
+                return entry.sha256, float(stat.st_mtime), int(stat.st_size)
+        return file_fingerprint(file)
 
     def _plan_paths(self, plan) -> list[Path]:
         from grain.changes import CHANGE_REMOVE, CHANGE_RENAME, ChangeError
@@ -1505,7 +1759,23 @@ class Ingestor:
             # suppress its surviving duplicates during this ingest.
             live = {str(path) for path in files}
             known = set(manifest) or {str(path) for path in self.store.list_sources()}
+            blocked = getattr(self, "_prune_blocked_roots", set())
+            mass_delete = getattr(self, "_mass_delete_prune", {})
             for source in sorted(known - live):
+                try:
+                    key = path_to_source_key(
+                        source,
+                        getattr(self.store, "_roots", None)
+                        or configured_roots(self.settings),
+                    )
+                    root_id = key.split(":", 1)[0]
+                except Exception:
+                    key = ""
+                    root_id = "default"
+                if root_id in blocked:
+                    continue
+                if root_id in mass_delete and key not in mass_delete[root_id]:
+                    continue
                 self.store.delete_source(source)
                 manifest.pop(source, None)
 
@@ -1570,7 +1840,7 @@ class Ingestor:
         self, hashes: set[str], processed: set[str]
     ) -> list[FileManifest]:
         """Duplicates outside this batch that no longer have an `ok` copy."""
-        root = self.settings.raw_docs_dir.resolve()
+        roots = self._roots()
         orphans: list[FileManifest] = []
         for sha256 in sorted(hashes - {""}):
             rows = self._rows_for_sha256(sha256)
@@ -1579,8 +1849,12 @@ class Ingestor:
             for row in sorted(rows, key=lambda row: row.source):
                 if row.status != MANIFEST_STATUS_DUPLICATE or row.source in processed:
                     continue
+                host = Path(row.source)
+                root = _root_for_host(host, roots)
+                if root is None:
+                    continue
                 try:
-                    path = _accept_corpus_path(Path(row.source), root)
+                    path = _accept_corpus_path(host, root)
                 except OSError:
                     continue
                 if path is not None and str(path) == row.source:
@@ -1615,7 +1889,7 @@ class Ingestor:
     ) -> int:
         from grain.readers.review import file_review_for
 
-        root = self.settings.raw_docs_dir.resolve()
+        roots = self._roots()
         max_bytes = int(self.settings.ingest_max_file_bytes or 0)
         canonicals: dict[str, str] = {}
         outside_batch: dict[str, list[str]] = {}
@@ -1647,7 +1921,7 @@ class Ingestor:
             else:
                 sources = outside_batch.pop(sha256, [])
             for source in sources:
-                if _live_canonical(source, sha256, root, review, max_bytes):
+                if _live_canonical(source, sha256, roots, review, max_bytes):
                     canonicals[sha256] = source
                     return source
             return None
@@ -1666,7 +1940,22 @@ class Ingestor:
             )
             source = normalize_source(file)
             try:
-                sha256, mtime, size = file_fingerprint(file)
+                sha256, mtime, size = self._fingerprint_for_ingest(file)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                existing = self.store.get_manifest(source)
+                error = f"{IO_ERROR} {exc}"
+                if existing is not None and existing.status in {
+                    MANIFEST_STATUS_OK,
+                    MANIFEST_STATUS_DUPLICATE,
+                }:
+                    print(f"skip {file}: {error} (kept previous revision)")
+                    self._preserved_hashes.add(existing.sha256)
+                    self.store.upsert_manifest(replace(existing, error=error))
+                    continue
+                print(f"skip {file}: {error}")
+                continue
             except Exception as exc:
                 self._drop_sidecars(source)
                 self._mark_failed(
@@ -1683,6 +1972,7 @@ class Ingestor:
                 review,
                 source,
                 raw_docs_dir=self.settings.raw_docs_dir,
+                roots=roots,
             )
             review_tags = (
                 ",".join(file_review.tags) if file_review is not None else ""
@@ -2080,7 +2370,7 @@ class Ingestor:
 
         def is_live(other: str, digest: str) -> bool:
             return other in in_batch or _live_canonical(
-                other, digest, root, review, max_bytes
+                other, digest, roots, review, max_bytes
             )
 
         for source in preserved:

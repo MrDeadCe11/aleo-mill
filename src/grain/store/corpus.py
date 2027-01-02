@@ -14,6 +14,7 @@ import sqlite3
 import tempfile
 import threading
 import uuid
+from datetime import datetime, timezone
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
@@ -90,7 +91,7 @@ from grain.store.table import (
     needs_compaction,
     release_pinned_version,
 )
-from mill.config import Settings
+from mill.config import Settings, parse_corpus_roots, require_local_lance_dir
 from mill.stamp import index_stamp_for
 from mill.version import INDEX_VERSION
 
@@ -290,7 +291,8 @@ def ensure_corpus(settings: Settings) -> str:
     existing = bound_corpus_id(settings)
     if existing is not None:
         return existing
-    _root_available(settings.raw_docs_dir)
+    for path in configured_roots(settings).values():
+        _root_available(path)
     return init_corpus(settings)
 
 
@@ -390,20 +392,23 @@ def review_source_key(
     text = str(source or "").strip()
     if not text:
         raise CorpusError("source key is invalid")
+    roots = configured_roots(settings)
+    if raw_docs_dir is not None:
+        roots = {**roots, DEFAULT_ROOT_ID: Path(raw_docs_dir)}
     if ":" in text and not Path(text).is_absolute():
         try:
             root_id, rel = parse_source_key(text)
         except CorpusError:
             root_id, rel = "", ""
         if root_id:
-            if root_id not in configured_roots(settings):
+            if root_id not in roots:
                 raise CorpusError("corpus root is not bound")
             return make_source_key(root_id, rel)
-    root = Path(raw_docs_dir or settings.raw_docs_dir)
     candidate = Path(text)
-    host = candidate if candidate.is_absolute() else (root / text)
+    base = Path(raw_docs_dir) if raw_docs_dir is not None else Path(settings.raw_docs_dir)
+    host = candidate if candidate.is_absolute() else (base / text)
     try:
-        return path_to_source_key(host, {DEFAULT_ROOT_ID: root})
+        return path_to_source_key(host, roots)
     except CorpusError:
         return make_source_key(
             DEFAULT_ROOT_ID, normalize_rel_path(text.replace("\\", "/"))
@@ -411,8 +416,10 @@ def review_source_key(
 
 
 def source_key_review_label(source_key: str) -> str:
-    _root_id, rel = parse_source_key(source_key)
-    return rel
+    root_id, rel = parse_source_key(source_key)
+    if root_id == DEFAULT_ROOT_ID:
+        return rel
+    return make_source_key(root_id, rel)
 
 
 def _require_corpus_id(corpus_id: str) -> str:
@@ -460,46 +467,143 @@ def parse_source_key(source_key: str) -> tuple[str, str]:
     return _require_root_id(root_id), normalize_rel_path(rel)
 
 
+def _resolve_root_path(raw: str | Path) -> Path:
+    path = Path(raw)
+    if not path.is_absolute():
+        from mill.config import ROOT
+
+        path = ROOT / path
+    return path
+
+
+def format_corpus_roots_setting(roots: dict[str, Path]) -> str:
+    return ",".join(
+        f"{root_id}={Path(path)}" for root_id, path in sorted(roots.items())
+    )
+
+
 def configured_roots(settings: Settings) -> dict[str, Path]:
-    return {DEFAULT_ROOT_ID: Path(settings.raw_docs_dir)}
+    """Return configured corpus roots. Unset CORPUS_ROOTS binds RAW_DOCS_DIR as default."""
+    raw = str(getattr(settings, "corpus_roots", "") or "").strip()
+    if not raw:
+        roots = {DEFAULT_ROOT_ID: Path(settings.raw_docs_dir)}
+    else:
+        try:
+            pairs = parse_corpus_roots(raw)
+        except ValueError as exc:
+            raise CorpusError(str(exc)) from exc
+        roots = {root_id: _resolve_root_path(path) for root_id, path in pairs}
+    _validate_root_map(roots)
+    return roots
+
+
+def _validate_root_map(roots: dict[str, Path]) -> None:
+    resolved: dict[str, Path] = {}
+    for root_id, path in roots.items():
+        _require_root_id(root_id)
+        candidate = Path(path)
+        if candidate.is_symlink():
+            try:
+                target = candidate.resolve(strict=False)
+            except OSError as exc:
+                raise CorpusError("corpus root symlink is invalid") from exc
+            if target.exists() and not target.is_dir():
+                raise CorpusError("corpus root symlink escapes configured roots")
+        try:
+            resolved[root_id] = candidate.resolve(strict=False)
+        except OSError as exc:
+            raise CorpusError("corpus root path is invalid") from exc
+    ids = list(resolved)
+    for index, left_id in enumerate(ids):
+        left = resolved[left_id]
+        for right_id in ids[index + 1 :]:
+            right = resolved[right_id]
+            if left == right:
+                raise CorpusError("corpus roots overlap")
+            if _is_relative_to(left, right) or _is_relative_to(right, left):
+                raise CorpusError("corpus roots overlap")
+
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _root_for_path(path: str | Path, roots: dict[str, Path]) -> tuple[str, Path, Path]:
+    candidate = Path(path)
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError as exc:
+        raise CorpusError("path is outside the corpus root") from exc
+    matches: list[tuple[int, str, Path, Path]] = []
+    for root_id, root in roots.items():
+        try:
+            root_resolved = Path(root).resolve(strict=False)
+            rel = resolved.relative_to(root_resolved)
+        except (OSError, ValueError):
+            continue
+        if ".." in rel.parts:
+            continue
+        matches.append((len(root_resolved.parts), root_id, root_resolved, rel))
+    if not matches:
+        raise CorpusError("path is outside the corpus root")
+    matches.sort(reverse=True)
+    _depth, root_id, root_resolved, rel = matches[0]
+    return root_id, root_resolved, rel
 
 
 def path_to_source_key(
     path: str | Path,
     roots: dict[str, Path],
     *,
-    root_id: str = DEFAULT_ROOT_ID,
+    root_id: str | None = None,
 ) -> str:
-    """Map a host path to `source_key` through the bound corpus root."""
-    root_id = _require_root_id(root_id)
-    if root_id not in roots:
-        raise CorpusError("corpus root is not bound")
-    root = Path(roots[root_id])
-    try:
-        root_resolved = root.resolve(strict=True)
-    except OSError as exc:
-        raise CorpusError("corpus root is unavailable") from exc
-    candidate = Path(path)
-    try:
-        resolved = candidate.resolve(strict=False)
-        rel = resolved.relative_to(root_resolved)
-    except (OSError, ValueError) as exc:
-        raise CorpusError("path is outside the corpus root") from exc
-    if ".." in rel.parts:
-        raise CorpusError("path is outside the corpus root")
-    return make_source_key(root_id, rel.as_posix())
+    """Map a host path to `source_key` through the bound corpus roots."""
+    if root_id is not None:
+        root_id = _require_root_id(root_id)
+        if root_id not in roots:
+            raise CorpusError("corpus root is not bound")
+        root = Path(roots[root_id])
+        try:
+            root_resolved = root.resolve(strict=False)
+        except OSError as exc:
+            raise CorpusError("corpus root is unavailable") from exc
+        candidate = Path(path)
+        try:
+            resolved = candidate.resolve(strict=False)
+            rel = resolved.relative_to(root_resolved)
+        except (OSError, ValueError) as exc:
+            raise CorpusError("path is outside the corpus root") from exc
+        if ".." in rel.parts:
+            raise CorpusError("path is outside the corpus root")
+        if candidate.is_symlink() or resolved != candidate:
+            contained = resolved
+            try:
+                contained.relative_to(root_resolved)
+            except ValueError as exc:
+                raise CorpusError("path is outside the corpus root") from exc
+        return make_source_key(root_id, rel.as_posix())
+    found_id, _root, rel = _root_for_path(path, roots)
+    return make_source_key(found_id, rel.as_posix())
 
 
-def source_key_to_path(source_key: str, roots: dict[str, Path]) -> Path:
+def source_key_to_path(
+    source_key: str, roots: dict[str, Path], *, require_available: bool = True
+) -> Path:
     """Resolve `source_key` to a host path through the bound corpus root."""
     root_id, rel = parse_source_key(source_key)
     if root_id not in roots:
         raise CorpusError("corpus root is not bound")
     root = Path(roots[root_id])
     try:
-        root_resolved = root.resolve(strict=True)
+        root_resolved = root.resolve(strict=require_available)
     except OSError as exc:
         raise CorpusError("corpus root is unavailable") from exc
+    if require_available and not root_resolved.is_dir():
+        raise CorpusError("corpus root is unavailable")
     candidate = (root_resolved / rel).resolve(strict=False)
     try:
         candidate.relative_to(root_resolved)
@@ -512,11 +616,15 @@ def source_key_for_path(path: str | Path, raw_docs_dir: Path) -> str:
     return path_to_source_key(path, {DEFAULT_ROOT_ID: Path(raw_docs_dir)})
 
 
+def source_key_for_settings(path: str | Path, settings: Settings) -> str:
+    return path_to_source_key(path, configured_roots(settings))
+
+
 def canonicalize_source_key(source_key: str, roots: dict[str, Path]) -> str:
     """Return a normalized key whose root is bound and still contained."""
     root_id, rel = parse_source_key(source_key)
     canonical = make_source_key(root_id, rel)
-    source_key_to_path(canonical, roots)
+    source_key_to_path(canonical, roots, require_available=False)
     return canonical
 
 
@@ -634,9 +742,120 @@ def _read_roots(con: sqlite3.Connection) -> dict[str, Path]:
     roots: dict[str, Path] = {}
     for root_id, path in rows:
         roots[str(root_id)] = Path(str(path))
-    if DEFAULT_ROOT_ID not in roots:
+    if not roots:
         raise CorpusError("corpus root is missing")
     return roots
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def mount_sentinel_for(path: Path) -> str:
+    """Return the mountpoint that currently hosts `path`, or ''."""
+    try:
+        resolved = Path(path).resolve(strict=False)
+    except OSError:
+        return ""
+    current = resolved
+    while True:
+        try:
+            if os.path.ismount(current):
+                return str(current)
+        except OSError:
+            return ""
+        if current.parent == current:
+            return str(current)
+        current = current.parent
+
+
+def _root_row_values(root_id: str, path: Path) -> tuple:
+    identity = root_identity(path)
+    device_id, inode = identity if identity is not None else (0, 0)
+    status = "ok" if identity is not None else "unavailable"
+    return (
+        root_id,
+        str(Path(path).resolve(strict=False)),
+        int(device_id),
+        int(inode),
+        _utc_now() if identity is not None else "",
+        status,
+        mount_sentinel_for(path),
+    )
+
+
+def _insert_root(con: sqlite3.Connection, root_id: str, path: Path) -> None:
+    con.execute(
+        "INSERT INTO corpus_roots ("
+        "root_id, path, device_id, inode, last_seen_utc, status, mount_sentinel"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+        _root_row_values(root_id, path),
+    )
+
+
+def refresh_root_metadata(con: sqlite3.Connection, roots: dict[str, Path]) -> None:
+    """Record live mount identity for bound roots. Missing roots stay unavailable."""
+    recorded = recorded_root_rows(con)
+    for root_id, path in roots.items():
+        identity = root_identity(path)
+        previous = recorded.get(root_id) or {}
+        previous_id = (
+            int(previous.get("device_id") or 0),
+            int(previous.get("inode") or 0),
+        )
+        if identity is None:
+            if str(previous.get("status") or "") != "unavailable":
+                con.execute(
+                    "UPDATE corpus_roots SET status = ? WHERE root_id = ?",
+                    ("unavailable", root_id),
+                )
+            continue
+        if previous_id != (0, 0) and identity != previous_id:
+            if str(previous.get("status") or "") != "unavailable":
+                con.execute(
+                    "UPDATE corpus_roots SET status = ? WHERE root_id = ?",
+                    ("unavailable", root_id),
+                )
+            continue
+        device_id, inode = identity
+        sentinel = mount_sentinel_for(path)
+        if (
+            previous_id == (int(device_id), int(inode))
+            and str(previous.get("status") or "") == "ok"
+            and str(previous.get("mount_sentinel") or "") == sentinel
+            and str(previous.get("last_seen_utc") or "")
+        ):
+            continue
+        con.execute(
+            "UPDATE corpus_roots SET device_id = ?, inode = ?, last_seen_utc = ?, "
+            "status = ?, mount_sentinel = ? WHERE root_id = ?",
+            (
+                int(device_id),
+                int(inode),
+                _utc_now(),
+                "ok",
+                sentinel,
+                root_id,
+            ),
+        )
+
+
+def recorded_root_rows(con: sqlite3.Connection) -> dict[str, dict[str, object]]:
+    rows = con.execute(
+        "SELECT root_id, path, device_id, inode, last_seen_utc, status, mount_sentinel "
+        "FROM corpus_roots"
+    ).fetchall()
+    out: dict[str, dict[str, object]] = {}
+    for root_id, path, device_id, inode, last_seen, status, sentinel in rows:
+        out[str(root_id)] = {
+            "path": Path(str(path)),
+            "device_id": int(device_id or 0),
+            "inode": int(inode or 0),
+            "last_seen_utc": str(last_seen or ""),
+            "status": str(status or ""),
+            "mount_sentinel": str(sentinel or ""),
+        }
+    return out
 
 
 def corpus_stamp(settings: Settings, review=None) -> dict[str, Any]:
@@ -814,12 +1033,6 @@ def _verify_identity(
             raise CorpusError("indexed corpus root is not configured")
         stored_path = Path(stored)
         configured_path = Path(configured[root_id])
-        if require_roots:
-            stored_resolved = _root_available(stored_path)
-            configured_resolved = _root_available(configured_path)
-            if stored_resolved != configured_resolved:
-                raise CorpusError("corpus root does not match")
-            continue
         try:
             stored_resolved = stored_path.resolve(strict=False)
             configured_resolved = configured_path.resolve(strict=False)
@@ -827,6 +1040,15 @@ def _verify_identity(
             raise CorpusError("corpus root does not match") from exc
         if stored_resolved != configured_resolved:
             raise CorpusError("corpus root does not match")
+        if require_roots:
+            try:
+                _root_available(stored_path)
+            except CorpusError:
+                # Offline roots stay bound; scan isolation handles availability.
+                pass
+    for root_id in configured:
+        if root_id not in roots:
+            raise CorpusError("configured corpus root is not bound")
     return model, dim, stamp, roots
 
 
@@ -866,10 +1088,16 @@ def init_corpus(settings: Settings, *, rebuild: bool = False) -> str:
     if settings.store_backend != "lance":
         raise CorpusError(f"unsupported store backend {settings.store_backend!r}")
     lance_dir = Path(settings.lance_dir)
+    try:
+        require_local_lance_dir(lance_dir)
+    except ValueError as exc:
+        raise CorpusError(str(exc)) from exc
     collection = str(settings.collection_name or "").strip()
     if not collection:
         raise CorpusError("collection name is missing")
-    _root_available(settings.raw_docs_dir)
+    roots = configured_roots(settings)
+    for path in roots.values():
+        _root_available(path)
     requested = str(getattr(settings, "corpus_id", "") or "").strip().lower()
     registry = load_registry(lance_dir)
     parent = corpora_dir(lance_dir)
@@ -905,10 +1133,8 @@ def init_corpus(settings: Settings, *, rebuild: bool = False) -> str:
                     str(INDEX_VERSION),
                 ),
             )
-            con.execute(
-                "INSERT INTO corpus_roots (root_id, path) VALUES (?, ?)",
-                (DEFAULT_ROOT_ID, str(Path(settings.raw_docs_dir).resolve())),
-            )
+            for root_id, path in roots.items():
+                _insert_root(con, root_id, path)
             con.execute(
                 "INSERT INTO active_state (one, revision, spans_gen, spans_lance_version) "
                 "VALUES (1, 0, 1, 0)"
@@ -960,6 +1186,10 @@ def open_corpus_store(
     require_roots: bool = True,
     writable: bool = False,
 ) -> CorpusStore:
+    try:
+        require_local_lance_dir(Path(settings.lance_dir))
+    except ValueError as exc:
+        raise CorpusError(str(exc)) from exc
     corpus_id = resolve_corpus_id(settings)
     db_path = state_db_path(settings.lance_dir, corpus_id)
 
@@ -998,6 +1228,13 @@ def open_corpus_store(
         roots = _verify_binding(
             settings, corpus_id, con, allow_drift=rebuild, require_roots=require_roots
         )
+        if writable:
+            try:
+                with corpus_writer_lock(corpus_dir(settings.lance_dir, corpus_id)):
+                    refresh_root_metadata(con, roots)
+            except WriterBusyError:
+                # Another writer owns the corpus; identity refresh waits.
+                pass
         return CorpusStore(
             settings,
             corpus_id,
@@ -1018,6 +1255,7 @@ def _row_to_hit(
     distance: float | None = None,
     cosine: float | None = None,
     bm25: float | None = None,
+    corpus_id: str = "",
 ) -> dict[str, Any]:
     headings = _normalize_headings(row.get("headings"))
     hit: dict[str, Any] = {
@@ -1027,6 +1265,7 @@ def _row_to_hit(
         "metadata": {
             "source": source,
             "source_key": str(row.get("source_key") or ""),
+            "corpus_id": corpus_id,
             "page": int(row.get("page", 0)),
             "ordinal": int(row.get("ordinal", 0)),
             "role": str(row.get("role") or "body"),
@@ -1063,11 +1302,18 @@ class CorpusStore:
         self._roots = roots
         self._require_roots = require_roots
         self._writable = writable
-        self._root_identities = {
-            root_id: identity
-            for root_id, path in roots.items()
-            if (identity := root_identity(path)) is not None
-        }
+        recorded = recorded_root_rows(con)
+        self._root_identities = {}
+        for root_id, path in roots.items():
+            row = recorded.get(root_id) or {}
+            device_id = int(row.get("device_id") or 0)
+            inode = int(row.get("inode") or 0)
+            if device_id or inode:
+                self._root_identities[root_id] = (device_id, inode)
+            else:
+                identity = root_identity(path)
+                if identity is not None:
+                    self._root_identities[root_id] = identity
         self._staging: Path | None = None
         self._allow_drift = False
         self._rebuild = False
@@ -1300,7 +1546,7 @@ class CorpusStore:
         )
 
     def _ensure_writable(self) -> None:
-        if not self._require_roots:
+        if not self._writable:
             raise CorpusError("corpus handle is read-only")
         self._revalidate()
 
@@ -1324,7 +1570,7 @@ class CorpusStore:
 
     def reclaim_expired(self) -> None:
         """Recover interrupted writes and reclaim storage past the grace period."""
-        if not self._require_roots:
+        if not self._writable:
             raise CorpusError("corpus handle is read-only")
         self._revalidate()
         try:
@@ -1342,7 +1588,7 @@ class CorpusStore:
 
     def purge_retired_generations(self) -> list[int]:
         """Delete every span generation except the live one."""
-        if not self._require_roots:
+        if not self._writable:
             raise CorpusError("corpus handle is read-only")
         self._revalidate()
         try:
@@ -1369,7 +1615,8 @@ class CorpusStore:
         """Keep in-progress Lance changes private until the SQLite commit."""
         with self._lock:
             original = self.settings
-            if not self._require_roots:
+            original_roots = dict(self._roots)
+            if not self._writable:
                 raise CorpusError("corpus handle is read-only")
             self._bind(settings, allow_drift=rebuild)
             try:
@@ -1478,6 +1725,7 @@ class CorpusStore:
                     if self._con.in_transaction:
                         self._con.execute("ROLLBACK")
                         self.settings = original
+                        self._roots = original_roots
                     if rebuild and not committed and staged_rebuild_gen is not None:
                         drop_generation(self._corpus_root(), staged_rebuild_gen)
                     raise
@@ -1553,7 +1801,9 @@ class CorpusStore:
         return lance_select_columns(tbl, "source_key")
 
     def _host_path(self, source_key: str) -> str:
-        return str(source_key_to_path(source_key, self._roots))
+        return str(
+            source_key_to_path(source_key, self._roots, require_available=False)
+        )
 
     def _key_for(self, source: str) -> str:
         text = str(source or "")
@@ -1571,7 +1821,11 @@ class CorpusStore:
             key = str(row.get("source_key") or "")
             if not key or not row.get("text"):
                 continue
-            hits.append(_row_to_hit(row, self._host_path(key), **scores))
+            hits.append(
+                _row_to_hit(
+                    row, self._host_path(key), corpus_id=self.corpus_id, **scores
+                )
+            )
         return hits
 
     def _buffered_ids(self) -> set[str]:
@@ -1718,7 +1972,7 @@ class CorpusStore:
         row = lance_rows_for_ids(tbl, [cid], self._span_select(tbl)).get(cid)
         if row is None or str(row.get("source_key") or "") != key:
             return None
-        return _row_to_hit(row, self._host_path(key))
+        return _row_to_hit(row, self._host_path(key), corpus_id=self.corpus_id)
 
     def span_neighbors(
         self,
@@ -1776,7 +2030,11 @@ class CorpusStore:
 
         def located(row: dict[str, Any]) -> dict[str, Any]:
             key = str(row.get("source_key") or "")
-            row["source"] = str(source_key_to_path(key, roots)) if key else ""
+            row["source"] = (
+                str(source_key_to_path(key, roots, require_available=False))
+                if key
+                else ""
+            )
             return row
 
         try:
@@ -2003,6 +2261,7 @@ class CorpusStore:
                     self._host_path(key),
                     distance=float(dist),
                     cosine=cosine,
+                    corpus_id=self.corpus_id,
                 )
             )
         return hits
@@ -2035,6 +2294,7 @@ class CorpusStore:
                     self._host_path(key),
                     distance=None,
                     bm25=float(score) if score is not None else 0.0,
+                    corpus_id=self.corpus_id,
                 )
             )
         return hits
@@ -2062,7 +2322,9 @@ class CorpusStore:
             if row is None:
                 continue
             key = str(row.get("source_key") or "")
-            hits.append(_row_to_hit(row, self._host_path(key)))
+            hits.append(
+                _row_to_hit(row, self._host_path(key), corpus_id=self.corpus_id)
+            )
         return hits
 
     def _manifest_from_row(self, row: sqlite3.Row | tuple[Any, ...]) -> FileManifest:
@@ -2243,8 +2505,8 @@ class CorpusStore:
         """Point lookup of one documents row by `source_key`."""
         self._revalidate()
         row = self._con.execute(
-            "SELECT source_key, sha256, status, parse_cache_key, reader, duplicate_of "
-            "FROM documents WHERE source_key = ?",
+            "SELECT source_key, sha256, status, parse_cache_key, reader, duplicate_of, "
+            "mtime, size FROM documents WHERE source_key = ?",
             (source_key,),
         ).fetchone()
         if row is None:
@@ -2256,6 +2518,8 @@ class CorpusStore:
             "parse_cache_key": str(row[3] or ""),
             "reader": str(row[4] or ""),
             "duplicate_of": str(row[5] or ""),
+            "mtime": float(row[6] or 0.0),
+            "size": int(row[7] or 0),
         }
 
     def list_document_index(self) -> list[dict[str, Any]]:
@@ -2479,7 +2743,7 @@ class CorpusStore:
 
     @contextmanager
     def hold_writer_lock(self) -> Iterator[None]:
-        if not self._require_roots:
+        if not self._writable:
             raise CorpusError("corpus handle is read-only")
         self._revalidate()
         try:
@@ -2501,7 +2765,7 @@ class CorpusStore:
         overrides=None,
     ) -> int:
         """Replace needles and applied phrases in one SQLite transaction."""
-        if not self._require_roots:
+        if not self._writable:
             raise CorpusError("corpus handle is read-only")
         self._revalidate()
 
@@ -2752,6 +3016,131 @@ class CorpusStore:
         self._bump_revision()
         return len(rewritten)
 
+    def _promote_duplicate_host(self, old_key: str, new_key: str) -> None:
+        """Move indexed spans onto a surviving duplicate without treating it as a rename."""
+        from grain.spans import span_id
+
+        if self._staging is None:
+            raise CorpusError("duplicate promotion requires an ingest session")
+        self._ensure_writable()
+        if old_key == new_key:
+            return
+        survivor = self._con.execute(
+            "SELECT sha256, mtime, size, chunk_count, doc_date, status, duplicate_of, "
+            "stamp, error, reader, fallback_from, parse_cache_key, review_tags "
+            "FROM documents WHERE source_key = ?",
+            (new_key,),
+        ).fetchone()
+        old_doc = self._con.execute(
+            "SELECT sha256, mtime, size, chunk_count, doc_date, status, duplicate_of, "
+            "stamp, error, reader, fallback_from, parse_cache_key, review_tags "
+            "FROM documents WHERE source_key = ?",
+            (old_key,),
+        ).fetchone()
+        if survivor is None or old_doc is None:
+            raise CorpusError("duplicate promotion target is missing")
+        tbl = self._open_table()
+        rows: list[dict[str, Any]] = []
+        if tbl is not None:
+            select = [
+                name
+                for name in (
+                    "id",
+                    "text",
+                    "source_key",
+                    "page",
+                    "ordinal",
+                    "role",
+                    "headings",
+                    "vector",
+                )
+                if name in set(tbl.schema.names)
+            ]
+            rows = [
+                row
+                for row in lance_rows_where(tbl, "source_key", old_key, select)
+                if str(row.get("id") or "") not in self._span_deletes
+            ]
+        rows.extend(
+            row
+            for row in self._rebuild_rows
+            if str(row.get("source_key") or "") == old_key
+        )
+        rewritten: list[dict[str, Any]] = []
+        id_map: dict[str, str] = {}
+        for row in rows:
+            text = str(row.get("text") or "")
+            page = int(row.get("page") or 0)
+            ordinal = int(row.get("ordinal") or 0)
+            new_id = span_id(new_key, page, ordinal, text)
+            id_map[str(row.get("id") or "")] = new_id
+            rewritten.append(
+                {
+                    "id": new_id,
+                    "text": text,
+                    "source_key": new_key,
+                    "page": page,
+                    "ordinal": ordinal,
+                    "role": str(row.get("role") or "body"),
+                    "headings": _normalize_headings(row.get("headings")),
+                    "vector": [float(x) for x in (row.get("vector") or [])],
+                }
+            )
+        needles = self._con.execute(
+            "SELECT id, key, raw, kind, span_id, is_alt, confidence "
+            "FROM needles WHERE source_key = ?",
+            (old_key,),
+        ).fetchall()
+        self._write(
+            "UPDATE documents SET sha256 = ?, chunk_count = ?, status = ?, "
+            "duplicate_of = ?, stamp = ?, error = ?, reader = ?, fallback_from = ?, "
+            "parse_cache_key = ? WHERE source_key = ?",
+            (
+                str(old_doc[0] or ""),
+                int(old_doc[3] or 0),
+                MANIFEST_STATUS_OK,
+                "",
+                str(old_doc[7] or ""),
+                "",
+                str(old_doc[9] or ""),
+                str(old_doc[10] or ""),
+                str(old_doc[11] or ""),
+                new_key,
+            ),
+        )
+        for needle_id, key, raw, kind, old_span, is_alt, confidence in needles:
+            new_span = id_map.get(str(old_span), str(old_span))
+            new_id = f"{new_span}|{key}|{int(is_alt)}"
+            self._write("DELETE FROM needles WHERE id = ?", (needle_id,))
+            self._write(
+                "INSERT INTO needles ("
+                "id, key, raw, kind, span_id, source_key, is_alt, confidence"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (new_id, key, raw, kind, new_span, new_key, int(is_alt), float(confidence)),
+            )
+        self.delete_source(old_key)
+        if self._exists("SELECT 1 FROM documents WHERE duplicate_of = ? LIMIT 1", (old_key,)):
+            self._write(
+                "UPDATE documents SET duplicate_of = ? WHERE duplicate_of = ?",
+                (new_key, old_key),
+            )
+        if rewritten:
+            if self._rebuild_dim == 0:
+                self._rebuild_dim = len(rewritten[0]["vector"])
+            incoming = {str(row["id"]) for row in rewritten}
+            self._span_deletes -= incoming
+            self._rebuild_rows = [
+                row for row in self._rebuild_rows if str(row["id"]) not in incoming
+            ]
+            self._rebuild_rows.extend(rewritten)
+            self._flush_rebuild_buffer()
+        self._bump_revision()
+
+    def _drop_root_curation(self, root_id: str) -> None:
+        prefix = f"{root_id}:%"
+        self._write("DELETE FROM reader_reviews WHERE source_key LIKE ?", (prefix,))
+        self._write("DELETE FROM reader_suggestions WHERE source_key LIKE ?", (prefix,))
+
     def _replace_review(self, key: str, entry) -> None:
         from grain.readers.review import write_file_review_rows
 
@@ -2801,14 +3190,27 @@ class CorpusStore:
         resolved = _root_available(target)
         if root_id not in self._roots:
             raise CorpusError("corpus root is not bound")
+        proposed = {**self._roots, root_id: resolved}
+        _validate_root_map(proposed)
         try:
             with corpus_writer_lock(self._corpus_root()):
                 self._recover_pending()
                 self._con.execute("BEGIN IMMEDIATE")
                 try:
+                    identity = root_identity(resolved) or (0, 0)
                     cursor = self._con.execute(
-                        "UPDATE corpus_roots SET path = ? WHERE root_id = ?",
-                        (str(resolved), root_id),
+                        "UPDATE corpus_roots SET path = ?, device_id = ?, inode = ?, "
+                        "last_seen_utc = ?, status = ?, mount_sentinel = ? "
+                        "WHERE root_id = ?",
+                        (
+                            str(resolved),
+                            int(identity[0]),
+                            int(identity[1]),
+                            _utc_now(),
+                            "ok",
+                            mount_sentinel_for(resolved),
+                            root_id,
+                        ),
                     )
                     if int(cursor.rowcount or 0) != 1:
                         raise CorpusError("corpus root is not bound")
@@ -2820,14 +3222,141 @@ class CorpusStore:
                     raise
         except WriterBusyError as exc:
             raise CorpusError("corpus writer is busy") from exc
+        prior_roots = str(getattr(self.settings, "corpus_roots", "") or "").strip()
         if root_id == DEFAULT_ROOT_ID:
             self.settings = replace(self.settings, raw_docs_dir=resolved)
+        if prior_roots or len(proposed) > 1:
+            self.settings = replace(
+                self.settings,
+                corpus_roots=format_corpus_roots_setting(proposed),
+            )
         self._roots[root_id] = resolved
         identity = root_identity(resolved)
         if identity is None:
             self._root_identities.pop(root_id, None)
         else:
             self._root_identities[root_id] = identity
+
+    def add_root(self, root_id: str, path: Path) -> None:
+        """Bind a new corpus root. Does not ingest its files."""
+        if not self._writable:
+            raise CorpusError("corpus handle is read-only")
+        root_id = _require_root_id(root_id)
+        if root_id in self._roots:
+            raise CorpusError("corpus root is already bound")
+        resolved = _root_available(Path(path))
+        proposed = {**self._roots, root_id: resolved}
+        _validate_root_map(proposed)
+        try:
+            with corpus_writer_lock(self._corpus_root()):
+                self._recover_pending()
+                self._con.execute("BEGIN IMMEDIATE")
+                try:
+                    _insert_root(self._con, root_id, resolved)
+                    self._bump_revision()
+                    self._con.execute("COMMIT")
+                except Exception:
+                    if self._con.in_transaction:
+                        self._con.execute("ROLLBACK")
+                    raise
+        except WriterBusyError as exc:
+            raise CorpusError("corpus writer is busy") from exc
+        self._roots[root_id] = resolved
+        self.settings = replace(
+            self.settings,
+            corpus_roots=format_corpus_roots_setting(self._roots),
+        )
+        identity = root_identity(resolved)
+        if identity is not None:
+            self._root_identities[root_id] = identity
+
+    def remove_root(self, root_id: str, *, prune: bool = False) -> None:
+        """Unbind a corpus root. `--prune` deletes that root's indexed documents."""
+        if not self._writable:
+            raise CorpusError("corpus handle is read-only")
+        root_id = _require_root_id(root_id)
+        if root_id not in self._roots:
+            raise CorpusError("corpus root is not bound")
+        if len(self._roots) <= 1:
+            raise CorpusError("cannot remove the last corpus root")
+        prefix = f"{root_id}:"
+        remaining = {key: path for key, path in self._roots.items() if key != root_id}
+
+        def _root_keys() -> list[str]:
+            return [
+                str(row[0])
+                for row in self._con.execute(
+                    "SELECT source_key FROM documents WHERE source_key LIKE ?",
+                    (prefix + "%",),
+                )
+            ]
+
+        def _prune_documents(keys: list[str]) -> None:
+            ok_keys: list[str] = []
+            other_keys: list[str] = []
+            for key in keys:
+                row = self.document_row(key)
+                if (
+                    row is not None
+                    and str(row.get("status") or "") == MANIFEST_STATUS_OK
+                    and str(row.get("sha256") or "")
+                ):
+                    ok_keys.append(key)
+                else:
+                    other_keys.append(key)
+            for key in ok_keys:
+                row = self.document_row(key)
+                if row is None:
+                    continue
+                survivors = sorted(
+                    item["source_key"]
+                    for item in self.document_rows_for_sha256(str(row["sha256"]))
+                    if not str(item["source_key"]).startswith(prefix)
+                    and item["status"] == MANIFEST_STATUS_DUPLICATE
+                )
+                if survivors:
+                    self._promote_duplicate_host(key, survivors[0])
+                    continue
+                self.delete_source(key)
+            for key in other_keys:
+                if self.document_row(key) is not None:
+                    self.delete_source(key)
+
+        try:
+            def after_commit() -> None:
+                self.drop_deferred_cache()
+
+            with self.ingest_session(
+                self.settings, rebuild=False, after_commit=after_commit
+            ):
+                keys = _root_keys()
+                if keys and not prune:
+                    raise CorpusError("corpus root still has indexed documents")
+                if prune and keys:
+                    _prune_documents(keys)
+                leftover = _root_keys()
+                if leftover:
+                    raise CorpusError("corpus root still has indexed documents")
+                self._drop_root_curation(root_id)
+                self._write(
+                    "DELETE FROM corpus_roots WHERE root_id = ?", (root_id,)
+                )
+                self._bump_revision()
+                prior_roots = str(
+                    getattr(self.settings, "corpus_roots", "") or ""
+                ).strip()
+                if prior_roots or len(remaining) > 1:
+                    corpus_roots = format_corpus_roots_setting(remaining)
+                elif DEFAULT_ROOT_ID in remaining:
+                    corpus_roots = ""
+                else:
+                    corpus_roots = format_corpus_roots_setting(remaining)
+                self.settings = replace(self.settings, corpus_roots=corpus_roots)
+                self._roots = remaining
+        except WriterBusyError as exc:
+            raise CorpusError("corpus writer is busy") from exc
+        self._roots = remaining
+        self._root_identities.pop(root_id, None)
 
     def rebuild(self) -> None:
         if self._staging is None:

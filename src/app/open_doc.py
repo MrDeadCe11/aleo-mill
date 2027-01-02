@@ -28,28 +28,109 @@ def corpus_doc_path(
         raise FileNotFoundError("citation has no document path")
     candidate = Path(raw)
     contain_root = Path(raw_docs_dir)
+    roots = None
+    if settings is not None:
+        try:
+            from grain.store.corpus import bound_corpus_roots
+
+            roots = bound_corpus_roots(settings)  # type: ignore[arg-type]
+        except Exception:
+            roots = None
     if _looks_like_source_key(raw):
         from grain.store.corpus import (
             DEFAULT_ROOT_ID,
             CorpusError,
-            bound_corpus_roots,
             parse_source_key,
             source_key_to_path,
         )
 
-        roots = (
-            bound_corpus_roots(settings)  # type: ignore[arg-type]
-            if settings is not None
-            else {DEFAULT_ROOT_ID: Path(raw_docs_dir)}
-        )
+        bound = roots or {DEFAULT_ROOT_ID: Path(raw_docs_dir)}
         try:
             root_id, _rel = parse_source_key(raw)
-            candidate = source_key_to_path(raw, roots)
-            contain_root = Path(roots[root_id])
+            candidate = source_key_to_path(raw, bound, require_available=False)
+            contain_root = Path(bound[root_id])
         except (CorpusError, KeyError) as exc:
             raise FileNotFoundError(f"document not found: {raw}") from exc
-    elif not candidate.is_absolute():
-        candidate = raw_docs_dir / candidate
+        try:
+            if not Path(contain_root).is_dir():
+                raise FileNotFoundError(f"corpus root is unavailable: {root_id}")
+        except OSError as exc:
+            raise FileNotFoundError(f"corpus root is unavailable: {root_id}") from exc
+    else:
+        if not candidate.is_absolute():
+            if ".." in candidate.parts:
+                raise FileNotFoundError(f"document not found: {raw}")
+            search_roots: list[Path] = []
+            preferred = Path(raw_docs_dir)
+            bound_roots = [Path(root) for root in (roots or {}).values()]
+            try:
+                preferred_resolved = preferred.resolve()
+            except OSError:
+                preferred_resolved = preferred
+            bound_resolved = []
+            for root in bound_roots:
+                try:
+                    bound_resolved.append(root.resolve())
+                except OSError:
+                    bound_resolved.append(root)
+            seen_roots: set[Path] = set()
+            if preferred_resolved in bound_resolved or not bound_roots:
+                search_roots.append(preferred)
+                seen_roots.add(preferred_resolved)
+            for root, resolved_root in zip(bound_roots, bound_resolved):
+                if resolved_root in seen_roots:
+                    continue
+                search_roots.append(root)
+                seen_roots.add(resolved_root)
+            matches: list[tuple[Path, Path]] = []
+            for root in search_roots:
+                trial = Path(root) / candidate
+                contained = resolve_under_root(trial, root)
+                if contained is not None and contained.is_file():
+                    matches.append((contained, Path(root)))
+            if len(matches) > 1:
+                try:
+                    preferred_match = matches[0][1].resolve() == preferred_resolved
+                except OSError:
+                    preferred_match = matches[0][1] == preferred
+                if not preferred_match:
+                    raise FileNotFoundError(f"document path is ambiguous: {raw}")
+            if matches:
+                candidate, contain_root = matches[0]
+            else:
+                candidate = raw_docs_dir / candidate
+        root_id = ""
+        if roots:
+            if candidate.is_absolute():
+                for rid, root in roots.items():
+                    root_path = Path(root)
+                    try:
+                        candidate.resolve(strict=False).relative_to(
+                            root_path.resolve(strict=False)
+                        )
+                    except (OSError, ValueError):
+                        try:
+                            candidate.relative_to(root_path)
+                        except ValueError:
+                            continue
+                    root_id = rid
+                    contain_root = root_path
+                    break
+            if not root_id:
+                try:
+                    from grain.store.corpus import path_to_source_key
+
+                    key = path_to_source_key(candidate, roots)
+                    root_id = key.split(":", 1)[0]
+                    contain_root = Path(roots[root_id])
+                except Exception:
+                    pass
+        if root_id:
+            try:
+                if not Path(contain_root).is_dir():
+                    raise FileNotFoundError(f"corpus root is unavailable: {root_id}")
+            except OSError as exc:
+                raise FileNotFoundError(f"corpus root is unavailable: {root_id}") from exc
     resolved = resolve_under_root(candidate, contain_root)
     if resolved is None or not resolved.is_file():
         raise FileNotFoundError(f"document not found: {raw}")

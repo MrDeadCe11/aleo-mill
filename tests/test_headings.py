@@ -142,7 +142,8 @@ class HeadingBreadcrumbTests(unittest.TestCase):
                 ref = to_span_ref(resolved[0])
                 self.assertNotIn("headings", ref)
                 self.assertEqual(
-                    set(ref) <= {"id", "source", "path", "page", "score"},
+                    set(ref)
+                    <= {"id", "source", "path", "page", "score", "source_key", "corpus_id"},
                     True,
                 )
         finally:

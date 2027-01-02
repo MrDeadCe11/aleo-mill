@@ -922,7 +922,7 @@ class IncrementalStoreTests(unittest.TestCase):
             mill._embeddings = _FakeEmbeddings()
             mill.ingest()
             keep.unlink()
-            mill.ingest()
+            mill.ingest(allow_mass_delete=True)
             keys = {row["source_key"] for row in mill.store.list_document_index()}
             self.assertEqual(keys, set())
 
@@ -1666,7 +1666,7 @@ class IngestFailureTests(unittest.TestCase):
                 self.assertGreater(self.mill.ingest(), 0)
                 self.assertEqual(self._entry(name).status, "ok")
                 (self.root / name).unlink()
-                self.mill.ingest()
+                self.mill.ingest(allow_mass_delete=True)
 
 
 if __name__ == "__main__":
